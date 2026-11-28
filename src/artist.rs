@@ -2,10 +2,11 @@ use crate::{
     cache::clean_artist_name,
     downloader::SpotifyTrackSpec,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashSet, process::Command};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlbumSummary {
     pub id: u64,
     pub title: String,
@@ -27,7 +28,7 @@ impl AlbumSummary {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlbumDetail {
     pub id: u64,
     pub title: String,
@@ -49,7 +50,7 @@ impl AlbumDetail {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtistProfile {
     pub name: String,
     pub spotify_id: Option<String>,

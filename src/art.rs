@@ -1,7 +1,7 @@
 //! Pictures. Terminals that speak sixel or the kitty protocol (foot, kitty,
 //! ghostty, wezterm) get real pixels; others get 2x3 "sextant" block characters.
 
-use crate::cache::{runtime_dir, sanitize_slug};
+use crate::cache::{audio_dir, sanitize_slug};
 use image::{imageops::FilterType, DynamicImage, ImageReader};
 use crossterm::{cursor::MoveTo, queue, style::Print};
 use ratatui::{
@@ -265,18 +265,32 @@ fn sextant_rows(img: &DynamicImage, cols: u32, rows: u32) -> Vec<Vec<Span<'stati
         .collect()
 }
 
-/// Downloads a remote thumbnail/avatar image into a volatile runtime cache directory
-/// (`$XDG_RUNTIME_DIR/itmp-thumbs/`) so search & artist art loads fast without bloating disk cache.
+fn thumb_cache_dir() -> PathBuf {
+    audio_dir().join(".meta_cache").join("thumbs")
+}
+
+/// Returns the cached thumbnail/avatar path immediately if it is already on disk.
+pub fn cached_remote_image(key: &str) -> Option<PathBuf> {
+    let dest = thumb_cache_dir().join(format!("{}.img", sanitize_slug(key)));
+    if dest.is_file() && fs::metadata(&dest).map(|m| m.len() > 256).unwrap_or(false) {
+        Some(dest)
+    } else {
+        None
+    }
+}
+
+/// Downloads a remote thumbnail/avatar image into the persistent metadata cache
+/// (`<audio_dir>/.meta_cache/thumbs/`) so visited artists, albums & search results load instantly.
 pub fn fetch_remote_image_to_temp(url: &str, key: &str) -> Option<PathBuf> {
     if url.trim().is_empty() {
         return None;
     }
-    let dir = runtime_dir().join("itmp-thumbs");
+    if let Some(existing) = cached_remote_image(key) {
+        return Some(existing);
+    }
+    let dir = thumb_cache_dir();
     let _ = fs::create_dir_all(&dir);
     let dest = dir.join(format!("{}.img", sanitize_slug(key)));
-    if dest.is_file() && fs::metadata(&dest).map(|m| m.len() > 256).unwrap_or(false) {
-        return Some(dest);
-    }
     let status = Command::new("curl")
         .args(["-sL", "--max-time", "6", "-o", dest.to_str()?, url])
         .stdin(Stdio::null())

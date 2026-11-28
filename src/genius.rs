@@ -1,14 +1,15 @@
 use crate::cache::clean_artist_name;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Command;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeniusAnnotation {
     pub fragment: String,
     pub explanation: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeniusSongAnnotations {
     pub song_title: String,
     pub song_url: String,

@@ -4,14 +4,17 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(unix)]
+use std::{fs::File, os::unix::fs::PermissionsExt};
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::{
     collections::HashSet,
-    fs::{self, File},
+    fs,
     io::{Read, Write},
     net::TcpListener,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -78,6 +81,12 @@ pub fn config_path() -> PathBuf {
             return PathBuf::from(xdg).join("itmp/spotify.json");
         }
     }
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join("itmp").join("spotify.json");
+        }
+    }
     home_dir().join(".config/itmp/spotify.json")
 }
 
@@ -97,6 +106,7 @@ pub fn save_session(session: &SpotifySession) -> Result<(), String> {
     let json =
         serde_json::to_string_pretty(session).map_err(|e| format!("serialize failed: {e}"))?;
     fs::write(&p, json).map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+    #[cfg(unix)]
     let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
     Ok(())
 }
@@ -106,12 +116,52 @@ pub fn clear_session() {
 }
 
 pub fn open_url_in_browser(url: &str) {
-    let _ = Command::new("xdg-open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    #[cfg(windows)]
+    {
+        use std::ffi::{c_void, OsStr};
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                lpOperation: *const u16,
+                lpFile: *const u16,
+                lpParameters: *const u16,
+                lpDirectory: *const u16,
+                nShowCmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                5, // SW_SHOW
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
 // --- Pure-Rust SHA-256 (FIPS 180-4) & Base64URL for OAuth 2.0 PKCE (zero extra crates) ---
@@ -233,9 +283,37 @@ fn base64url_encode(input: &[u8]) -> String {
 
 fn random_urlsafe(byte_len: usize) -> Result<String, String> {
     let mut buf = vec![0u8; byte_len];
-    let mut f = File::open("/dev/urandom").map_err(|e| format!("urandom failed: {e}"))?;
-    f.read_exact(&mut buf)
-        .map_err(|e| format!("urandom read failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        let mut f = File::open("/dev/urandom").map_err(|e| format!("urandom failed: {e}"))?;
+        f.read_exact(&mut buf)
+            .map_err(|e| format!("urandom read failed: {e}"))?;
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                hAlgorithm: *mut c_void,
+                pbBuffer: *mut u8,
+                cbBuffer: u32,
+                dwFlags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(format!("BCryptGenRandom failed: 0x{:08x}", status as u32));
+        }
+    }
     Ok(base64url_encode(&buf))
 }
 
@@ -1011,5 +1089,13 @@ mod tests {
         let expected_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         let digest = sha256(verifier.as_bytes());
         assert_eq!(base64url_encode(&digest), expected_challenge);
+    }
+
+    #[test]
+    fn random_urlsafe_produces_nonempty_entropy() {
+        let a = random_urlsafe(32).expect("random_urlsafe should succeed");
+        let b = random_urlsafe(32).expect("random_urlsafe should succeed");
+        assert!(a.len() >= 40);
+        assert_ne!(a, b);
     }
 }

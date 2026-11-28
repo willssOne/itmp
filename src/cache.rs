@@ -65,10 +65,21 @@ pub struct Library {
     /// Playback speed and pitch.
     #[serde(default)]
     pub tune: crate::tempo::Tune,
+    /// 10-band graphic equalizer.
+    #[serde(default)]
+    pub eq: crate::eq::Equalizer,
+    /// Visualizer rendering style.
+    #[serde(default)]
+    pub viz_mode: crate::visualizer::VizMode,
 }
 
 pub fn home_dir() -> PathBuf {
-    PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()))
+    env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("USERPROFILE").ok().filter(|s| !s.trim().is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn audio_dir() -> PathBuf {
@@ -82,11 +93,22 @@ pub fn audio_dir() -> PathBuf {
             return PathBuf::from(xdg).join("itmp");
         }
     }
+    #[cfg(windows)]
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join("itmp");
+        }
+    }
     home_dir().join(".local/share/itmp")
 }
 
+#[cfg(unix)]
 pub fn runtime_dir() -> PathBuf {
-    PathBuf::from(env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()))
+    env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
 }
 
 pub fn now_ts() -> u64 {

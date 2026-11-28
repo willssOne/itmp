@@ -18,18 +18,35 @@ A lightweight, fast, low-memory Spotify-style terminal music player written in R
 - **Album Art in Terminal**: Real pixels in terminals with sixel or kitty graphics (foot, kitty, ghostty, wezterm); 2x3 sextant block characters elsewhere (Alacritty, tmux). `ITMP_GRAPHICS=blocks` forces the latter.
 - **Censor Filter**: Toggle in Settings (`x`). Stars out explicit words on screen and briefly softens them in the audio using the synced lyric timings: a quick crossfade into a **Vocal dip** (the voice ducks, the beat stays) or **Underwater** sound, switchable in Settings (`v`). It deliberately covers little, so the end of a long word can slip through; songs without lyrics play unfiltered and are marked. Add your own words, one per line, in `~/.config/itmp/censor.txt`.
 - **Mouse & Keyboard Controls**: Clickable Play/Pause, Prev, Next, Shuffle, Repeat, Like, Artist, Lyrics toggle, Volume `[-]`/`[+]`, and click-to-seek progress bar with elapsed, total, and `-MM:SS left` countdown.
+- **10-Band Graphic Equalizer & Live Visualizer (`V` / `E`)**:
+  - 10 octave bands (`31 Hz`–`16 kHz`, `-12 dB` to `+12 dB`) applied live in `mpv` with automatic headroom attenuation and 9 built-in presets (`Flat`, `Bass Boost`, `808 / Sub`, `Hip-Hop`, `Vocal`, `Electronic`, `Rock`, `Late Night`, `Treble`). Click, drag, or scroll any slider.
+  - Real audio-reactive 60 fps visualizer (background `ffmpeg` PCM decode + pure-Rust 512-pt FFT) with 4 styles (`v` to cycle): **Bars**, **Mirror**, **Wave**, and **Pulse**. Shown live above synced lyrics while playing and full-size in the EQ & Viz view.
+- **Instant Metadata & Thumbnail Cache**: Visited artist profiles, albums, Spotify collections, Genius annotations, recent searches, and cover art are cached persistently on disk (`R` to force-refresh).
+- **Cross-Platform (Linux, macOS & Windows)**: Native Windows named-pipe IPC for `mpv`, Windows Job Object cleanup, `BCryptGenRandom` PKCE, and prebuilt Windows `.exe` releases.
 - **Themed UI**: Follows the active Omarchy theme live, with a built-in fallback palette. No emojis or heavy GUI frameworks.
 
 ## Requirements
 
-- Rust toolchain (`cargo`) to build
+- Rust toolchain (`cargo`) to build (or grab a prebuilt binary from [Releases](https://github.com/willssOne/itmp/releases))
 - Runtime CLI tools:
-  - [`mpv`](https://mpv.io/) 0.40+ (audio playback via Unix IPC socket)
+  - [`mpv`](https://mpv.io/) 0.40+ (audio playback via Unix IPC socket / Windows named pipe)
   - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (song search & download)
-  - [`ffmpeg`](https://ffmpeg.org/) (vocal-band envelope extraction for lyric sync)
-  - `curl` (LRCLIB lyrics, cover art, Spotify API)
+  - [`ffmpeg`](https://ffmpeg.org/) (vocal-band envelope extraction & FFT visualizer)
+  - `curl` (LRCLIB lyrics, cover art, Spotify API — built into Windows 10/11)
 
 ## Install
+
+### Windows (prebuilt `.exe`)
+
+1. Download `itmp-windows-x86_64.exe` from the [latest GitHub Release](https://github.com/willssOne/itmp/releases/latest) (rename to `itmp.exe` and place anywhere on your `PATH`).
+2. Install runtime dependencies (e.g. with Chocolatey or WinGet):
+   ```powershell
+   choco install mpv yt-dlp ffmpeg -y
+   # or: winget install shinchiro.mpv yt-dlp.yt-dlp Gyan.FFmpeg
+   ```
+3. Restart your terminal (Windows Terminal or WezTerm recommended) and run `itmp`.
+
+### From source (Linux / macOS / Windows)
 
 ```bash
 git clone https://github.com/willssOne/itmp.git
@@ -82,6 +99,9 @@ itmp
 | `,` | Open Settings (Cache gauge/limit + Spotify playlist linking & OAuth) |
 | `i` | Import Spotify URL, YouTube URL, CSV/JSON export, or local files/folder |
 | `L` | Toggle live synced lyrics pane |
+| `V` / `E` | Open / toggle Visualizer & 10-band Equalizer view |
+| `v` | Cycle visualizer style (`Bars` / `Mirror` / `Wave` / `Pulse`) |
+| `R` | Force-refresh cached Artist, Album, Search, or Spotify page |
 | `[` / `]` / `\` | Nudge lyric sync `-50ms` / `+50ms` / reset (saved per track) |
 | `Q` | Add track to Up Next queue |
 | `N` / `P` | Create playlist / Add track to playlist |

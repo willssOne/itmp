@@ -1,13 +1,20 @@
+#[cfg(unix)]
+use crate::cache::runtime_dir;
 use crate::{
-    cache::runtime_dir,
     censor::{filter_graph, Style},
+    eq::Equalizer,
     tempo::Tune,
 };
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::{
     fs,
+    os::unix::net::UnixStream,
+};
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
+use std::{
     io::{BufRead, BufReader, Write},
-    os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -19,6 +26,189 @@ extern "C" {
     fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
     fn getppid() -> i32;
     fn _exit(status: i32) -> !;
+}
+
+#[cfg(windows)]
+mod win_ipc {
+    use std::{
+        ffi::c_void,
+        fs::{File, OpenOptions},
+        io::{self, Read, Write},
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        path::Path,
+        process::Child,
+        ptr,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    extern "system" {
+        fn PeekNamedPipe(
+            hNamedPipe: *mut c_void,
+            lpBuffer: *mut c_void,
+            nBufferSize: u32,
+            lpBytesRead: *mut u32,
+            lpTotalBytesAvail: *mut u32,
+            lpBytesLeftThisMessage: *mut u32,
+        ) -> i32;
+        fn CreateJobObjectW(
+            lpJobAttributes: *mut c_void,
+            lpName: *const u16,
+        ) -> *mut c_void;
+        fn SetInformationJobObject(
+            hJob: *mut c_void,
+            JobObjectInformationClass: u32,
+            lpJobObjectInformation: *const c_void,
+            cbJobObjectInformationLength: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(hJob: *mut c_void, hProcess: *mut c_void) -> i32;
+    }
+
+    pub struct KillOnCloseJob(OwnedHandle);
+
+    impl KillOnCloseJob {
+        pub fn new() -> Option<Self> {
+            unsafe {
+                let raw = CreateJobObjectW(ptr::null_mut(), ptr::null());
+                if raw.is_null() {
+                    return None;
+                }
+                let handle = OwnedHandle::from_raw_handle(raw);
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    handle.as_raw_handle(),
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    return None;
+                }
+                Some(Self(handle))
+            }
+        }
+
+        pub fn assign(&self, child: &Child) {
+            unsafe {
+                AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle());
+            }
+        }
+    }
+
+    pub struct PipeStream {
+        file: File,
+        read_timeout: Duration,
+    }
+
+    impl PipeStream {
+        pub fn connect(path: &Path, timeout: Duration) -> io::Result<Self> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match OpenOptions::new().read(true).write(true).open(path) {
+                    Ok(file) => {
+                        return Ok(Self {
+                            file,
+                            read_timeout: timeout,
+                        });
+                    }
+                    Err(e)
+                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        pub fn set_read_timeout(&mut self, dur: Duration) {
+            self.read_timeout = dur;
+        }
+    }
+
+    impl Read for PipeStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let deadline = Instant::now() + self.read_timeout;
+            loop {
+                let mut avail: u32 = 0;
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        self.file.as_raw_handle(),
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut(),
+                        &mut avail,
+                        ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if avail > 0 {
+                    return self.file.read(buf);
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "pipe read timed out",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    impl Write for PipeStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.file.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -33,9 +223,12 @@ pub struct PlaybackState {
 pub struct MpvPlayer {
     sock_path: PathBuf,
     child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<win_ipc::KillOnCloseJob>,
     pub volume: i32,
     pub current_file: Option<String>,
     tune: Tune,
+    eq: Equalizer,
     /// Time ranges covered by the censor filter, and how they should sound.
     censored: Vec<(f64, f64)>,
     style: Style,
@@ -44,25 +237,63 @@ pub struct MpvPlayer {
 impl MpvPlayer {
     pub fn new() -> Self {
         let pid = std::process::id();
+        #[cfg(unix)]
         let sock_path = runtime_dir().join(format!("itmp-player-{pid}.sock"));
+        #[cfg(windows)]
+        let sock_path = PathBuf::from(format!(r"\\.\pipe\itmp-player-{pid}"));
         Self {
             sock_path,
             child: None,
+            #[cfg(windows)]
+            job: win_ipc::KillOnCloseJob::new(),
             volume: 65,
             current_file: None,
             tune: Tune::default(),
+            eq: Equalizer::default(),
             censored: Vec::new(),
             style: Style::default(),
         }
     }
 
+    fn ipc_ready(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.sock_path.exists()
+        }
+        #[cfg(windows)]
+        {
+            self.child.is_some()
+        }
+    }
+
+    #[cfg(unix)]
+    fn connect_ipc(&self, read_timeout: Duration, write_timeout: Duration) -> Option<UnixStream> {
+        let stream = UnixStream::connect(&self.sock_path).ok()?;
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let _ = stream.set_write_timeout(Some(write_timeout));
+        Some(stream)
+    }
+
+    #[cfg(windows)]
+    fn connect_ipc(
+        &self,
+        read_timeout: Duration,
+        _write_timeout: Duration,
+    ) -> Option<win_ipc::PipeStream> {
+        let mut stream = win_ipc::PipeStream::connect(&self.sock_path, read_timeout).ok()?;
+        stream.set_read_timeout(read_timeout);
+        Some(stream)
+    }
+
     fn ensure_started(&mut self) -> Result<(), String> {
         if let Some(ch) = self.child.as_mut() {
-            if ch.try_wait().ok().flatten().is_none() && self.sock_path.exists() {
+            if ch.try_wait().ok().flatten().is_none() && self.ipc_ready() {
                 return Ok(());
             }
         }
+        #[cfg(unix)]
         let _ = fs::remove_file(&self.sock_path);
+        #[cfg(target_os = "linux")]
         let parent_pid = std::process::id() as i32;
         let mut cmd = Command::new("mpv");
         cmd.args([
@@ -71,6 +302,7 @@ impl MpvPlayer {
             "--really-quiet",
             "--audio-display=no",
             "--idle=yes",
+            #[cfg(target_os = "linux")]
             "--ao=pipewire",
             "--audio-channels=stereo",
             &format!("--volume={}", self.volume),
@@ -95,16 +327,30 @@ impl MpvPlayer {
             });
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to launch mpv: {e}"))?;
-        self.child = Some(child);
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.assign(&child);
+        }
         for _ in 0..100 {
-            if self.sock_path.exists() {
+            #[cfg(unix)]
+            let ready = self.sock_path.exists();
+            #[cfg(windows)]
+            let ready =
+                win_ipc::PipeStream::connect(&self.sock_path, Duration::from_millis(20)).is_ok();
+            if ready {
+                self.child = Some(child);
                 return Ok(());
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                return Err("mpv exited before IPC initialized".into());
             }
             thread::sleep(Duration::from_millis(30));
         }
+        let _ = child.kill();
+        let _ = child.wait();
         Err("mpv IPC socket did not initialize".into())
     }
 
@@ -113,9 +359,7 @@ impl MpvPlayer {
     }
 
     fn send_cmd_within(&self, cmd: Value, wait: Duration) -> Option<Value> {
-        let mut stream = UnixStream::connect(&self.sock_path).ok()?;
-        let _ = stream.set_read_timeout(Some(wait));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+        let mut stream = self.connect_ipc(wait, Duration::from_millis(120))?;
         let req = json!({ "command": cmd, "request_id": 1 });
         let line = format!("{req}\n");
         stream.write_all(line.as_bytes()).ok()?;
@@ -139,9 +383,9 @@ impl MpvPlayer {
     pub fn play_file(&mut self, full_path: &Path, filename: &str) -> Result<(), String> {
         self.ensure_started()?;
         let path_str = full_path.to_str().ok_or("invalid path")?;
-        if !self.apply_censor() && !self.censored.is_empty() {
-            // Never play unfiltered when the filter was asked for.
-            return Err("mpv rejected the censor filter".into());
+        if !self.apply_audio_filters() && !self.censored.is_empty() {
+            // Never play unfiltered when the censor filter was asked for.
+            return Err("mpv rejected the audio filter".into());
         }
         self.apply_tune();
         self.send_cmd(json!(["loadfile", path_str, "replace"]));
@@ -158,15 +402,32 @@ impl MpvPlayer {
         }
         self.censored = ranges;
         self.style = style;
-        !self.sock_path.exists() || self.apply_censor()
+        !self.ipc_ready() || self.apply_audio_filters()
     }
 
-    /// Applied inside mpv, so the timing never depends on the UI.
-    fn apply_censor(&self) -> bool {
+    /// Updates the 10-band equalizer, live if something is playing.
+    pub fn set_eq(&mut self, eq: Equalizer) -> bool {
+        if eq == self.eq {
+            return true;
+        }
+        self.eq = eq;
+        !self.ipc_ready() || self.apply_audio_filters()
+    }
+
+    /// Applies both censor and equalizer filters inside mpv without overriding each other.
+    fn apply_audio_filters(&self) -> bool {
         // Rebuilding the filter chain can take a moment mid-song.
-        let filters = match filter_graph(&self.censored, self.style) {
-            Some(graph) => json!([{ "name": "lavfi", "params": { "graph": graph } }]),
-            None => json!(""),
+        let mut chain: Vec<Value> = Vec::new();
+        if let Some(graph) = filter_graph(&self.censored, self.style) {
+            chain.push(json!({ "name": "lavfi", "params": { "graph": graph } }));
+        }
+        if let Some(graph) = self.eq.filter_graph() {
+            chain.push(json!({ "name": "lavfi", "params": { "graph": graph } }));
+        }
+        let filters = if chain.is_empty() {
+            json!("")
+        } else {
+            Value::Array(chain)
         };
         let cmd = json!(["set_property", "af", filters]);
         self.send_cmd_within(cmd, Duration::from_secs(1))
@@ -176,7 +437,7 @@ impl MpvPlayer {
     /// Changes speed and pitch, live if something is playing.
     pub fn set_tune(&mut self, tune: Tune) -> bool {
         self.tune = tune;
-        !self.sock_path.exists() || self.apply_tune()
+        !self.ipc_ready() || self.apply_tune()
     }
 
     fn apply_tune(&self) -> bool {
@@ -201,26 +462,26 @@ impl MpvPlayer {
     }
 
     pub fn toggle_pause(&self) {
-        if self.sock_path.exists() {
+        if self.ipc_ready() {
             let _ = self.send_cmd(json!(["cycle", "pause"]));
         }
     }
 
     pub fn seek_rel(&self, delta_sec: f64) {
-        if self.sock_path.exists() {
+        if self.ipc_ready() {
             let _ = self.send_cmd(json!(["seek", delta_sec, "relative"]));
         }
     }
 
     pub fn seek_abs(&self, target_sec: f64) {
-        if self.sock_path.exists() {
+        if self.ipc_ready() {
             let t = target_sec.max(0.0);
             let _ = self.send_cmd(json!(["seek", t, "absolute"]));
         }
     }
 
     pub fn seek_percent(&self, pct: f64) {
-        if self.sock_path.exists() {
+        if self.ipc_ready() {
             let p = pct.clamp(0.0, 100.0);
             let _ = self.send_cmd(json!(["seek", p, "absolute-percent"]));
         }
@@ -228,21 +489,21 @@ impl MpvPlayer {
 
     pub fn set_volume(&mut self, vol: i32) {
         self.volume = vol.clamp(0, 100);
-        if self.sock_path.exists() {
+        if self.ipc_ready() {
             let _ = self.send_cmd(json!(["set_property", "volume", self.volume]));
         }
     }
 
     pub fn poll_state(&self) -> PlaybackState {
-        if self.child.is_none() || !self.sock_path.exists() {
+        if self.child.is_none() || !self.ipc_ready() {
             return PlaybackState::default();
         }
-        // Batch all 4 property queries over ONE UnixStream connection for low-jitter sync
-        let Ok(mut stream) = UnixStream::connect(&self.sock_path) else {
+        // Batch all 4 property queries over ONE IPC connection for low-jitter sync
+        let Some(mut stream) =
+            self.connect_ipc(Duration::from_millis(80), Duration::from_millis(80))
+        else {
             return PlaybackState::default();
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
 
         let batch = concat!(
             "{\"command\":[\"get_property\",\"idle-active\"],\"request_id\":1}\n",
@@ -313,13 +574,14 @@ impl MpvPlayer {
     }
 
     pub fn stop(&mut self) {
-        if self.sock_path.exists() {
+        if self.ipc_ready() {
             let _ = self.send_cmd(json!(["quit"]));
         }
         if let Some(mut ch) = self.child.take() {
             let _ = ch.kill();
             let _ = ch.wait();
         }
+        #[cfg(unix)]
         let _ = fs::remove_file(&self.sock_path);
         self.current_file = None;
     }
@@ -328,5 +590,15 @@ impl MpvPlayer {
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win_ipc::KillOnCloseJob;
+
+    #[test]
+    fn windows_job_object_initializes() {
+        assert!(KillOnCloseJob::new().is_some());
     }
 }

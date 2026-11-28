@@ -2,10 +2,13 @@
 //! in its own virtualenv, one song at a time, and stores `<stem>.words.json`.
 
 use crate::cache::home_dir;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::VecDeque,
     env, fs,
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Condvar, Mutex},
@@ -14,21 +17,35 @@ use std::{
 
 const SCRIPT: &str = include_str!("../scripts/align.py");
 
+#[cfg(target_os = "linux")]
 extern "C" {
     fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
 }
 
 fn align_home() -> PathBuf {
-    env::var("XDG_DATA_HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".local/share"))
-        .join("itmp-align")
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("itmp-align");
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join("itmp-align");
+        }
+    }
+    home_dir().join(".local/share").join("itmp-align")
 }
 
 fn python() -> PathBuf {
-    align_home().join("venv/bin/python")
+    #[cfg(windows)]
+    {
+        align_home().join("venv").join("Scripts").join("python.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        align_home().join("venv/bin/python")
+    }
 }
 
 pub fn available() -> bool {
@@ -63,9 +80,11 @@ pub fn align(dir: &Path, filename: &str) -> Result<(u64, u64), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
             // Die with itmp, and stay out of the way of audio playback.
+            #[cfg(target_os = "linux")]
             prctl(1, 9, 0, 0, 0);
             extern "C" {
                 fn nice(inc: i32) -> i32;
@@ -73,6 +92,11 @@ pub fn align(dir: &Path, filename: &str) -> Result<(u64, u64), String> {
             nice(10);
             Ok(())
         });
+    }
+    #[cfg(windows)]
+    {
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
     }
     let run = cmd.output().map_err(|e| e.to_string())?;
     if !run.status.success() {
@@ -182,7 +206,8 @@ pub fn setup() -> Result<(), String> {
             .arg("faster-whisper"))
     } else {
         if !available() {
-            run(Command::new("python3").args(["-m", "venv"]).arg(&venv))?;
+            let py = if cfg!(windows) { "python" } else { "python3" };
+            run(Command::new(py).args(["-m", "venv"]).arg(&venv))?;
         }
         run(Command::new(python()).args(["-m", "pip", "install", "faster-whisper"]))
     }

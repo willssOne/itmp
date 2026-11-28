@@ -5,6 +5,7 @@ use crate::{
     },
     names,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs,
@@ -12,7 +13,7 @@ use std::{
     process::Command,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub id: String,
     pub duration: String,
@@ -37,7 +38,7 @@ impl SearchResult {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpotifyTrackSpec {
     pub title: String,
     pub artist: String,
@@ -720,7 +721,10 @@ pub fn parse_spotify_export_file(path: &Path) -> Option<SpotifyImportBundle> {
 
 pub fn expand_local_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
-    if let Some(rest) = trimmed.strip_prefix("~/") {
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         home_dir().join(rest)
     } else if trimmed == "~" {
         home_dir()

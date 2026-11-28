@@ -376,7 +376,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         .split(outer[1]);
     sidebar(f, app, body[0]);
 
-    let lyrics_on = app.show_lyrics_pane && !matches!(app.view, View::Settings);
+    let lyrics_on = app.show_lyrics_pane
+        && !matches!(app.view, View::Settings)
+        && !(matches!(app.view, View::Visualizer) && body[1].width < 110);
     let (main, lyrics) = if !lyrics_on {
         (body[1], None)
     } else if body[1].width >= 84 {
@@ -404,6 +406,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         match app.view {
             View::Artist => artist_view(f, app, main),
             View::Album => album_view(f, app, main),
+            View::Visualizer => visualizer_view(f, app, main),
             View::Settings => settings_view(f, app, main),
             _ => library_view(f, app, main),
         }
@@ -473,6 +476,21 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
                 pill(&t, app.show_downloads_menu, t.gold)
             },
             ButtonAction::ToggleDownloads,
+        ),
+        (
+            if app.lib.eq.is_active() {
+                format!(" EQ · {} ", app.lib.eq.active_preset_name())
+            } else {
+                " EQ & Viz ".to_string()
+            },
+            if matches!(app.view, View::Visualizer) {
+                pill(&t, true, t.accent)
+            } else if app.lib.eq.is_active() {
+                Style::default().fg(t.accent).bg(t.panel).add_modifier(Modifier::BOLD)
+            } else {
+                pill(&t, false, t.accent)
+            },
+            ButtonAction::OpenVisualizer,
         ),
         (
             " Settings ".to_string(),
@@ -1259,10 +1277,325 @@ fn lyric_rows(app: &App, idx: usize, active: Option<usize>, pos: f64, w: usize) 
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Visualizer + 10-Band Graphic Equalizer view
+// ---------------------------------------------------------------------------
+
+fn visualizer_view(f: &mut Frame, app: &mut App, area: Rect) {
+    let t = app.theme;
+    let eq_h = if area.height >= 26 {
+        16
+    } else if area.height >= 20 {
+        13
+    } else {
+        area.height / 2
+    };
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(8), Constraint::Length(eq_h)])
+        .split(area);
+
+    // 1. Live Visualizer panel
+    let viz_area = split[0];
+    let now_label = app
+        .current_track_entry()
+        .map(|e| {
+            let ar = clean_artist_name(&e.artist);
+            if ar.is_empty() {
+                e.title.clone()
+            } else {
+                format!("{} — {}", e.title, ar)
+            }
+        })
+        .unwrap_or_else(|| "Play a track to drive the visualizer".into());
+    let viz_block = panel(&t, "Visualizer", true).title(
+        Line::from(Span::styled(
+            format!(" {} ", fit(&now_label, viz_area.width.saturating_sub(24) as usize)),
+            fg(t.dim),
+        ))
+        .right_aligned(),
+    );
+    f.render_widget(viz_block, viz_area);
+
+    let v_in = inner(viz_area);
+    if v_in.height >= 3 && v_in.width >= 16 {
+        let top_bar = Rect::new(v_in.x + 1, v_in.y, v_in.width.saturating_sub(2), 1);
+        let mut x = top_bar.x;
+        for mode in crate::visualizer::VizMode::ALL {
+            let label = format!(" {} ", mode.label());
+            let active = app.lib.viz_mode == mode;
+            if x + width(&label) as u16 + 1 <= top_bar.right() {
+                x += button(
+                    f,
+                    &mut app.hits.buttons,
+                    x,
+                    top_bar.y,
+                    &label,
+                    pill(&t, active, t.accent),
+                    ButtonAction::VizMode(mode),
+                ) + 1;
+            }
+        }
+        // Subtle bass energy meter on the right of the mode bar
+        let meter_w = 10usize;
+        if top_bar.right().saturating_sub(x) >= (meter_w + 8) as u16 {
+            let filled = ((app.viz.bass * meter_w as f32).round() as usize).min(meter_w);
+            let line = Line::from(vec![
+                Span::styled("bass ", fg(t.dim)),
+                Span::styled("█".repeat(filled), fg(t.accent)),
+                Span::styled("░".repeat(meter_w - filled), fg(t.faint)),
+            ]);
+            let mx = top_bar.right().saturating_sub((meter_w + 5) as u16);
+            f.render_widget(Paragraph::new(line), Rect::new(mx, top_bar.y, (meter_w + 5) as u16, 1));
+        }
+
+        let canvas = Rect::new(
+            v_in.x + 1,
+            v_in.y + 1,
+            v_in.width.saturating_sub(2),
+            v_in.height.saturating_sub(1),
+        );
+        crate::visualizer::render(f, &app.viz, app.lib.viz_mode, &t, canvas);
+    }
+
+    // 2. 10-Band Graphic Equalizer panel
+    let eq_area = split[1];
+    let eq = app.lib.eq;
+    let status_text = if !eq.enabled {
+        "OFF".to_string()
+    } else {
+        format!("ON · {}", eq.active_preset_name())
+    };
+    let eq_block = panel(&t, "Equalizer", false).title(
+        Line::from(Span::styled(
+            format!(" {status_text} "),
+            if eq.is_active() { bold(t.accent) } else { fg(t.dim) },
+        ))
+        .right_aligned(),
+    );
+    f.render_widget(eq_block, eq_area);
+
+    let e_in = inner(eq_area);
+    if e_in.height < 6 || e_in.width < 32 {
+        return;
+    }
+
+    // Row 0: ON/OFF, Reset, and Presets
+    let mut x = e_in.x + 1;
+    let y = e_in.y;
+    x += button(
+        f,
+        &mut app.hits.buttons,
+        x,
+        y,
+        if eq.enabled { " EQ ON " } else { " EQ OFF " },
+        pill(&t, eq.enabled, t.accent),
+        ButtonAction::ToggleEq,
+    ) + 1;
+    x += button(
+        f,
+        &mut app.hits.buttons,
+        x,
+        y,
+        " Reset ",
+        pill(&t, false, t.warm),
+        ButtonAction::EqReset,
+    ) + 2;
+
+    let active_preset = eq.active_preset_index();
+    for (idx, preset) in crate::eq::PRESETS.iter().enumerate() {
+        let label = format!(" {} ", preset.name);
+        let w = width(&label) as u16;
+        if x + w >= e_in.right() {
+            break;
+        }
+        let is_on = eq.enabled && active_preset == Some(idx);
+        x += button(
+            f,
+            &mut app.hits.buttons,
+            x,
+            y,
+            &label,
+            pill(&t, is_on, t.gold),
+            ButtonAction::EqPreset(idx),
+        ) + 1;
+    }
+
+    // Rows 2..bottom-2: 10 vertical dB sliders with +12 / 0 / -12 scale
+    let slider_top = e_in.y + 3;
+    let slider_bottom = e_in.bottom().saturating_sub(2);
+    if slider_bottom <= slider_top + 1 {
+        return;
+    }
+    let slider_h = slider_bottom - slider_top;
+    let mid_row = slider_top + slider_h / 2;
+
+    // dB scale on left (5 chars wide)
+    let scale_x = e_in.x + 1;
+    f.render_widget(
+        Paragraph::new(Span::styled("+12", fg(t.dim))),
+        Rect::new(scale_x, slider_top, 4, 1),
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled("  0", fg(t.dim))),
+        Rect::new(scale_x, mid_row, 4, 1),
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled("-12", fg(t.dim))),
+        Rect::new(scale_x, slider_bottom - 1, 4, 1),
+    );
+
+    let grid_x = scale_x + 5;
+    let grid_w = e_in.right().saturating_sub(grid_x + 1);
+    let col_w = (grid_w / crate::eq::BANDS as u16).max(3);
+    let total_grid_w = col_w * crate::eq::BANDS as u16;
+    let start_x = grid_x + (grid_w.saturating_sub(total_grid_w)) / 2;
+
+    for band in 0..crate::eq::BANDS {
+        let gain = eq.gains[band];
+        let selected = app.eq_band == band;
+        let bx = start_x + band as u16 * col_w;
+        let center_x = bx + col_w / 2;
+
+        // Value readout above slider
+        let db_str = if gain > 0.05 {
+            format!("+{:.0}", gain)
+        } else if gain < -0.05 {
+            format!("{:.0}", gain)
+        } else {
+            "0".to_string()
+        };
+        let db_style = if !eq.enabled {
+            fg(t.faint)
+        } else if selected {
+            bold(t.bright)
+        } else if gain > 0.05 {
+            fg(t.accent)
+        } else if gain < -0.05 {
+            fg(t.warm)
+        } else {
+            fg(t.dim)
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(db_str, db_style)).alignment(Alignment::Center)),
+            Rect::new(bx, slider_top.saturating_sub(1), col_w, 1),
+        );
+
+        // Slider hit area covers the full column height for effortless clicking/dragging/scrolling
+        let hit_rect = Rect::new(bx, slider_top, col_w, slider_h);
+        app.hits.eq_sliders.push((hit_rect, band));
+
+        // Map gain (-12..+12) to row index (slider_h-1..0)
+        let norm = ((gain - crate::eq::MIN_DB) / (crate::eq::MAX_DB - crate::eq::MIN_DB)).clamp(0.0, 1.0);
+        let thumb_off = ((1.0 - norm) * (slider_h - 1) as f64).round() as u16;
+        let thumb_y = slider_top + thumb_off;
+
+        for r in slider_top..slider_bottom {
+            let (glyph, style) = if r == thumb_y {
+                let c = if !eq.enabled {
+                    t.dim
+                } else if selected {
+                    t.bright
+                } else if gain > 0.05 {
+                    t.accent
+                } else if gain < -0.05 {
+                    t.warm
+                } else {
+                    t.text
+                };
+                ("██", Style::default().fg(c).add_modifier(Modifier::BOLD))
+            } else if eq.enabled && gain > 0.05 && r > thumb_y && r <= mid_row {
+                ("┃┃", fg(mix(t.accent, t.gold, 0.25)))
+            } else if eq.enabled && gain < -0.05 && r >= mid_row && r < thumb_y {
+                ("┃┃", fg(mix(t.warm, t.red, 0.25)))
+            } else if r == mid_row {
+                ("──", fg(t.faint))
+            } else {
+                ("┆ ", fg(if selected { t.dim } else { t.faint }))
+            };
+            let draw_x = center_x.saturating_sub(1).max(bx);
+            f.render_widget(
+                Paragraph::new(Span::styled(glyph, style)),
+                Rect::new(draw_x, r, 2.min(bx + col_w - draw_x), 1),
+            );
+        }
+
+        // Frequency label below slider
+        let lbl_style = if selected {
+            Style::default()
+                .fg(t.accent)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            fg(t.dim)
+        };
+        f.render_widget(
+            Paragraph::new(
+                Line::from(Span::styled(crate::eq::LABELS[band], lbl_style))
+                    .alignment(Alignment::Center),
+            ),
+            Rect::new(bx, slider_bottom, col_w, 1),
+        );
+    }
+
+    // Bottom hint line
+    if e_in.bottom() > slider_bottom + 1 {
+        let hint = " ←/→ band · ↑/↓ ±1 dB · click/drag/scroll sliders · p preset · e on/off · v viz mode ";
+        f.render_widget(
+            Paragraph::new(Span::styled(fit(hint, e_in.width as usize), fg(t.dim))),
+            Rect::new(e_in.x, e_in.bottom() - 1, e_in.width, 1),
+        );
+    }
+}
+
 fn lyrics_view(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
-    app.hits.lyrics_area = area;
     let current = app.player.current_file.clone();
+
+    // When playing a song outside the dedicated Visualizer view, show a live
+    // audio-reactive Visualizer strip right above the synced lyrics (or fill the
+    // pane when the song has no synced lyrics).
+    let show_strip = current.is_some() && !matches!(app.view, View::Visualizer);
+    let lyrics_area = if show_strip && !app.lrc_lines.is_empty() && area.height >= 16 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(7), Constraint::Min(8)])
+            .split(area);
+        let viz_box = split[0];
+        let vblock = panel(&t, "Visualizer", false);
+        f.render_widget(vblock, viz_box);
+        // Clickable mode + EQ pills on the top border of the mini visualizer
+        let mode_lbl = format!(" {} ", app.lib.viz_mode.label());
+        let eq_lbl = " EQ ";
+        let total_w = width(&mode_lbl) as u16 + width(eq_lbl) as u16 + 3;
+        if viz_box.width > total_w + 14 {
+            let mx = viz_box.right().saturating_sub(total_w);
+            let w1 = button(
+                f,
+                &mut app.hits.buttons,
+                mx,
+                viz_box.y,
+                &mode_lbl,
+                pill(&t, false, t.accent),
+                ButtonAction::CycleVizMode,
+            );
+            button(
+                f,
+                &mut app.hits.buttons,
+                mx + w1 + 1,
+                viz_box.y,
+                eq_lbl,
+                pill(&t, app.lib.eq.is_active(), t.gold),
+                ButtonAction::OpenVisualizer,
+            );
+        }
+        let vin = inner(viz_box);
+        crate::visualizer::render(f, &app.viz, app.lib.viz_mode, &t, vin);
+        split[1]
+    } else {
+        area
+    };
+
+    app.hits.lyrics_area = lyrics_area;
     let mut block = panel(&t, "Lyrics", false);
     if let (Some(file), false) = (&current, app.lrc_lines.is_empty()) {
         let aligned = app.lrc_lines.iter().any(|l| l.aligned);
@@ -1281,21 +1614,48 @@ fn lyrics_view(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     if app.lrc_lines.is_empty() {
+        if show_strip && lyrics_area.height >= 8 {
+            let vblock = panel(&t, "Visualizer", false).title(
+                Line::from(Span::styled(
+                    format!(" {} · no lyrics ", app.lib.viz_mode.label()),
+                    fg(t.dim),
+                ))
+                .right_aligned(),
+            );
+            f.render_widget(vblock, lyrics_area);
+            let vin = inner(lyrics_area);
+            let viz_rect = Rect::new(
+                vin.x + 1,
+                vin.y,
+                vin.width.saturating_sub(2),
+                vin.height.saturating_sub(1),
+            );
+            crate::visualizer::render(f, &app.viz, app.lib.viz_mode, &t, viz_rect);
+            let hint = " v: style · V: EQ & Studio · S: fetch lyrics ";
+            f.render_widget(
+                Paragraph::new(
+                    Line::from(Span::styled(fit(hint, vin.width as usize), fg(t.dim)))
+                        .alignment(Alignment::Center),
+                ),
+                Rect::new(vin.x, vin.bottom().saturating_sub(1), vin.width, 1),
+            );
+            return;
+        }
         let (head, hint) = if current.is_some() {
             ("No synced lyrics", "Press S to search again")
         } else {
             ("Lyrics", "Play a song to see them here")
         };
-        empty_state(f, &t, area, block, head, hint);
+        empty_state(f, &t, lyrics_area, block, head, hint);
         return;
     }
-    f.render_widget(block, area);
+    f.render_widget(block, lyrics_area);
 
     let body = Rect::new(
-        area.x + 3,
-        area.y + 1,
-        area.width.saturating_sub(6),
-        area.height.saturating_sub(2),
+        lyrics_area.x + 3,
+        lyrics_area.y + 1,
+        lyrics_area.width.saturating_sub(6),
+        lyrics_area.height.saturating_sub(2),
     );
     if body.width < 8 || body.height < 2 {
         return;
@@ -1356,7 +1716,7 @@ fn lyrics_view(f: &mut Frame, app: &mut App, area: Rect) {
     rows.truncate(body.height as usize);
 
     let (mx, my) = app.mouse_pos;
-    let over = rect_contains(area, mx, my);
+    let over = rect_contains(lyrics_area, mx, my);
     for (n, (idx, mut line)) in rows.into_iter().enumerate() {
         let y = body.y + n as u16;
         if let Some(idx) = idx {
@@ -1388,10 +1748,10 @@ fn lyrics_view(f: &mut Frame, app: &mut App, area: Rect) {
         f.render_widget(Paragraph::new(line), Rect::new(body.x, y, body.width, 1));
     }
 
-    if app.lyrics_scroll_offset != 0 && area.width >= 20 && area.height >= 5 {
+    if app.lyrics_scroll_offset != 0 && lyrics_area.width >= 20 && lyrics_area.height >= 5 {
         let label = " ↩ Back to now ";
-        let x = area.x + area.width.saturating_sub(width(label) as u16) / 2;
-        let y = area.bottom().saturating_sub(2);
+        let x = lyrics_area.x + lyrics_area.width.saturating_sub(width(label) as u16) / 2;
+        let y = lyrics_area.bottom().saturating_sub(2);
         f.render_widget(Clear, Rect::new(x, y, width(label) as u16, 1));
         button(f, &mut app.hits.buttons, x, y, label, pill(&t, true, t.accent), ButtonAction::LyricsReturn);
     }
@@ -1568,6 +1928,16 @@ fn tune_row(f: &mut Frame, app: &mut App, area: Rect) {
             Some(ButtonAction::ToggleTuneLink),
         ),
         (" reset ".into(), fg(t.text), Some(ButtonAction::ResetTune)),
+        ("  ".into(), fg(t.dim), None),
+        (
+            if app.lib.eq.is_active() {
+                format!(" EQ: {} ", app.lib.eq.active_preset_name())
+            } else {
+                " EQ ".into()
+            },
+            pill(&t, matches!(app.view, View::Visualizer) || app.lib.eq.is_active(), t.gold),
+            Some(ButtonAction::OpenVisualizer),
+        ),
     ];
     let total: u16 = defs.iter().map(|(l, _, _)| width(l) as u16).sum();
     if area.height < 4 || total + 2 > area.width {

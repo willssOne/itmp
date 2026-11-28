@@ -1,6 +1,6 @@
 [package]
 name = "itmp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "In-Terminal Music Player — lightweight Rust TUI music player with word-by-word synced lyrics, album art, Spotify import & 500 MB LRU cache"
 license = "MIT"

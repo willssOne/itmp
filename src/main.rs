@@ -3,8 +3,10 @@ mod artist;
 mod cache;
 mod censor;
 mod downloader;
+mod eq;
 mod genius;
 mod lyrics;
+mod metacache;
 mod names;
 mod player;
 mod repair;
@@ -13,6 +15,7 @@ mod sync;
 mod tempo;
 mod theme;
 mod ui;
+mod visualizer;
 
 use artist::{
     fetch_album_detail, fetch_artist_profile, find_and_fetch_album_by_name,
@@ -23,7 +26,7 @@ use cache::{
     load_and_sync_library, now_ts, prune_lru, remove_track_files, total_cache_bytes, Library,
     LikedArtist, Playlist, TrackEntry, DEFAULT_MAX_MB,
 };
-use art::{fetch_remote_image_to_temp, Art};
+use art::{cached_remote_image, fetch_remote_image_to_temp, Art};
 use downloader::{
     download_and_cache_track, expand_local_path, fetch_spotify_metadata, import_local_music,
     parse_spotify_export_file, search_youtube, SearchResult, SpotifyTrackSpec,
@@ -78,6 +81,7 @@ enum View {
     Search,
     Artist,
     Album,
+    Visualizer,
     Settings,
 }
 
@@ -147,8 +151,8 @@ enum InputMode {
 
 enum WorkerMsg {
     Progress(String),
-    SearchDone(Result<Vec<SearchResult>, String>),
-    SearchAlbumsDone(Result<Vec<AlbumSummary>, String>),
+    SearchDone(u64, String, Result<Vec<SearchResult>, String>),
+    SearchAlbumsDone(u64, String, Result<Vec<AlbumSummary>, String>),
     ThumbReady(String, PathBuf),
     DownloadDone(Box<Job>, Result<(String, String), String>), // (filename, msg)
     ImportDone(Result<String, String>),
@@ -157,12 +161,22 @@ enum WorkerMsg {
     Synced(String, Result<(u64, u64), String>),
     LyricsFetched(String, bool),
     LyricsAligned(String, Vec<LrcLine>),
+    SpectrumReady(String, Option<visualizer::AudioSpectrum>),
     SpotifyLoginDone(Result<SpotifySession, String>),
     SpotifyCollectionsDone(Result<Vec<SpotifyCollection>, String>),
     SpotifyTracksDone(Result<(SpotifyCollection, Vec<SpotifyTrackSpec>), String>),
     SpotifyPublicUrlAdded(Result<(SavedSpotifyLink, Vec<SpotifyTrackSpec>), String>),
-    ArtistLoaded(Result<(ArtistProfile, Option<PathBuf>), String>),
-    AlbumLoaded(Result<(AlbumDetail, Option<PathBuf>), String>),
+    ArtistLoaded(
+        u64,
+        String,
+        Option<String>,
+        Result<(ArtistProfile, Option<PathBuf>), String>,
+    ),
+    AlbumLoaded(
+        u64,
+        Option<(String, String)>,
+        Result<(AlbumDetail, Option<PathBuf>), String>,
+    ),
     GeniusLoaded(String, String, Result<GeniusSongAnnotations, String>), // (song_key, lyric_line, res)
 }
 
@@ -264,6 +278,12 @@ enum ButtonAction {
     Pitch(bool),
     ToggleTuneLink,
     ResetTune,
+    OpenVisualizer,
+    VizMode(visualizer::VizMode),
+    CycleVizMode,
+    ToggleEq,
+    EqPreset(usize),
+    EqReset,
     ArtistImportAll,
     ArtistTab(ArtistTab),
     SearchTab(SearchTab),
@@ -302,6 +322,7 @@ struct HitAreas {
     dl_dropdown: Rect,
     dl_play_rows: Vec<(Rect, String)>,         // (row rect, filename)
     dl_del_btns: Vec<(Rect, String)>,          // ([x] delete rect, filename)
+    eq_sliders: Vec<(Rect, usize)>,            // (vertical slider rect, band idx 0..10)
     popup_rect: Rect,
     modal: Rect,
 }
@@ -382,6 +403,7 @@ struct App {
     artist_tab: ArtistTab,
     artist_track_state: ListState,
     artist_album_state: ListState,
+    artist_req_id: u64,
 
     // Album / EP / Single Page
     album_detail: Option<AlbumDetail>,
@@ -389,6 +411,8 @@ struct App {
     album_cover_path: Option<PathBuf>,
     album_track_state: ListState,
     album_return_view: View,
+    album_req_id: u64,
+    search_req_id: u64,
 
     hits: HitAreas,
     mouse_pos: (u16, u16),
@@ -396,8 +420,10 @@ struct App {
 
     // Top Downloads dropdown & Genius lyric explanation popup
     show_downloads_menu: bool,
-    genius_cache: HashMap<String, GeniusSongAnnotations>,
+    meta_cache: metacache::MetaCache,
     genius_popup: Option<GeniusPopup>,
+    viz: visualizer::VisualizerState,
+    eq_band: usize,
 
     status: String,
     status_at: Instant,
@@ -437,6 +463,7 @@ impl App {
                 let _ = tx.send(WorkerMsg::Repaired(repair::repair_library(&dir)));
             });
         }
+        let meta_cache = metacache::MetaCache::load(&dir);
         let mut app = Self {
             dir,
             max_bytes: max_mb * 1_048_576,
@@ -499,17 +526,22 @@ impl App {
             artist_tab: ArtistTab::TopTracks,
             artist_track_state: ListState::default(),
             artist_album_state: ListState::default(),
+            artist_req_id: 0,
             album_detail: None,
             album_loading_name: None,
             album_cover_path: None,
             album_track_state: ListState::default(),
             album_return_view: View::AllTracks,
+            album_req_id: 0,
+            search_req_id: 0,
             hits: HitAreas::default(),
             mouse_pos: (0, 0),
             last_click: None,
             show_downloads_menu: false,
-            genius_cache: HashMap::new(),
+            meta_cache,
             genius_popup: None,
+            viz: visualizer::VisualizerState::default(),
+            eq_band: 0,
             status: String::new(),
             status_at: now - Duration::from_secs(10),
             busy: false,
@@ -518,6 +550,8 @@ impl App {
         };
         app.lib.tune = app.lib.tune.sanitized();
         app.player.set_tune(app.lib.tune);
+        app.lib.eq = app.lib.eq.sanitized();
+        app.player.set_eq(app.lib.eq);
         app.index_saved();
         app.rebuild_track_list();
         app.play_context = app.track_list.clone();
@@ -795,7 +829,7 @@ impl App {
                 .get(*idx)
                 .map(|p| p.tracks.clone())
                 .unwrap_or_default(),
-            View::Search | View::Artist | View::Album | View::Settings => Vec::new(),
+            View::Search | View::Artist | View::Album | View::Visualizer | View::Settings => Vec::new(),
         };
         self.track_list = list;
         if self.track_list.is_empty() {
@@ -930,7 +964,12 @@ impl App {
     fn play_filename(&mut self, fname: &str, record_history: bool) {
         if !matches!(
             self.view,
-            View::Queue | View::Search | View::Artist | View::Album | View::Settings
+            View::Queue
+                | View::Search
+                | View::Artist
+                | View::Album
+                | View::Visualizer
+                | View::Settings
         ) && !self.track_list.is_empty()
         {
             self.play_context = self.track_list.clone();
@@ -961,6 +1000,17 @@ impl App {
         }
         // Lyrics first, so the filter is in place before the first sample plays.
         self.refresh_lyrics_for(fname);
+        if self.viz.spectrum_file.as_deref() != Some(fname) {
+            self.viz.spectrum = None;
+            self.viz.spectrum_file = Some(fname.to_string());
+            let spec_path = full.clone();
+            let spec_name = fname.to_string();
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let spec = visualizer::AudioSpectrum::extract(&spec_path);
+                let _ = tx.send(WorkerMsg::SpectrumReady(spec_name, spec));
+            });
+        }
         match self.player.play_file(&full, fname) {
             Ok(()) => {
                 self.was_playing_file = true;
@@ -1069,9 +1119,93 @@ impl App {
         });
     }
 
+    fn prime_thumbs(&mut self, jobs: Vec<(String, String)>) {
+        let mut missing = Vec::new();
+        for (key, url) in jobs {
+            if self.thumbs.contains_key(&key) {
+                continue;
+            }
+            if let Some(path) = cached_remote_image(&key) {
+                self.thumbs.insert(key, path);
+            } else if !url.trim().is_empty() {
+                missing.push((key, url));
+            }
+        }
+        spawn_thumb_fetcher(missing, self.tx.clone());
+    }
+
+    fn artist_thumb_jobs(prof: &ArtistProfile) -> Vec<(String, String)> {
+        let mut seen_urls = HashSet::new();
+        let mut jobs = Vec::new();
+        for t in &prof.top_tracks {
+            if let Some(u) = &t.cover_url {
+                if seen_urls.insert(u.clone()) {
+                    jobs.push((format!("url:{u}"), u.clone()));
+                }
+            }
+        }
+        for al in &prof.albums {
+            if let Some(u) = &al.cover_url {
+                if seen_urls.insert(u.clone()) {
+                    jobs.push((format!("url:{u}"), u.clone()));
+                }
+            }
+        }
+        jobs
+    }
+
+    fn show_artist_profile(&mut self, prof: ArtistProfile, avatar_path: Option<PathBuf>) {
+        let n = prof.top_tracks.len();
+        let al_n = prof.albums.len();
+        let name = prof.name.clone();
+        let jobs = Self::artist_thumb_jobs(&prof);
+        self.artist_loading_name = None;
+        self.artist_track_state
+            .select(if n > 0 { Some(0) } else { None });
+        self.artist_album_state
+            .select(if al_n > 0 { Some(0) } else { None });
+        self.artist_avatar_path = avatar_path.or_else(|| {
+            let key = format!("artist-{}", prof.name);
+            cached_remote_image(&key)
+        });
+        if self.artist_avatar_path.is_none() {
+            if let Some(url) = prof.image_url.clone() {
+                let key = format!("artist-{}", prof.name);
+                let tx = self.tx.clone();
+                let req_id = self.artist_req_id;
+                let prof_clone = prof.clone();
+                let lookup_name = prof.name.clone();
+                let sp_id = prof.spotify_id.clone();
+                thread::spawn(move || {
+                    if let Some(path) = fetch_remote_image_to_temp(&url, &key) {
+                        let _ = tx.send(WorkerMsg::ArtistLoaded(
+                            req_id,
+                            lookup_name,
+                            sp_id,
+                            Ok((prof_clone, Some(path))),
+                        ));
+                    }
+                });
+            }
+        }
+        self.artist_profile = Some(prof);
+        self.prime_thumbs(jobs);
+        self.set_notice(format!("Artist: {name} ({n} top tracks, {al_n} releases)"));
+    }
+
     fn open_artist_profile(&mut self, raw_name: &str, known_spotify_id: Option<&str>) {
+        self.open_artist_profile_inner(raw_name, known_spotify_id, false);
+    }
+
+    fn open_artist_profile_inner(
+        &mut self,
+        raw_name: &str,
+        known_spotify_id: Option<&str>,
+        force_refresh: bool,
+    ) {
         let cleaned = clean_artist_name(raw_name);
-        let direct_id = parse_spotify_artist_id(raw_name).or_else(|| known_spotify_id.map(|s| s.to_string()));
+        let direct_id =
+            parse_spotify_artist_id(raw_name).or_else(|| known_spotify_id.map(|s| s.to_string()));
         if cleaned.is_empty() && direct_id.is_none() {
             self.status = "No artist metadata on this track".into();
             return;
@@ -1096,19 +1230,34 @@ impl App {
                 .and_then(|a| a.spotify_id.clone())
         });
 
+        self.artist_req_id += 1;
+        let req_id = self.artist_req_id;
+
         self.view = View::Artist;
         self.focus = Focus::Main;
         self.input_mode = InputMode::Normal;
+        self.artist_tab = ArtistTab::TopTracks;
+
+        if !force_refresh {
+            if let Some(cached) = self.meta_cache.get_artist(&lookup, saved_id.as_deref()).cloned() {
+                self.busy = false;
+                let avatar = cached_remote_image(&format!("artist-{}", cached.name));
+                self.show_artist_profile(cached, avatar);
+                return;
+            }
+        }
+
         self.artist_loading_name = Some(label.clone());
         self.artist_profile = None;
         self.artist_avatar_path = None;
-        self.artist_tab = ArtistTab::TopTracks;
         self.artist_track_state.select(None);
         self.artist_album_state.select(None);
         self.busy = true;
         self.status = format!("Loading Spotify profile for '{label}'...");
 
         let tx = self.tx.clone();
+        let lookup_key = lookup.clone();
+        let sp_id_key = saved_id.clone();
         thread::spawn(move || {
             let res = fetch_artist_profile(&lookup, saved_id.as_deref()).map(|prof| {
                 // Download artist avatar atomically BEFORE sending ArtistLoaded so it's 100% race-free!
@@ -1116,26 +1265,9 @@ impl App {
                     .image_url
                     .as_deref()
                     .and_then(|u| fetch_remote_image_to_temp(u, &format!("artist-{}", prof.name)));
-                let mut seen_urls = std::collections::HashSet::new();
-                let mut thumb_jobs: Vec<(String, String)> = Vec::new();
-                for t in &prof.top_tracks {
-                    if let Some(u) = &t.cover_url {
-                        if seen_urls.insert(u.clone()) {
-                            thumb_jobs.push((format!("url:{u}"), u.clone()));
-                        }
-                    }
-                }
-                for al in &prof.albums {
-                    if let Some(u) = &al.cover_url {
-                        if seen_urls.insert(u.clone()) {
-                            thumb_jobs.push((format!("url:{u}"), u.clone()));
-                        }
-                    }
-                }
-                spawn_thumb_fetcher(thumb_jobs, tx.clone());
                 (prof, avatar_path)
             });
-            let _ = tx.send(WorkerMsg::ArtistLoaded(res));
+            let _ = tx.send(WorkerMsg::ArtistLoaded(req_id, lookup_key, sp_id_key, res));
         });
     }
 
@@ -1205,7 +1337,7 @@ impl App {
             return;
         };
         let song_key = format!("{}|{}", cur.artist, cur.title);
-        if let Some(cached) = self.genius_cache.get(&song_key).cloned() {
+        if let Some(cached) = self.meta_cache.get_genius(&song_key).cloned() {
             self.show_genius_match(&cached, &line.text);
             return;
         }
@@ -1283,13 +1415,66 @@ impl App {
             .collect()
     }
 
+    fn show_album_detail(&mut self, det: AlbumDetail, cover_path: Option<PathBuf>) {
+        let n = det.tracks.len();
+        let title = det.title.clone();
+        let thumb_jobs: Vec<(String, String)> = det
+            .cover_url
+            .as_ref()
+            .map(|u| vec![(format!("url:{u}"), u.clone())])
+            .unwrap_or_default();
+        self.album_loading_name = None;
+        self.album_track_state
+            .select(if n > 0 { Some(0) } else { None });
+        self.album_cover_path = cover_path.or_else(|| {
+            let key = format!("album-{}", det.id);
+            cached_remote_image(&key)
+        });
+        if self.album_cover_path.is_none() {
+            if let Some(url) = det.cover_url.clone() {
+                let key = format!("album-{}", det.id);
+                let tx = self.tx.clone();
+                let req_id = self.album_req_id;
+                let det_clone = det.clone();
+                thread::spawn(move || {
+                    if let Some(path) = fetch_remote_image_to_temp(&url, &key) {
+                        let _ = tx.send(WorkerMsg::AlbumLoaded(
+                            req_id,
+                            None,
+                            Ok((det_clone, Some(path))),
+                        ));
+                    }
+                });
+            }
+        }
+        self.album_detail = Some(det);
+        self.prime_thumbs(thumb_jobs);
+        self.set_notice(format!("Album: {title} ({n} tracks)"));
+    }
+
     fn open_album_by_id(&mut self, album_id: u64, title: &str) {
+        self.open_album_by_id_inner(album_id, title, false);
+    }
+
+    fn open_album_by_id_inner(&mut self, album_id: u64, title: &str, force_refresh: bool) {
         if !matches!(self.view, View::Album) {
             self.album_return_view = self.view.clone();
         }
+        self.album_req_id += 1;
+        let req_id = self.album_req_id;
         self.view = View::Album;
         self.focus = Focus::Main;
         self.input_mode = InputMode::Normal;
+
+        if !force_refresh {
+            if let Some(cached) = self.meta_cache.get_album_by_id(album_id).cloned() {
+                self.busy = false;
+                let cover = cached_remote_image(&format!("album-{}", cached.id));
+                self.show_album_detail(cached, cover);
+                return;
+            }
+        }
+
         self.album_loading_name = Some(title.to_string());
         self.album_detail = None;
         self.album_cover_path = None;
@@ -1304,22 +1489,35 @@ impl App {
                     .cover_url
                     .as_deref()
                     .and_then(|u| fetch_remote_image_to_temp(u, &format!("album-{}", det.id)));
-                if let Some(u) = &det.cover_url {
-                    spawn_thumb_fetcher(vec![(format!("url:{u}"), u.clone())], tx.clone());
-                }
                 (det, cover_path)
             });
-            let _ = tx.send(WorkerMsg::AlbumLoaded(res));
+            let _ = tx.send(WorkerMsg::AlbumLoaded(req_id, None, res));
         });
     }
 
     fn open_album_by_name(&mut self, artist: &str, album: &str) {
+        self.open_album_by_name_inner(artist, album, false);
+    }
+
+    fn open_album_by_name_inner(&mut self, artist: &str, album: &str, force_refresh: bool) {
         if !matches!(self.view, View::Album) {
             self.album_return_view = self.view.clone();
         }
+        self.album_req_id += 1;
+        let req_id = self.album_req_id;
         self.view = View::Album;
         self.focus = Focus::Main;
         self.input_mode = InputMode::Normal;
+
+        if !force_refresh {
+            if let Some(cached) = self.meta_cache.get_album_by_name(artist, album).cloned() {
+                self.busy = false;
+                let cover = cached_remote_image(&format!("album-{}", cached.id));
+                self.show_album_detail(cached, cover);
+                return;
+            }
+        }
+
         self.album_loading_name = Some(album.to_string());
         self.album_detail = None;
         self.album_cover_path = None;
@@ -1329,6 +1527,7 @@ impl App {
 
         let ar = artist.to_string();
         let al = album.to_string();
+        let alias = Some((ar.clone(), al.clone()));
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = find_and_fetch_album_by_name(&ar, &al).map(|det| {
@@ -1336,12 +1535,9 @@ impl App {
                     .cover_url
                     .as_deref()
                     .and_then(|u| fetch_remote_image_to_temp(u, &format!("album-{}", det.id)));
-                if let Some(u) = &det.cover_url {
-                    spawn_thumb_fetcher(vec![(format!("url:{u}"), u.clone())], tx.clone());
-                }
                 (det, cover_path)
             });
-            let _ = tx.send(WorkerMsg::AlbumLoaded(res));
+            let _ = tx.send(WorkerMsg::AlbumLoaded(req_id, alias, res));
         });
     }
 
@@ -1538,6 +1734,44 @@ impl App {
         });
     }
 
+    fn change_eq(&mut self, edit_eq: impl FnOnce(&mut eq::Equalizer)) {
+        let eq = self.edit(|lib| {
+            lib.eq = lib.eq.sanitized();
+            edit_eq(&mut lib.eq);
+            lib.eq
+        });
+        if self.player.set_eq(eq) {
+            let label = eq.active_preset_name();
+            self.set_notice(if eq.enabled {
+                format!("Equalizer: {label}")
+            } else {
+                "Equalizer: Off".into()
+            });
+        } else {
+            self.set_notice("Equalizer failed: mpv rejected the audio filter");
+        }
+    }
+
+    fn set_viz_mode(&mut self, mode: visualizer::VizMode) {
+        self.edit(|lib| {
+            lib.viz_mode = mode;
+        });
+        self.set_notice(format!("Visualizer: {}", mode.label()));
+    }
+
+    fn open_visualizer_view(&mut self) {
+        if matches!(self.view, View::Visualizer) {
+            self.view = View::AllTracks;
+            self.focus = Focus::Main;
+            self.input_mode = InputMode::Normal;
+            self.rebuild_track_list();
+        } else {
+            self.view = View::Visualizer;
+            self.focus = Focus::Main;
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
     fn scroll_lyrics(&mut self, delta: isize) {
         if self.lrc_lines.is_empty() {
             self.lyrics_scroll_offset = 0;
@@ -1616,6 +1850,12 @@ impl App {
                 self.smooth_pos = self.smooth_pos.min(self.pb.dur);
             }
         }
+        self.viz.tick(
+            dt as f32,
+            self.smooth_pos,
+            self.pb.active && !self.pb.paused,
+            &self.lib.eq,
+        );
 
         if self.last_pb_poll.elapsed() < Duration::from_millis(50) {
             return;
@@ -1663,7 +1903,13 @@ impl App {
                 WorkerMsg::ThumbReady(key, path) => {
                     self.thumbs.insert(key, path);
                 }
-                WorkerMsg::SearchDone(Ok(list)) => {
+                WorkerMsg::SearchDone(req_id, query, Ok(list)) => {
+                    if !list.is_empty() {
+                        self.meta_cache.put_search_songs(&self.dir, &query, list.clone());
+                    }
+                    if req_id != self.search_req_id {
+                        continue;
+                    }
                     self.busy = false;
                     if list.is_empty() && self.search_albums_list.is_empty() {
                         self.set_notice("No results found. Click Search or press / to try again.");
@@ -1673,8 +1919,8 @@ impl App {
                             .iter()
                             .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone()))
                             .collect();
-                        spawn_thumb_fetcher(jobs, self.tx.clone());
                         self.search_results = list;
+                        self.prime_thumbs(jobs);
                         if !self.search_results.is_empty() {
                             self.search_state.select(Some(0));
                         } else if !self.search_albums_list.is_empty() {
@@ -1691,14 +1937,24 @@ impl App {
                         ));
                     }
                 }
-                WorkerMsg::SearchDone(Err(e)) => {
+                WorkerMsg::SearchDone(req_id, _, Err(e)) => {
+                    if req_id != self.search_req_id {
+                        continue;
+                    }
                     self.busy = false;
                     self.set_notice(format!("Search failed: {e}"));
                     if self.search_albums_list.is_empty() {
                         self.input_mode = InputMode::Normal;
                     }
                 }
-                WorkerMsg::SearchAlbumsDone(Ok(list)) => {
+                WorkerMsg::SearchAlbumsDone(req_id, query, Ok(list)) => {
+                    if !list.is_empty() {
+                        self.meta_cache
+                            .put_search_albums(&self.dir, &query, list.clone());
+                    }
+                    if req_id != self.search_req_id {
+                        continue;
+                    }
                     let jobs: Vec<(String, String)> = list
                         .iter()
                         .filter_map(|a| {
@@ -1706,8 +1962,8 @@ impl App {
                             Some((format!("url:{u}"), u.clone()))
                         })
                         .collect();
-                    spawn_thumb_fetcher(jobs, self.tx.clone());
                     self.search_albums_list = list;
+                    self.prime_thumbs(jobs);
                     self.search_album_state
                         .select(if self.search_albums_list.is_empty() { None } else { Some(0) });
                     if !self.search_albums_list.is_empty() && matches!(self.view, View::Search) {
@@ -1717,7 +1973,7 @@ impl App {
                         }
                     }
                 }
-                WorkerMsg::SearchAlbumsDone(Err(_)) => {}
+                WorkerMsg::SearchAlbumsDone(_, _, Err(_)) => {}
                 WorkerMsg::DownloadDone(job, res) => {
                     self.active_job = None;
                     match res {
@@ -1798,6 +2054,13 @@ impl App {
                         self.apply_censor();
                     }
                 }
+                WorkerMsg::SpectrumReady(fname, spec) => {
+                    if self.player.current_file.as_deref() == Some(fname.as_str())
+                        || self.viz.spectrum_file.as_deref() == Some(fname.as_str())
+                    {
+                        self.viz.spectrum = spec;
+                    }
+                }
                 WorkerMsg::SpotifyLoginDone(Ok(sess)) => {
                     self.busy = false;
                     let who = sess.display_name.clone();
@@ -1828,6 +2091,8 @@ impl App {
                 }
                 WorkerMsg::SpotifyTracksDone(Ok((col, tracks))) => {
                     self.busy = false;
+                    self.meta_cache
+                        .put_spotify_tracks(&self.dir, &col, tracks.clone());
                     let n = tracks.len();
                     let name = col.name.clone();
                     self.spotify_open_col = Some(col);
@@ -1854,6 +2119,8 @@ impl App {
                         cover_url: link.cover_url.clone(),
                         kind: SpotifyCollectionKind::PublicUrl { url: link.url },
                     };
+                    self.meta_cache
+                        .put_spotify_tracks(&self.dir, &col, tracks.clone());
                     let n = tracks.len();
                     self.spotify_open_col = Some(col);
                     self.spotify_tracks = tracks;
@@ -1864,40 +2131,43 @@ impl App {
                     self.busy = false;
                     self.status = format!("Spotify link error: {e}");
                 }
-                WorkerMsg::ArtistLoaded(Ok((prof, avatar_path))) => {
+                WorkerMsg::ArtistLoaded(req_id, lookup, sp_id, Ok((prof, avatar_path))) => {
+                    self.meta_cache
+                        .put_artist(&self.dir, &lookup, sp_id.as_deref(), prof.clone());
+                    if req_id != self.artist_req_id {
+                        continue;
+                    }
                     self.busy = false;
-                    self.artist_loading_name = None;
-                    let n = prof.top_tracks.len();
-                    let al_n = prof.albums.len();
-                    let name = prof.name.clone();
-                    self.artist_track_state.select(if n > 0 { Some(0) } else { None });
-                    self.artist_album_state.select(if al_n > 0 { Some(0) } else { None });
-                    self.artist_profile = Some(prof);
-                    self.artist_avatar_path = avatar_path;
-                    self.set_notice(format!("Artist: {name} ({n} top tracks, {al_n} releases)"));
+                    self.show_artist_profile(prof, avatar_path);
                 }
-                WorkerMsg::ArtistLoaded(Err(e)) => {
+                WorkerMsg::ArtistLoaded(req_id, _, _, Err(e)) => {
+                    if req_id != self.artist_req_id {
+                        continue;
+                    }
                     self.busy = false;
                     self.artist_loading_name = None;
                     self.set_notice(format!("Artist lookup failed: {e}"));
                 }
-                WorkerMsg::AlbumLoaded(Ok((det, cover_path))) => {
+                WorkerMsg::AlbumLoaded(req_id, alias, Ok((det, cover_path))) => {
+                    let alias_ref = alias.as_ref().map(|(ar, al)| (ar.as_str(), al.as_str()));
+                    self.meta_cache.put_album(&self.dir, alias_ref, det.clone());
+                    if req_id != self.album_req_id {
+                        continue;
+                    }
                     self.busy = false;
-                    self.album_loading_name = None;
-                    let n = det.tracks.len();
-                    let title = det.title.clone();
-                    self.album_track_state.select(if n > 0 { Some(0) } else { None });
-                    self.album_detail = Some(det);
-                    self.album_cover_path = cover_path;
-                    self.set_notice(format!("Album: {title} ({n} tracks)"));
+                    self.show_album_detail(det, cover_path);
                 }
-                WorkerMsg::AlbumLoaded(Err(e)) => {
+                WorkerMsg::AlbumLoaded(req_id, _, Err(e)) => {
+                    if req_id != self.album_req_id {
+                        continue;
+                    }
                     self.busy = false;
                     self.album_loading_name = None;
                     self.set_notice(format!("Album lookup failed: {e}"));
                 }
                 WorkerMsg::GeniusLoaded(song_key, lyric_line, Ok(song)) => {
-                    self.genius_cache.insert(song_key, song.clone());
+                    self.meta_cache
+                        .put_genius(&self.dir, song_key, song.clone());
                     if self.genius_popup.as_ref().map(|p| p.loading).unwrap_or(false) {
                         self.show_genius_match(&song, &lyric_line);
                     }
@@ -1965,6 +2235,16 @@ impl App {
             return;
         };
         if !matches!(col.kind, SpotifyCollectionKind::PublicUrl { .. }) && !self.spotify.is_logged_in() {
+            return;
+        }
+        if let Some(tracks) = self.meta_cache.get_spotify_tracks(&col).map(|t| t.to_vec()) {
+            let n = tracks.len();
+            let name = col.name.clone();
+            self.spotify_open_col = Some(col);
+            self.spotify_tracks = tracks;
+            self.spotify_track_state
+                .select(if n > 0 { Some(0) } else { None });
+            self.status = format!("Spotify: {name} ({n} tracks)");
             return;
         }
         self.busy = true;
@@ -2168,24 +2448,74 @@ impl App {
             self.start_smart_import(q);
             return;
         }
+        self.run_search(q, false);
+    }
+
+    fn run_search(&mut self, q: String, force_refresh: bool) {
+        self.search_req_id += 1;
+        let req_id = self.search_req_id;
         self.last_search_query = q.clone();
-        self.search_results.clear();
-        self.search_albums_list.clear();
-        self.search_album_state.select(None);
         self.search_tab = SearchTab::Songs;
         self.view = View::Search;
         self.focus = Focus::Main;
+
+        if !force_refresh {
+            if let Some(cached) = self.meta_cache.get_search(&q).cloned() {
+                self.busy = false;
+                let mut jobs: Vec<(String, String)> = cached
+                    .songs
+                    .iter()
+                    .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone()))
+                    .collect();
+                jobs.extend(cached.albums.iter().filter_map(|a| {
+                    let u = a.cover_url.as_ref()?;
+                    Some((format!("url:{u}"), u.clone()))
+                }));
+                self.search_results = cached.songs;
+                self.search_albums_list = cached.albums;
+                self.search_state.select(if self.search_results.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                });
+                self.search_album_state
+                    .select(if self.search_albums_list.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    });
+                if self.search_results.is_empty() && !self.search_albums_list.is_empty() {
+                    self.search_tab = SearchTab::AllReleases;
+                }
+                self.input_mode = InputMode::SearchResults;
+                self.prime_thumbs(jobs);
+                self.set_notice(format!(
+                    "{} songs, {} releases for '{}'",
+                    self.search_results.len(),
+                    self.search_albums_list.len(),
+                    self.last_search_query
+                ));
+                return;
+            }
+        }
+
+        self.search_results.clear();
+        self.search_albums_list.clear();
+        self.search_album_state.select(None);
         self.busy = true;
         self.input_mode = InputMode::Normal;
         self.set_notice(format!("Searching for '{q}'..."));
         let tx_yt = self.tx.clone();
         let q_yt = q.clone();
         thread::spawn(move || {
-            let _ = tx_yt.send(WorkerMsg::SearchDone(search_youtube(&q_yt)));
+            let res = search_youtube(&q_yt);
+            let _ = tx_yt.send(WorkerMsg::SearchDone(req_id, q_yt, res));
         });
         let tx_al = self.tx.clone();
+        let q_al = q;
         thread::spawn(move || {
-            let _ = tx_al.send(WorkerMsg::SearchAlbumsDone(search_albums(&q)));
+            let res = search_albums(&q_al);
+            let _ = tx_al.send(WorkerMsg::SearchAlbumsDone(req_id, q_al, res));
         });
     }
 
@@ -2366,9 +2696,21 @@ impl App {
                 );
             }
             ButtonAction::SpotifyRefresh => {
-                self.spotify_open_col = None;
-                self.spotify_tracks.clear();
-                self.start_spotify_load_collections();
+                self.meta_cache.clear_spotify_tracks(&self.dir);
+                if let Some(col) = self.spotify_open_col.clone() {
+                    self.busy = true;
+                    self.status = format!("Refreshing Spotify '{}'...", col.name);
+                    let mut sess = self.spotify.clone();
+                    let tx = self.tx.clone();
+                    thread::spawn(move || {
+                        let res = fetch_collection_tracks(&mut sess, &col).map(|tracks| (col, tracks));
+                        let _ = tx.send(WorkerMsg::SpotifyTracksDone(res));
+                    });
+                } else {
+                    self.spotify_open_col = None;
+                    self.spotify_tracks.clear();
+                    self.start_spotify_load_collections();
+                }
             }
             ButtonAction::SpotifyLogout => self.logout_spotify(),
             ButtonAction::ToggleDownloads => {
@@ -2388,6 +2730,18 @@ impl App {
             ButtonAction::Pitch(up) => self.change_tune(|t| t.step_pitch(up)),
             ButtonAction::ToggleTuneLink => self.change_tune(tempo::Tune::toggle_link),
             ButtonAction::ResetTune => self.change_tune(tempo::Tune::reset),
+            ButtonAction::OpenVisualizer => self.open_visualizer_view(),
+            ButtonAction::VizMode(mode) => self.set_viz_mode(mode),
+            ButtonAction::CycleVizMode => {
+                let next = self.lib.viz_mode.next();
+                self.set_viz_mode(next);
+            }
+            ButtonAction::ToggleEq => self.change_eq(|eq| eq.enabled = !eq.enabled),
+            ButtonAction::EqPreset(idx) => self.change_eq(|eq| eq.apply_preset(idx)),
+            ButtonAction::EqReset => self.change_eq(|eq| {
+                eq.reset();
+                eq.enabled = true;
+            }),
             ButtonAction::ArtistImportAll => self.start_artist_import_all(),
             ButtonAction::ArtistTab(tab) => {
                 self.artist_tab = tab;
@@ -2428,11 +2782,37 @@ impl App {
         }
     }
 
+    fn set_eq_from_slider(&mut self, r: Rect, band: usize, row: u16) {
+        self.eq_band = band;
+        let h = r.height.saturating_sub(1).max(1) as f64;
+        let rel = row.saturating_sub(r.y) as f64;
+        let frac = (1.0 - rel / h).clamp(0.0, 1.0);
+        let db = eq::MIN_DB + frac * (eq::MAX_DB - eq::MIN_DB);
+        self.change_eq(|eq| eq.set_band(band, db));
+    }
+
     fn handle_mouse(&mut self, kind: MouseEventKind, col: u16, row: u16) {
         self.mouse_pos = (col, row);
         match kind {
             MouseEventKind::Moved => {}
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let sliders = self.hits.eq_sliders.clone();
+                for (r, band) in sliders {
+                    if rect_contains(r, col, row) {
+                        self.set_eq_from_slider(r, band, row);
+                        return;
+                    }
+                }
+            }
             MouseEventKind::ScrollUp => {
+                let sliders = self.hits.eq_sliders.clone();
+                for (r, band) in sliders {
+                    if rect_contains(r, col, row) {
+                        self.eq_band = band;
+                        self.change_eq(|eq| eq.step_band(band, 1.0));
+                        return;
+                    }
+                }
                 if rect_contains(self.hits.controls_bar, col, row) {
                     let v = self.player.volume + 5;
                     self.player.set_volume(v);
@@ -2443,6 +2823,14 @@ impl App {
                 }
             }
             MouseEventKind::ScrollDown => {
+                let sliders = self.hits.eq_sliders.clone();
+                for (r, band) in sliders {
+                    if rect_contains(r, col, row) {
+                        self.eq_band = band;
+                        self.change_eq(|eq| eq.step_band(band, -1.0));
+                        return;
+                    }
+                }
                 if rect_contains(self.hits.controls_bar, col, row) {
                     let v = self.player.volume - 5;
                     self.player.set_volume(v);
@@ -2497,11 +2885,20 @@ impl App {
                     }
                 }
 
-                // 3. Regular buttons (Top bar, Controls, Artist/Settings actions)
+                // 3. Regular buttons (Top bar, Controls, Artist/Settings/EQ actions)
                 let buttons = self.hits.buttons.clone();
                 for (r, act) in buttons {
                     if rect_contains(r, col, row) {
                         self.trigger_button(act);
+                        return;
+                    }
+                }
+
+                // 3b. Graphic EQ vertical sliders
+                let sliders = self.hits.eq_sliders.clone();
+                for (r, band) in sliders {
+                    if rect_contains(r, col, row) {
+                        self.set_eq_from_slider(r, band, row);
                         return;
                     }
                 }
@@ -3111,6 +3508,10 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                 app.trigger_button(tune_key(c).unwrap());
                             }
                             KeyCode::Char('A') => app.open_selected_or_playing_artist(),
+                            KeyCode::Char('R') if !app.last_search_query.is_empty() => {
+                                let q = app.last_search_query.clone();
+                                app.run_search(q, true);
+                            }
                             KeyCode::Char('1') => app.trigger_button(ButtonAction::SearchTab(SearchTab::Songs)),
                             KeyCode::Char('2') => app.trigger_button(ButtonAction::SearchTab(SearchTab::AllReleases)),
                             KeyCode::Char('3') => app.trigger_button(ButtonAction::SearchTab(SearchTab::Albums)),
@@ -3166,15 +3567,61 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                     Focus::Main => Focus::Sidebar,
                                 };
                             }
-                            KeyCode::Down | KeyCode::Char('j') => app.move_cursor(1),
-                            KeyCode::Up | KeyCode::Char('k') => app.move_cursor(-1),
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                if matches!(app.view, View::Visualizer) && app.focus == Focus::Main {
+                                    let b = app.eq_band;
+                                    app.change_eq(|eq| eq.step_band(b, -1.0));
+                                } else {
+                                    app.move_cursor(1);
+                                }
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                if matches!(app.view, View::Visualizer) && app.focus == Focus::Main {
+                                    let b = app.eq_band;
+                                    app.change_eq(|eq| eq.step_band(b, 1.0));
+                                } else {
+                                    app.move_cursor(-1);
+                                }
+                            }
                             KeyCode::PageUp => app.scroll_lyrics(-3),
                             KeyCode::PageDown => app.scroll_lyrics(3),
-                            KeyCode::Right => app.player.seek_rel(5.0),
-                            KeyCode::Left => app.player.seek_rel(-5.0),
+                            KeyCode::Right => {
+                                if matches!(app.view, View::Visualizer) && app.focus == Focus::Main {
+                                    app.eq_band = (app.eq_band + 1) % eq::BANDS;
+                                } else {
+                                    app.player.seek_rel(5.0);
+                                }
+                            }
+                            KeyCode::Left => {
+                                if matches!(app.view, View::Visualizer) && app.focus == Focus::Main {
+                                    app.eq_band = (app.eq_band + eq::BANDS - 1) % eq::BANDS;
+                                } else {
+                                    app.player.seek_rel(-5.0);
+                                }
+                            }
                             KeyCode::Char(' ') => app.trigger_button(ButtonAction::PlayPause),
                             KeyCode::Char(c) if tune_key(c).is_some() => {
                                 app.trigger_button(tune_key(c).unwrap());
+                            }
+                            KeyCode::Char('V') | KeyCode::Char('E') => {
+                                app.trigger_button(ButtonAction::OpenVisualizer);
+                            }
+                            KeyCode::Char('v') if !matches!(app.view, View::Settings) => {
+                                app.trigger_button(ButtonAction::CycleVizMode);
+                            }
+                            KeyCode::Char('m') if matches!(app.view, View::Visualizer) => {
+                                app.trigger_button(ButtonAction::CycleVizMode);
+                            }
+                            KeyCode::Char('e') if matches!(app.view, View::Visualizer) => {
+                                app.trigger_button(ButtonAction::ToggleEq);
+                            }
+                            KeyCode::Char('p') if matches!(app.view, View::Visualizer) => {
+                                app.change_eq(|eq| {
+                                    eq.next_preset();
+                                });
+                            }
+                            KeyCode::Char('x') if matches!(app.view, View::Visualizer) => {
+                                app.trigger_button(ButtonAction::EqReset);
                             }
                             KeyCode::Char('n') => app.trigger_button(ButtonAction::Next),
                             KeyCode::Char('b') => app.trigger_button(ButtonAction::Prev),
@@ -3253,7 +3700,30 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             KeyCode::Char('o') if matches!(app.view, View::Settings) => {
                                 app.trigger_button(ButtonAction::SpotifyDashboard);
                             }
-                            KeyCode::Char('R') if matches!(app.view, View::Settings) && app.spotify.is_logged_in() => {
+                            KeyCode::Char('R') if matches!(app.view, View::Artist) => {
+                                if let Some(prof) = app.artist_profile.clone() {
+                                    app.open_artist_profile_inner(
+                                        &prof.name,
+                                        prof.spotify_id.as_deref(),
+                                        true,
+                                    );
+                                }
+                            }
+                            KeyCode::Char('R') if matches!(app.view, View::Album) => {
+                                if let Some(det) = app.album_detail.clone() {
+                                    app.open_album_by_id_inner(det.id, &det.title, true);
+                                }
+                            }
+                            KeyCode::Char('R')
+                                if matches!(app.view, View::Search) && !app.last_search_query.is_empty() =>
+                            {
+                                let q = app.last_search_query.clone();
+                                app.run_search(q, true);
+                            }
+                            KeyCode::Char('R')
+                                if matches!(app.view, View::Settings)
+                                    && (app.spotify.is_logged_in() || app.spotify_open_col.is_some()) =>
+                            {
                                 app.trigger_button(ButtonAction::SpotifyRefresh);
                             }
                             KeyCode::Char('X') if matches!(app.view, View::Settings) && app.spotify.is_logged_in() => {
@@ -3271,7 +3741,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                     app.spotify_open_col = None;
                                     app.spotify_tracks.clear();
                                     app.status = "Back to Settings.".into();
-                                } else if matches!(app.view, View::Artist | View::Settings) {
+                                } else if matches!(app.view, View::Artist | View::Visualizer | View::Settings) {
                                     app.trigger_button(ButtonAction::Home);
                                 }
                             }
