@@ -1204,9 +1204,21 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
                     pill(&t, false, t.accent),
                     Some(ButtonAction::CensorStyle),
                 ),
+                (
+                    if app.lib.hyper_auto_off { " Auto Hyper-Analyze: OFF " } else { " Auto Hyper-Analyze: ON " }.into(),
+                    pill(&t, !app.lib.hyper_auto_off, t.gold),
+                    Some(ButtonAction::ToggleHyperAuto),
+                ),
             ],
         );
-        let images = format!(" Images: {}", app.art.describe());
+        let hyper_state = if app.lib.hyper_auto_off {
+            String::new()
+        } else if let Some(f) = &app.hyper_running {
+            format!(" · Hyper: analyzing {}", f.rsplit('/').next().unwrap_or(f))
+        } else {
+            format!(" · Hyper: {} song plans ready", app.hyper_stats.0)
+        };
+        let images = format!(" Images: {}{hyper_state}", app.art.describe());
         f.render_widget(
             Paragraph::new(Span::styled(fit(&images, body.width as usize), fg(t.dim))),
             Rect::new(body.x, body.y + 1, body.width, 1),
@@ -1912,18 +1924,30 @@ fn cinema_view(f: &mut Frame, app: &mut App, area: Rect) {
                 ButtonAction::ToggleEditBackdrops,
             ) + 1;
         }
+        if x + 5 <= top_bar.right() {
+            x += button(
+                f,
+                &mut app.hits.buttons,
+                x,
+                top_bar.y,
+                " ? ",
+                pill(&t, app.show_hyper_info, t.accent),
+                ButtonAction::ToggleHyperInfo,
+            ) + 1;
+        }
         let hud_lbl = " Hide HUD ";
         let back_lbl = " ← Exit ";
         let gpu_tag = app.cinema.gpu_label();
-        let prop_tag = app.cinema.active_prop.label();
+        let prop_tag = app.cinema.active_model_name.clone().unwrap_or_else(|| "No model".into());
         let fx_tag = app.cinema.active_fx.label();
         let amb_prefix = app
             .cinema
             .active_ambient
             .map(|a| format!("{} · ", a.label()))
             .unwrap_or_default();
+        let sec_prefix = app.cinema.hyper_now().map(|(sec, _)| format!("⚡ {sec} · ")).unwrap_or_default();
         let cam_info = format!(
-            "{amb_prefix}{prop_tag} · {fx_tag} · {gpu_tag} · {:>3}°  ",
+            "{sec_prefix}{amb_prefix}{prop_tag} · {fx_tag} · {gpu_tag} · {:>3}°  ",
             app.cinema.angle_degrees()
         );
         let right_w = width(&cam_info) as u16 + width(hud_lbl) as u16 + width(back_lbl) as u16 + 2;
@@ -1984,7 +2008,7 @@ fn cinema_view(f: &mut Frame, app: &mut App, area: Rect) {
                 );
             }
         }
-        let hint = " c: camera · i: mood backdrops · h: HUD · [/]: nudge sync · S: re-sync · K/Esc: exit ";
+        let hint = " c: camera · i: backdrops · ?: Hyper plan · h: HUD · [/]: sync · K/Esc: exit ";
         f.render_widget(
             Paragraph::new(
                 Line::from(Span::styled(fit(hint, body.width as usize), fg(t.dim)))
@@ -1993,6 +2017,78 @@ fn cinema_view(f: &mut Frame, app: &mut App, area: Rect) {
             Rect::new(body.x, body.bottom() - 1, body.width, 1),
         );
     }
+    if app.show_hyper_info {
+        hyper_info_panel(f, app, body);
+    }
+}
+
+/// Explains what Hyper-Analyze does, and (once run) what it found in this song.
+fn hyper_info_panel(f: &mut Frame, app: &mut App, body: Rect) {
+    let t = app.theme;
+    let w = 78u16.min(body.width.saturating_sub(2));
+    let mut lines: Vec<Line> = vec![
+        Line::from(Span::styled("What Hyper-Analyze does", bold(t.gold))),
+        Line::from(Span::styled(
+            "A slow, deep pass over the whole song (a few seconds) that plans the Cinema edit like a",
+            fg(t.text),
+        )),
+        Line::from(Span::styled("music video editor would, instead of guessing line by line:", fg(t.text))),
+        Line::from(""),
+        Line::from(vec![Span::styled(" 1 Listens  ", bold(t.accent)), Span::styled("decodes the track: loudness, bass & every drum hit", fg(t.text))]),
+        Line::from(vec![Span::styled(" 2 Beat grid ", bold(t.accent)), Span::styled("finds the tempo + downbeats; the camera pulses on real beats", fg(t.text))]),
+        Line::from(vec![Span::styled(" 3 Structure ", bold(t.accent)), Span::styled("repeated lyrics = chorus; energy finds intro, build, drop, bridge", fg(t.text))]),
+        Line::from(vec![Span::styled(" 4 Directs  ", bold(t.accent)), Span::styled("calm parts: slow moves, letterbox, light rays", fg(t.text))]),
+        Line::from(vec![Span::styled("            ", fg(t.text)), Span::styled("drops & choruses: 180° turns, flashes, mirror, giant echo words", fg(t.text))]),
+        Line::from(vec![Span::styled(" 5 Punches  ", bold(t.accent)), Span::styled("the word that lands on the hardest hit gets the impact", fg(t.text))]),
+        Line::from(vec![Span::styled(" 6 Repeats  ", bold(t.accent)), Span::styled("every chorus replays its own choreography, like a real edit", fg(t.text))]),
+        Line::from(vec![Span::styled(" 7 Flow     ", bold(t.accent)), Span::styled("reads each line's delivery: chopper / fast / melodic / chant, triplets", fg(t.text))]),
+        Line::from(vec![Span::styled(" 8 Words    ", bold(t.accent)), Span::styled("rhymes glow gold, held notes shimmer, hook word becomes the echo", fg(t.text))]),
+        Line::from(vec![Span::styled(" 9 Timing   ", bold(t.accent)), Span::styled("moves start ON a beat; shake & snap scale with section + flow", fg(t.text))]),
+        Line::from(vec![Span::styled("10 Breaks   ", bold(t.accent)), Span::styled("instrumental gaps: the camera orbits and hits on every beat", fg(t.text))]),
+        Line::from(vec![Span::styled("11 Look     ", bold(t.accent)), Span::styled("picks the song's own palette, background grade & camera feel", fg(t.text))]),
+        Line::from(vec![Span::styled("            ", fg(t.text)), Span::styled("drops get strobes, split-screen grids & negative flashes", fg(t.text))]),
+        Line::from(vec![Span::styled("12 Models   ", bold(t.accent)), Span::styled("builds new 3D models for objects the lyrics name (truck, dog…)", fg(t.text))]),
+        Line::from(vec![Span::styled("            ", fg(t.text)), Span::styled("drop your own word.obj in the models folder to use it", fg(t.text))]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Runs automatically before songs play (Settings → Auto Hyper-Analyze). y re-runs it.",
+            fg(t.dim),
+        )),
+        Line::from(Span::styled("Batch: itmp hyper-analyze all", fg(t.dim))),
+    ];
+    if let Some((_, note)) = app.cinema.hyper_now() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("Right now: ", bold(t.gold)),
+            Span::styled(fit(note, w.saturating_sub(16) as usize), fg(t.bright)),
+        ]));
+    }
+    if let Some(plan) = &app.cinema.hyper {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("What it found in this song", bold(t.gold))));
+        for s in &plan.summary {
+            lines.push(Line::from(Span::styled(fit(&format!(" • {s}"), w.saturating_sub(4) as usize), fg(t.bright))));
+        }
+    } else if app.hyper_running.is_some() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("Analyzing this song right now…", bold(t.accent))));
+    } else {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            if app.lib.hyper_auto_off {
+                "Not analyzed — turn on Settings → Auto Hyper-Analyze (or press y)"
+            } else {
+                "Analyzing in the background — it'll kick in within a second or two"
+            },
+            bold(t.accent),
+        )));
+    }
+    lines.push(Line::from(Span::styled("Esc / Y / ? to close", fg(t.dim))));
+    let h = (lines.len() as u16 + 2).min(body.height.saturating_sub(1));
+    let r = Rect::new(body.x + (body.width.saturating_sub(w)) / 2, body.y + (body.height.saturating_sub(h)) / 2, w, h);
+    f.render_widget(Clear, r);
+    f.render_widget(overlay(&t, "⚡ Hyper-Analyze".into(), t.gold), r);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner(r));
 }
 
 // ---------------------------------------------------------------------------

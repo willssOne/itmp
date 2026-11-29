@@ -266,7 +266,7 @@ impl AudioSpectrum {
 }
 
 /// Iterative Cooley-Tukey radix-2 FFT (power-of-two length).
-fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
+pub(crate) fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     let mut j = 0usize;
     for i in 1..n {

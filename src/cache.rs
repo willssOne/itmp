@@ -92,6 +92,9 @@ pub struct Library {
     /// Persisted playback volume (0..=100).
     #[serde(default)]
     pub volume: Option<i32>,
+    /// Auto Hyper-Analyze is ON unless this is set
+    #[serde(default)]
+    pub hyper_auto_off: bool,
 }
 
 pub fn home_dir() -> PathBuf {

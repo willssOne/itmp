@@ -1,14 +1,14 @@
-//! Procedural 3D wireframe prop library (36 distinct 3D models!) triggered by lyrics.
+//! Procedural 3D wireframe prop library (52 distinct 3D models) triggered by lyrics.
 //!
-//! When a lyric mentions e.g. "chanel", "rolex", "jet", "rocket", "guitar", "mic", "jordans",
-//! "shades", "champagne", "trophy", "rose", "butterfly", "ghost", "alien", "katana", "diamond",
-//! "tonka", "space", "crown", "money", etc., the matching 3D wireframe model pops in off to
-//! the side the exact millisecond that word is spoken and spins in 3D on the GPU!
+//! A model only appears on a lyric line that actually mentions its object. The line is
+//! scored with strong keywords, weaker context words and multi-word phrases ("on my wrist",
+//! "ice cold", "secured the bag"), then nudged by what the whole song keeps talking about,
+//! so ambiguous words ("ice", "bag", "chopper", "ring") resolve to the right model.
 
-use crate::mood::Mood;
+use std::collections::HashMap;
 use std::f32::consts::PI;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PropKind {
     ChanelBag,
     Diamond,
@@ -46,51 +46,46 @@ pub enum PropKind {
     AlienHead,
     Sword,
     Hourglass,
+    // ── 16 more ──
+    Snowflake,
+    BrokenHeart,
+    Cloud,
+    Phone,
+    Key,
+    Yacht,
+    Pill,
+    Cross,
+    Eye,
+    Dice,
+    MoneyBag,
+    Mountain,
+    Tornado,
+    Bomb,
+    Handcuffs,
+    Ring,
 }
 
 impl PropKind {
-    pub const ALL: [PropKind; 36] = [
-        PropKind::ChanelBag,
-        PropKind::Diamond,
-        PropKind::SportsCar,
-        PropKind::Crown,
-        PropKind::CashStack,
-        PropKind::PlanetSaturn,
-        PropKind::Flame,
-        PropKind::Heart,
-        PropKind::Skull,
-        PropKind::Lightning,
-        PropKind::OceanWave,
-        PropKind::Wings,
-        PropKind::BladeStar,
-        PropKind::MusicNote,
-        PropKind::CitySkyline,
-        PropKind::CrystalPrism,
-        PropKind::WatchRolex,
-        PropKind::PrivateJet,
-        PropKind::Helicopter,
-        PropKind::Rocket,
-        PropKind::Guitar,
-        PropKind::Microphone,
-        PropKind::Headphones,
-        PropKind::Sneaker,
-        PropKind::Sunglasses,
-        PropKind::ChampagneBottle,
-        PropKind::Trophy,
-        PropKind::Rose,
-        PropKind::Butterfly,
-        PropKind::MoonCrescent,
-        PropKind::SunBurst,
-        PropKind::EarthGlobe,
-        PropKind::Ghost,
-        PropKind::AlienHead,
-        PropKind::Sword,
-        PropKind::Hourglass,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [PropKind; 52] = [
+        PropKind::ChanelBag, PropKind::Diamond, PropKind::SportsCar, PropKind::Crown,
+        PropKind::CashStack, PropKind::PlanetSaturn, PropKind::Flame, PropKind::Heart,
+        PropKind::Skull, PropKind::Lightning, PropKind::OceanWave, PropKind::Wings,
+        PropKind::BladeStar, PropKind::MusicNote, PropKind::CitySkyline, PropKind::CrystalPrism,
+        PropKind::WatchRolex, PropKind::PrivateJet, PropKind::Helicopter, PropKind::Rocket,
+        PropKind::Guitar, PropKind::Microphone, PropKind::Headphones, PropKind::Sneaker,
+        PropKind::Sunglasses, PropKind::ChampagneBottle, PropKind::Trophy, PropKind::Rose,
+        PropKind::Butterfly, PropKind::MoonCrescent, PropKind::SunBurst, PropKind::EarthGlobe,
+        PropKind::Ghost, PropKind::AlienHead, PropKind::Sword, PropKind::Hourglass,
+        PropKind::Snowflake, PropKind::BrokenHeart, PropKind::Cloud, PropKind::Phone,
+        PropKind::Key, PropKind::Yacht, PropKind::Pill, PropKind::Cross,
+        PropKind::Eye, PropKind::Dice, PropKind::MoneyBag, PropKind::Mountain,
+        PropKind::Tornado, PropKind::Bomb, PropKind::Handcuffs, PropKind::Ring,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            PropKind::ChanelBag => "Chanel Bag",
+            PropKind::ChanelBag => "Designer Bag",
             PropKind::Diamond => "Diamond",
             PropKind::SportsCar => "Whip",
             PropKind::Crown => "Crown",
@@ -102,7 +97,7 @@ impl PropKind {
             PropKind::Lightning => "Lightning",
             PropKind::OceanWave => "Wave",
             PropKind::Wings => "Wings",
-            PropKind::BladeStar => "Chrome Star",
+            PropKind::BladeStar => "Star",
             PropKind::MusicNote => "Sound",
             PropKind::CitySkyline => "Skyline",
             PropKind::CrystalPrism => "Prism",
@@ -119,270 +114,404 @@ impl PropKind {
             PropKind::Trophy => "Trophy",
             PropKind::Rose => "Rose",
             PropKind::Butterfly => "Butterfly",
-            PropKind::MoonCrescent => "Crescent",
+            PropKind::MoonCrescent => "Moon",
             PropKind::SunBurst => "Sun",
             PropKind::EarthGlobe => "Globe",
             PropKind::Ghost => "Ghost",
             PropKind::AlienHead => "Alien",
             PropKind::Sword => "Katana",
             PropKind::Hourglass => "Hourglass",
+            PropKind::Snowflake => "Snowflake",
+            PropKind::BrokenHeart => "Broken Heart",
+            PropKind::Cloud => "Cloud",
+            PropKind::Phone => "Phone",
+            PropKind::Key => "Key",
+            PropKind::Yacht => "Yacht",
+            PropKind::Pill => "Pill",
+            PropKind::Cross => "Cross",
+            PropKind::Eye => "Eye",
+            PropKind::Dice => "Dice",
+            PropKind::MoneyBag => "Money Bag",
+            PropKind::Mountain => "Mountain",
+            PropKind::Tornado => "Tornado",
+            PropKind::Bomb => "Bomb",
+            PropKind::Handcuffs => "Cuffs",
+            PropKind::Ring => "Ring",
         }
-    }
-
-    /// Fallback ambient 3D prop matched to any of the 18 moods + line hash for rich variety.
-    pub fn for_mood(mood: Mood, seed: u64) -> Self {
-        let pool: &[PropKind] = match mood {
-            Mood::NightDrive => &[PropKind::SportsCar, PropKind::Sunglasses, PropKind::CitySkyline],
-            Mood::Luxury => &[PropKind::Diamond, PropKind::ChanelBag, PropKind::WatchRolex, PropKind::Crown],
-            Mood::Cyber => &[PropKind::PlanetSaturn, PropKind::AlienHead, PropKind::Rocket, PropKind::BladeStar],
-            Mood::Rage => &[PropKind::Lightning, PropKind::Flame, PropKind::Skull, PropKind::Sword],
-            Mood::Melancholy => &[PropKind::MoonCrescent, PropKind::Hourglass, PropKind::Ghost],
-            Mood::Ocean => &[PropKind::OceanWave, PropKind::CrystalPrism, PropKind::Butterfly],
-            Mood::Love => &[PropKind::Heart, PropKind::Rose, PropKind::Butterfly],
-            Mood::Nature => &[PropKind::Butterfly, PropKind::SunBurst, PropKind::CrystalPrism],
-            Mood::NeonCity => &[PropKind::CitySkyline, PropKind::Sunglasses, PropKind::BladeStar],
-            Mood::DesertSunset => &[PropKind::SunBurst, PropKind::Hourglass, PropKind::SportsCar],
-            Mood::ArcticIce => &[PropKind::Diamond, PropKind::CrystalPrism, PropKind::MoonCrescent],
-            Mood::ClubLaser => &[PropKind::ChampagneBottle, PropKind::Headphones, PropKind::MusicNote],
-            Mood::TokyoDrift => &[PropKind::Sword, PropKind::SportsCar, PropKind::CitySkyline],
-            Mood::GothCathedral => &[PropKind::Ghost, PropKind::Wings, PropKind::Skull, PropKind::MoonCrescent],
-            Mood::RetroVHS => &[PropKind::Sunglasses, PropKind::Headphones, PropKind::Guitar, PropKind::SunBurst],
-            Mood::VolcanicAsh => &[PropKind::Flame, PropKind::Skull, PropKind::Lightning],
-            Mood::CloudHeaven => &[PropKind::PrivateJet, PropKind::Wings, PropKind::SunBurst],
-            Mood::UndergroundSubway => &[PropKind::Microphone, PropKind::Sneaker, PropKind::Headphones],
-        };
-        pool[(seed as usize) % pool.len()]
     }
 }
 
+use PropKind as P;
+
+/// Strong = names the object outright (one is enough). Weak = only counts with support
+/// from another hint, a phrase, or the song's overall theme.
+const STRONG: f32 = 3.0;
+const WEAK: f32 = 1.2;
+/// Score a line needs before a model is shown.
+const THRESHOLD: f32 = 2.9;
+
+const KEYWORDS: &[(PropKind, f32, &[&str])] = &[
+    (P::ChanelBag, STRONG, &["chanel", "birkin", "hermes", "prada", "gucci", "vuitton", "balenciaga", "balenci", "dior", "fendi", "goyard", "purse", "handbag"]),
+    (P::ChanelBag, WEAK, &["designer", "louis", "lv", "fashion", "fur", "chinchilla", "bag", "bags"]),
+    (P::WatchRolex, STRONG, &["rolex", "patek", "audemars", "richard", "watch", "watches", "bustdown", "rollie", "presidential", "wristwatch"]),
+    (P::WatchRolex, WEAK, &["wrist", "ap", "clock", "ticking", "tick"]),
+    (P::Diamond, STRONG, &["diamond", "diamonds", "vvs", "vvs1", "baguettes", "jewels", "jewelry", "carat", "carats"]),
+    (P::Diamond, WEAK, &["ice", "iced", "icy", "chain", "chains", "bling", "rocks", "frost", "flooded", "pendant", "glacier"]),
+    (P::CrystalPrism, STRONG, &["crystal", "crystals", "prism", "quartz"]),
+    (P::PrivateJet, STRONG, &["jet", "jets", "plane", "planes", "airplane", "g5", "g6", "gulfstream", "airport", "pilot", "runway"]),
+    (P::PrivateJet, WEAK, &["flight", "flights", "takeoff", "private", "landed", "miles", "overseas"]),
+    (P::Helicopter, STRONG, &["helicopter", "heli", "rotor"]),
+    (P::Helicopter, WEAK, &["chopper", "choppers"]),
+    (P::Rocket, STRONG, &["rocket", "rockets", "spaceship", "astronaut", "liftoff", "nasa"]),
+    (P::Rocket, WEAK, &["launch", "blastoff", "boost"]),
+    (P::SportsCar, STRONG, &["lambo", "lamborghini", "ferrari", "porsche", "urus", "trackhawk", "hellcat", "mclaren", "bugatti", "benz", "mercedes", "maybach", "bentley", "rari", "tonka", "coupe", "corvette", "bmw", "audi", "tesla", "camaro", "charger", "gle", "cullinan", "wraith", "ghost_rr"]),
+    (P::SportsCar, WEAK, &["whip", "car", "cars", "foreign", "highway", "skrrt", "engine", "tires", "drift", "drifting", "speeding", "dashboard", "horsepower", "vroom", "racing", "race"]),
+    (P::Sneaker, STRONG, &["sneakers", "sneaker", "jordans", "jordan", "nike", "nikes", "yeezys", "yeezy", "dunks", "air", "forces", "kicks", "shoes", "boots", "rick", "owens"]),
+    (P::Sunglasses, STRONG, &["shades", "sunglasses", "glasses", "cartier", "cartiers", "goggles", "visor"]),
+    (P::Sunglasses, WEAK, &["tint", "tinted", "lenses"]),
+    (P::ChampagneBottle, STRONG, &["champagne", "bottle", "bottles", "ace", "dom", "perignon", "moet", "henny", "hennessy", "wine", "liquor", "tequila", "vodka", "shots", "toast"]),
+    (P::ChampagneBottle, WEAK, &["drink", "drinks", "drinking", "drunk", "pour", "pouring", "party", "club", "vip", "cup", "sip", "sipping"]),
+    (P::Pill, STRONG, &["pill", "pills", "xan", "xans", "xanax", "perc", "percs", "percocet", "molly", "addy", "adderall", "meds", "medicine", "capsule", "tablet", "prescription", "pharmacy"]),
+    (P::Pill, WEAK, &["lean", "pop", "popping", "dose", "high"]),
+    (P::Trophy, STRONG, &["trophy", "trophies", "champion", "champions", "championship", "medal", "medals", "grammy", "grammys", "award", "awards", "ring_title"]),
+    (P::Trophy, WEAK, &["winner", "winning", "victory", "champ", "win", "won", "mvp"]),
+    (P::Crown, STRONG, &["crown", "crowned", "throne", "king", "kings", "queen", "queens", "royal", "royalty", "prince", "princess"]),
+    (P::Crown, WEAK, &["goat", "boss", "legend", "ruler", "reign", "empire"]),
+    (P::CashStack, STRONG, &["money", "cash", "bands", "racks", "dollar", "dollars", "hundreds", "benjamins", "blue", "blues", "guap", "rubberband", "rubberbands"]),
+    (P::CashStack, WEAK, &["million", "millions", "billion", "billions", "bread", "bank", "paid", "checks", "check", "rich", "wealth", "paper", "stack", "stacks", "commas", "count", "counting", "fortune", "pockets"]),
+    (P::MoneyBag, STRONG, &["moneybag", "moneybags", "duffel", "duffle", "sack", "sacks"]),
+    (P::MoneyBag, WEAK, &["bag", "bags", "secured", "loot"]),
+    (P::AlienHead, STRONG, &["alien", "aliens", "martian", "martians", "ufo", "ufos", "extraterrestrial", "2093"]),
+    (P::PlanetSaturn, STRONG, &["space", "planet", "planets", "mars", "galaxy", "galaxies", "orbit", "universe", "cosmos", "saturn", "jupiter", "nebula", "outerspace"]),
+    (P::EarthGlobe, STRONG, &["world", "earth", "globe", "global", "worldwide", "international", "countries", "continents"]),
+    (P::EarthGlobe, WEAK, &["everywhere", "map", "planet_earth", "travel", "traveling"]),
+    (P::MoonCrescent, STRONG, &["moon", "moonlight", "crescent", "lunar", "moonwalk"]),
+    (P::MoonCrescent, WEAK, &["midnight", "3am", "4am", "insomnia", "tonight", "night", "nights"]),
+    (P::SunBurst, STRONG, &["sun", "sunshine", "sunny", "sunrise", "sunset", "sunlight", "daylight"]),
+    (P::SunBurst, WEAK, &["summer", "morning", "bright", "shine", "shining", "glow", "glowing", "desert", "beach"]),
+    (P::Guitar, STRONG, &["guitar", "guitars", "rockstar", "rockstars", "riff", "riffs", "strings", "amp", "amps", "solo"]),
+    (P::Guitar, WEAK, &["rock", "punk", "band", "concert", "stage", "mosh", "moshpit"]),
+    (P::Microphone, STRONG, &["mic", "microphone", "booth", "studio", "mixtape", "verse", "verses"]),
+    (P::Microphone, WEAK, &["rap", "rapper", "rappers", "spit", "bars", "record", "recording", "freestyle", "flow"]),
+    (P::Headphones, STRONG, &["headphones", "headphone", "earbuds", "beats_by", "airpods"]),
+    (P::Headphones, WEAK, &["listen", "listening", "stereo", "volume", "loud", "speakers", "speaker", "playlist"]),
+    (P::MusicNote, STRONG, &["music", "melody", "melodies", "song", "songs", "radio", "symphony", "piano"]),
+    (P::MusicNote, WEAK, &["sound", "beat", "beats", "bass", "sing", "singing", "voice", "hum", "dance", "dancing"]),
+    (P::Rose, STRONG, &["rose", "roses", "flower", "flowers", "petal", "petals", "bouquet", "tulip", "lily"]),
+    (P::Rose, WEAK, &["bloom", "blooming", "garden", "valentine"]),
+    (P::Butterfly, STRONG, &["butterfly", "butterflies", "moth", "moths", "cocoon", "caterpillar"]),
+    (P::Butterfly, WEAK, &["transform", "metamorphosis"]),
+    (P::Heart, STRONG, &["heart", "hearts", "love", "loving", "lover", "lovers", "valentine", "romance"]),
+    (P::Heart, WEAK, &["kiss", "kisses", "crush", "darling", "babe", "soulmate", "forever", "adore"]),
+    (P::BrokenHeart, STRONG, &["heartbreak", "heartbroken", "heartbreaker", "brokenhearted"]),
+    (P::BrokenHeart, WEAK, &["broken", "broke", "break", "breakup", "shattered", "betrayed", "lied", "lies", "cheated", "cheat", "leave", "left", "gone", "miss", "missing", "alone", "lonely"]),
+    (P::Ghost, STRONG, &["ghost", "ghosts", "phantom", "phantoms", "spirit", "spirits", "haunt", "haunted", "haunting", "poltergeist"]),
+    (P::Ghost, WEAK, &["invisible", "vanish", "vanished", "disappear", "ghosted"]),
+    (P::Skull, STRONG, &["skull", "skulls", "skeleton", "bones", "grave", "graveyard", "coffin", "casket", "tombstone", "reaper"]),
+    (P::Skull, WEAK, &["dead", "die", "dying", "death", "kill", "killer", "rip", "poison", "toxic", "vamp", "vampire", "murder", "funeral"]),
+    (P::Sword, STRONG, &["sword", "swords", "blade", "blades", "katana", "samurai", "knife", "knives", "dagger", "ninja"]),
+    (P::Sword, WEAK, &["slice", "sharp", "warrior", "war", "battle", "slash"]),
+    (P::Flame, STRONG, &["fire", "flame", "flames", "burn", "burning", "burned", "burnt", "lava", "inferno", "blaze", "blazing", "fireball"]),
+    (P::Flame, WEAK, &["hot", "heat", "lit", "smoke", "smoking", "ashes", "hell", "demon", "demons", "devil", "torch", "spicy"]),
+    (P::Lightning, STRONG, &["lightning", "thunder", "thunderstorm", "storm", "storms", "electric", "electricity", "volts", "voltage", "zeus", "shock"]),
+    (P::Lightning, WEAK, &["flash", "energy", "power", "charged", "crazy", "psycho", "riot", "chaos", "static"]),
+    (P::OceanWave, STRONG, &["ocean", "oceans", "wave", "waves", "surf", "surfing", "sea", "seas", "tide", "tsunami", "shore"]),
+    (P::OceanWave, WEAK, &["water", "drown", "drowning", "swim", "swimming", "splash", "flood", "deep", "drip", "dripping", "wet"]),
+    (P::Cloud, STRONG, &["cloud", "clouds", "cloudy", "sky", "skies", "rain", "raining", "rainy", "fog", "foggy"]),
+    (P::Cloud, WEAK, &["tears", "cry", "crying", "grey", "gray", "weather", "overcast"]),
+    (P::Wings, STRONG, &["wings", "wing", "angel", "angels", "heaven", "halo", "feathers", "feather"]),
+    (P::Wings, WEAK, &["fly", "flying", "bird", "birds", "eagle", "soar", "soaring", "float", "floating"]),
+    (P::Hourglass, STRONG, &["hourglass", "hourglasses"]),
+    (P::Hourglass, WEAK, &["wait", "waiting", "past", "future", "memory", "memories", "yesterday", "tomorrow", "years", "time", "timeless", "hours", "minutes", "seconds", "late", "forever"]),
+    (P::CitySkyline, STRONG, &["city", "cities", "skyline", "skyscraper", "skyscrapers", "penthouse", "downtown", "tokyo", "paris", "london", "miami", "atlanta", "nyc", "vegas", "la"]),
+    (P::CitySkyline, WEAK, &["tower", "towers", "street", "streets", "neon", "subway", "block", "hood", "uptown", "lights"]),
+    (P::BladeStar, STRONG, &["star", "stars", "superstar", "superstars", "starlight", "shooting"]),
+    (P::BladeStar, WEAK, &["famous", "fame", "sparkle", "sparkling", "shiny", "twinkle"]),
+    (P::Snowflake, STRONG, &["snow", "snowflake", "snowflakes", "blizzard", "frozen", "freezing", "freeze", "winter", "snowing", "subzero", "arctic"]),
+    (P::Snowflake, WEAK, &["cold", "chill", "chilly", "frost", "frosty", "ice", "icy"]),
+    (P::Phone, STRONG, &["phone", "phones", "iphone", "cellphone", "facetime", "voicemail", "texts", "texting", "dms", "dm", "hotline", "ringtone"]),
+    (P::Phone, WEAK, &["call", "calls", "calling", "called", "text", "texted", "ring", "ringing", "answer", "dial", "notifications"]),
+    (P::Key, STRONG, &["key", "keys", "keyhole", "padlock", "unlock", "unlocked", "locked", "lock"]),
+    (P::Key, WEAK, &["door", "doors", "open", "secret", "secrets"]),
+    (P::Yacht, STRONG, &["yacht", "yachts", "boat", "boats", "ship", "ships", "sailing", "sail", "cruise", "anchor", "captain", "jetski"]),
+    (P::Yacht, WEAK, &["dock", "harbor", "marina", "island", "islands", "sailor"]),
+    (P::Cross, STRONG, &["cross", "crosses", "jesus", "christ", "church", "pray", "praying", "prayer", "prayers", "bible", "amen", "gospel", "blessed", "bless", "blessings", "faith", "lord"]),
+    (P::Cross, WEAK, &["god", "holy", "sin", "sins", "sinner", "saint", "saints", "preacher", "grace"]),
+    (P::Eye, STRONG, &["eye", "eyes", "eyeball", "stare", "staring", "watching", "watchin", "illuminati", "vision", "visions"]),
+    (P::Eye, WEAK, &["see", "seen", "look", "looking", "glare", "witness", "spy"]),
+    (P::Dice, STRONG, &["dice", "casino", "gamble", "gambling", "gambler", "jackpot", "roulette", "poker", "blackjack", "craps"]),
+    (P::Dice, WEAK, &["luck", "lucky", "bet", "betting", "odds", "risk", "chance", "roll", "rolling"]),
+    (P::Mountain, STRONG, &["mountain", "mountains", "summit", "peak", "everest", "cliff", "hill", "hills"]),
+    (P::Mountain, WEAK, &["climb", "climbing", "top", "higher", "altitude"]),
+    (P::Tornado, STRONG, &["tornado", "tornados", "tornadoes", "twister", "hurricane", "cyclone", "whirlwind", "vortex"]),
+    (P::Tornado, WEAK, &["spin", "spinning", "spiral", "dizzy", "wind", "windy"]),
+    (P::Bomb, STRONG, &["bomb", "bombs", "nuke", "nuclear", "dynamite", "tnt", "grenade", "explode", "explosion", "explosive", "detonate", "kaboom"]),
+    (P::Bomb, WEAK, &["boom", "blast", "blow", "blew", "bang"]),
+    (P::Handcuffs, STRONG, &["handcuffs", "cuffs", "cuffed", "jail", "prison", "cell_block", "police", "cops", "cop", "arrested", "arrest", "locked_up", "sentence", "felony", "warrant", "feds"]),
+    (P::Handcuffs, WEAK, &["sirens", "judge", "court", "bail", "trapped", "guilty", "law"]),
+    (P::Ring, STRONG, &["wedding", "engaged", "engagement", "marry", "married", "proposal", "propose", "fiance", "fiancee", "wifey", "bride"]),
+    (P::Ring, WEAK, &["ring", "rings", "vows", "wife", "husband"]),
+];
+
+/// Multi-word phrases (checked against the whole line). Positive weights pick a model,
+/// negative weights veto a misleading keyword ("ice cold" is not a diamond).
+const PHRASES: &[(PropKind, f32, &str)] = &[
+    (P::WatchRolex, 4.0, "on my wrist"),
+    (P::WatchRolex, 4.0, "bust down"),
+    (P::WatchRolex, 2.5, "what time"),
+    (P::Diamond, 3.0, "ice on"),
+    (P::Diamond, 3.0, "iced out"),
+    (P::Diamond, 3.0, "on my neck"),
+    (P::Diamond, 2.5, "my chain"),
+    (P::Diamond, -4.0, "ice cold"),
+    (P::Snowflake, 4.0, "ice cold"),
+    (P::Snowflake, 3.0, "so cold"),
+    (P::Snowflake, 3.0, "cold hearted"),
+    (P::Snowflake, 3.0, "cold heart"),
+    (P::MoneyBag, 5.0, "secure the bag"),
+    (P::MoneyBag, 5.0, "secured the bag"),
+    (P::MoneyBag, 4.0, "get the bag"),
+    (P::MoneyBag, 4.0, "in the bag"),
+    (P::MoneyBag, 4.0, "bag up"),
+    (P::ChanelBag, -2.0, "the bag"),
+    (P::CashStack, 4.0, "make it rain"),
+    (P::CashStack, 3.5, "count it up"),
+    (P::CashStack, 3.0, "big bank"),
+    (P::CashStack, 3.0, "get money"),
+    (P::PrivateJet, 4.0, "private jet"),
+    (P::PrivateJet, 4.0, "first class"),
+    (P::PrivateJet, 3.0, "took off"),
+    (P::Helicopter, 4.0, "chopper in the sky"),
+    (P::Helicopter, 3.0, "chopper fly"),
+    (P::SportsCar, 1.4, "pull up"),
+    (P::SportsCar, 1.4, "pulled up"),
+    (P::SportsCar, 3.0, "big body"),
+    (P::SportsCar, 3.0, "hit the gas"),
+    (P::SportsCar, 3.0, "top down"),
+    (P::SportsCar, 3.0, "drop top"),
+    (P::Flame, 4.0, "on fire"),
+    (P::Flame, 3.0, "set it off"),
+    (P::BrokenHeart, 5.0, "broke my heart"),
+    (P::BrokenHeart, 5.0, "broken heart"),
+    (P::BrokenHeart, 4.0, "break my heart"),
+    (P::BrokenHeart, 4.0, "left me"),
+    (P::BrokenHeart, 3.0, "you lied"),
+    (P::Heart, -3.0, "broke my heart"),
+    (P::Heart, -3.0, "broken heart"),
+    (P::Heart, -2.0, "break my heart"),
+    (P::Heart, 3.0, "i love you"),
+    (P::Heart, 3.0, "fell in love"),
+    (P::Rocket, 4.0, "to the moon"),
+    (P::Rocket, 3.0, "blast off"),
+    (P::MoonCrescent, -2.0, "to the moon"),
+    (P::Cloud, 3.0, "in the sky"),
+    (P::Cloud, 3.0, "head in the clouds"),
+    (P::Wings, 3.0, "up in heaven"),
+    (P::Skull, 4.0, "rest in peace"),
+    (P::Skull, 3.0, "six feet"),
+    (P::Skull, 3.0, "6 feet"),
+    (P::Crown, 3.5, "king of"),
+    (P::Crown, 3.0, "on the throne"),
+    (P::Phone, 4.0, "hit my phone"),
+    (P::Phone, 4.0, "call me"),
+    (P::Phone, 3.5, "pick up"),
+    (P::Phone, 3.0, "hit my line"),
+    (P::Phone, 3.0, "blowing up my phone"),
+    (P::Ring, -3.0, "phone ring"),
+    (P::Ring, -3.0, "ring ring"),
+    (P::Trophy, 4.0, "number one"),
+    (P::Trophy, 3.0, "we won"),
+    (P::Eye, 3.5, "all eyes on me"),
+    (P::Eye, 3.0, "third eye"),
+    (P::Eye, 3.0, "can't see"),
+    (P::Handcuffs, 4.0, "locked up"),
+    (P::Handcuffs, 3.5, "behind bars"),
+    (P::Key, -3.0, "locked up"),
+    (P::Key, -2.0, "low key"),
+    (P::Key, -2.0, "lowkey"),
+    (P::Dice, 3.5, "roll the dice"),
+    (P::Dice, 3.0, "take a chance"),
+    (P::Mountain, 3.5, "on top"),
+    (P::Mountain, 3.0, "to the top"),
+    (P::Bomb, 3.5, "blow up"),
+    (P::Bomb, 3.0, "blew up"),
+    (P::Bomb, 3.0, "tick tick"),
+    (P::Tornado, 3.0, "spin the block"),
+    (P::OceanWave, 3.5, "catch a wave"),
+    (P::OceanWave, 3.0, "under water"),
+    (P::OceanWave, 3.0, "underwater"),
+    (P::Hourglass, 4.0, "running out of time"),
+    (P::Hourglass, 3.0, "no time"),
+    (P::Hourglass, 3.0, "out of time"),
+    (P::Cross, 3.5, "oh my god"),
+    (P::Cross, 3.0, "thank god"),
+    (P::Pill, 3.0, "pop a"),
+    (P::Pill, -2.0, "pop out"),
+    (P::Pill, -2.0, "pop up"),
+    (P::Pill, -2.0, "high school"),
+    (P::Sunglasses, 3.0, "tinted windows"),
+    (P::SportsCar, 2.0, "tinted windows"),
+    (P::Guitar, 3.5, "rock star"),
+    (P::Microphone, 3.0, "on the mic"),
+    (P::Sneaker, 3.0, "on my feet"),
+    (P::Sneaker, 2.5, "new shoes"),
+    (P::Ghost, 3.5, "ghost me"),
+    (P::Ghost, 2.5, "like a ghost"),
+];
+
+/// Lowercased tokens of `s` (letters/digits only; apostrophes dropped: "i'm" -> "im").
+fn tokens_of(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .replace(['\'', '’'], "")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn keyword_hits(tok: &str) -> impl Iterator<Item = (PropKind, f32)> + '_ {
+    let singular = tok.strip_suffix('s').filter(|s| s.len() >= 3);
+    KEYWORDS.iter().filter_map(move |&(kind, w, words)| {
+        if words.contains(&tok) || singular.is_some_and(|s| words.contains(&s)) {
+            Some((kind, w))
+        } else {
+            None
+        }
+    })
+}
+
+#[derive(Default, Clone)]
+struct LineScore {
+    scores: HashMap<PropKind, f32>,
+    /// Word index that best names each model (where it pops in)
+    trigger: HashMap<PropKind, (usize, f32)>,
+}
+
+fn score_line(words: &[crate::lyrics::LrcWord], line_text: &str) -> LineScore {
+    let mut ls = LineScore::default();
+    // Keywords per word (a model's weight counts once per distinct word, max 2 words)
+    let mut counted: HashMap<PropKind, u8> = HashMap::new();
+    for (wi, w) in words.iter().enumerate() {
+        for tok in tokens_of(&w.text) {
+            let mut best_here: HashMap<PropKind, f32> = HashMap::new();
+            for (kind, wt) in keyword_hits(&tok) {
+                let e = best_here.entry(kind).or_insert(0.0);
+                *e = e.max(wt);
+            }
+            for (kind, wt) in best_here {
+                let c = counted.entry(kind).or_insert(0);
+                if *c >= 2 {
+                    continue;
+                }
+                *c += 1;
+                *ls.scores.entry(kind).or_insert(0.0) += wt;
+                let t = ls.trigger.entry(kind).or_insert((wi, 0.0));
+                if wt > t.1 {
+                    *t = (wi, wt);
+                }
+            }
+        }
+    }
+    // Phrases (match on token boundaries)
+    let line_toks = tokens_of(line_text).join(" ");
+    let padded = format!(" {line_toks} ");
+    for &(kind, wt, phrase) in PHRASES {
+        let ph = tokens_of(phrase).join(" ");
+        if let Some(byte_at) = padded.find(&format!(" {ph} ")) {
+            *ls.scores.entry(kind).or_insert(0.0) += wt;
+            if wt > 0.0 {
+                // Trigger on the last word of the phrase ("on my WRIST")
+                let words_before = padded[..byte_at].split_whitespace().count();
+                let last_tok = words_before + ph.split(' ').count() - 1;
+                let wi = word_index_for_token(words, last_tok);
+                let t = ls.trigger.entry(kind).or_insert((wi, 0.0));
+                if wt >= t.1 {
+                    *t = (wi, wt);
+                }
+            }
+        }
+    }
+    ls
+}
+
+fn word_index_for_token(words: &[crate::lyrics::LrcWord], tok_idx: usize) -> usize {
+    let mut n = 0usize;
+    for (wi, w) in words.iter().enumerate() {
+        n += tokens_of(&w.text).len();
+        if n > tok_idx {
+            return wi;
+        }
+    }
+    words.len().saturating_sub(1)
+}
+
+/// Whole-song analysis: which (if any) model each line should show, and the index of the
+/// word that triggers it. The song's recurring themes boost weak/ambiguous mentions, and
+/// identical lines (choruses) always get the same model.
+pub fn analyze_song_props(lines: &[crate::lyrics::LrcLine]) -> Vec<Option<(PropKind, usize)>> {
+    let scored: Vec<LineScore> = lines.iter().map(|l| score_line(&l.words, &l.text)).collect();
+
+    // Song themes: how many lines lean toward each model (strong-ish lines count more)
+    let mut theme: HashMap<PropKind, f32> = HashMap::new();
+    for ls in &scored {
+        for (&k, &v) in &ls.scores {
+            if v > 0.0 {
+                *theme.entry(k).or_insert(0.0) += if v >= STRONG { 1.0 } else { 0.15 };
+            }
+        }
+    }
+
+    let mut chorus: HashMap<String, Option<PropKind>> = HashMap::new();
+    let mut out = Vec::with_capacity(lines.len());
+    for (li, ls) in scored.iter().enumerate() {
+        let key = tokens_of(&lines[li].text).join(" ");
+        let mut best: Option<(PropKind, f32)> = None;
+        for (&k, &v) in &ls.scores {
+            if v <= 0.0 {
+                continue;
+            }
+            let boost = theme.get(&k).copied().unwrap_or(0.0).min(3.0) * 0.40;
+            let total = v + boost;
+            let better = match best {
+                None => true,
+                Some((bk, bv)) => total > bv + 1e-4 || ((total - bv).abs() <= 1e-4 && (k as u8) < (bk as u8)),
+            };
+            if better {
+                best = Some((k, total));
+            }
+        }
+        let mut pick = best.filter(|&(_, v)| v >= THRESHOLD).map(|(k, _)| k);
+        if !key.is_empty() {
+            match chorus.get(&key) {
+                Some(&prev) => pick = prev,
+                None => {
+                    chorus.insert(key, pick);
+                }
+            }
+        }
+        out.push(pick.map(|k| {
+            let wi = ls.trigger.get(&k).map(|t| t.0).unwrap_or(0);
+            (k, wi.min(lines[li].words.len().saturating_sub(1)))
+        }));
+    }
+    out
+}
+
+/// Single-line convenience (no song context).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn detect_prop_for_lyric(line_text: &str) -> Option<PropKind> {
-    let lower = line_text.to_ascii_lowercase();
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
+    let words: Vec<crate::lyrics::LrcWord> = line_text
+        .split_whitespace()
+        .map(|t| crate::lyrics::LrcWord { text: t.into(), start: 0.0, end: 0.0, is_adlib: false })
         .collect();
-    detect_prop_from_tokens(&tokens)
-}
-
-pub fn detect_prop_word(words: &[crate::lyrics::LrcWord]) -> Option<(PropKind, usize)> {
-    for (i, w) in words.iter().enumerate() {
-        if let Some(kind) = detect_prop_for_lyric(&w.text) {
-            return Some((kind, i));
-        }
-    }
-    None
-}
-
-fn detect_prop_from_tokens(tokens: &[&str]) -> Option<PropKind> {
-    const RULES: &[(PropKind, &[&str])] = &[
-        (
-            PropKind::ChanelBag,
-            &[
-                "chanel", "birkin", "hermes", "bag", "bags", "purse", "prada", "gucci", "louis",
-                "vuitton", "lv", "balenci", "balenciaga", "dior", "fendi", "designer", "chinchilla",
-                "fur", "fashion",
-            ],
-        ),
-        (
-            PropKind::WatchRolex,
-            &[
-                "rolex", "patek", "audemars", "ap", "watch", "watches", "bustdown", "clock",
-                "tick", "ticking", "hours", "minutes", "late",
-            ],
-        ),
-        (
-            PropKind::Diamond,
-            &[
-                "diamond", "diamonds", "vvs", "ice", "iced", "chain", "chains", "bling", "jewels",
-                "jewelry", "frost", "frozen", "crystal", "glacier",
-            ],
-        ),
-        (
-            PropKind::PrivateJet,
-            &[
-                "jet", "jets", "plane", "airplane", "flight", "private", "g5", "airport",
-                "takeoff", "miles", "firstclass",
-            ],
-        ),
-        (
-            PropKind::Helicopter,
-            &["chopper", "heli", "helicopter", "rotor"],
-        ),
-        (
-            PropKind::Rocket,
-            &["rocket", "rockets", "launch", "blast", "astronaut", "liftoff", "boost"],
-        ),
-        (
-            PropKind::SportsCar,
-            &[
-                "tonka", "gle", "benz", "mercedes", "lambo", "lamborghini", "ferrari", "porsche",
-                "urus", "trackhawk", "bmw", "coupe", "whip", "car", "cars", "truck", "foreign",
-                "drive", "drivin", "driving", "highway", "skrrt", "engine", "tires", "ride",
-                "drift", "drifting",
-            ],
-        ),
-        (
-            PropKind::Sneaker,
-            &[
-                "shoes", "sneakers", "kicks", "jordan", "jordans", "nike", "rick", "boots",
-                "walk", "step", "stepping", "run", "running",
-            ],
-        ),
-        (
-            PropKind::Sunglasses,
-            &[
-                "shades", "glasses", "sunglasses", "cartier", "tint", "tinted", "visor", "blind",
-                "vision",
-            ],
-        ),
-        (
-            PropKind::ChampagneBottle,
-            &[
-                "champagne", "bottle", "bottles", "drink", "drinks", "drunk", "cup", "pour",
-                "pouring", "lean", "henny", "wine", "toast", "party", "club", "vip",
-            ],
-        ),
-        (
-            PropKind::Trophy,
-            &["trophy", "champion", "champ", "victory", "medal", "winner", "winning", "win"],
-        ),
-        (
-            PropKind::Crown,
-            &["crown", "king", "queen", "throne", "goat", "boss", "royal", "legend"],
-        ),
-        (
-            PropKind::CashStack,
-            &[
-                "money", "cash", "bands", "racks", "dollar", "dollars", "million", "billion",
-                "bread", "bank", "paid", "checks", "rich", "wealth", "paper", "stack", "stacks",
-            ],
-        ),
-        (
-            PropKind::AlienHead,
-            &["alien", "aliens", "martian", "ufo", "abduct", "extraterrestrial", "2093"],
-        ),
-        (
-            PropKind::PlanetSaturn,
-            &[
-                "space", "planet", "mars", "galaxy", "orbit", "universe", "cosmos", "saturn",
-                "nebula",
-            ],
-        ),
-        (
-            PropKind::EarthGlobe,
-            &["world", "earth", "globe", "global", "everywhere", "international", "map"],
-        ),
-        (
-            PropKind::MoonCrescent,
-            &["moon", "moonlight", "crescent", "midnight", "3am", "insomnia", "sleep", "tonight"],
-        ),
-        (
-            PropKind::SunBurst,
-            &[
-                "sun", "sunshine", "sunny", "summer", "morning", "sunrise", "sunset", "bright",
-                "shine", "shining", "glow", "desert",
-            ],
-        ),
-        (
-            PropKind::Guitar,
-            &["guitar", "rock", "rockstar", "punk", "band", "strings", "riff", "concert", "stage"],
-        ),
-        (
-            PropKind::Microphone,
-            &["mic", "microphone", "rap", "spit", "verse", "bars", "studio", "booth", "record"],
-        ),
-        (
-            PropKind::Headphones,
-            &["headphones", "listen", "listening", "stereo", "volume", "loud", "speakers", "speaker"],
-        ),
-        (
-            PropKind::MusicNote,
-            &["music", "song", "sound", "beat", "bass", "melody", "sing", "voice", "radio", "copy"],
-        ),
-        (
-            PropKind::Rose,
-            &["rose", "roses", "flower", "flowers", "bloom", "petal", "garden", "pretty"],
-        ),
-        (
-            PropKind::Butterfly,
-            &["butterfly", "butterflies", "moth", "cocoon", "free", "freedom", "transform"],
-        ),
-        (
-            PropKind::Heart,
-            &[
-                "love", "heart", "heartbreak", "broken", "baby", "kiss", "miss", "soul", "feel",
-                "feelings", "crush", "mine",
-            ],
-        ),
-        (
-            PropKind::Ghost,
-            &["ghost", "ghosts", "phantom", "spirit", "haunt", "haunted", "invisible", "vanish"],
-        ),
-        (
-            PropKind::Skull,
-            &[
-                "dead", "die", "dying", "kill", "grave", "bones", "skull", "cancer", "poison",
-                "toxic", "death", "vamp", "vampire",
-            ],
-        ),
-        (
-            PropKind::Sword,
-            &["sword", "blade", "katana", "knife", "cut", "slice", "sharp", "warrior", "samurai", "war"],
-        ),
-        (
-            PropKind::Flame,
-            &[
-                "fire", "burn", "burning", "flame", "flames", "hell", "demon", "demons", "devil",
-                "rage", "hot", "heat", "lit", "smoke", "smoking", "ashes", "lava",
-            ],
-        ),
-        (
-            PropKind::Lightning,
-            &[
-                "thunder", "storm", "lightning", "shock", "electric", "flash", "energy", "power",
-                "crazy", "psycho", "riot", "chaos",
-            ],
-        ),
-        (
-            PropKind::OceanWave,
-            &[
-                "wave", "waves", "surf", "ocean", "sea", "water", "rain", "tears", "cry", "crying",
-                "drown", "drowning", "swim", "tide", "splash", "flood", "drip",
-            ],
-        ),
-        (
-            PropKind::Wings,
-            &[
-                "wings", "angel", "heaven", "fly", "flying", "bird", "birds", "parrot", "eagle",
-                "clouds", "cloud", "high", "soar", "float",
-            ],
-        ),
-        (
-            PropKind::Hourglass,
-            &[
-                "wait", "waiting", "forever", "past", "future", "memory", "memories", "yesterday",
-                "tomorrow", "years", "time",
-            ],
-        ),
-        (
-            PropKind::CitySkyline,
-            &[
-                "city", "tower", "penthouse", "skyline", "street", "streets", "neon", "downtown",
-                "tokyo", "paris", "miami", "night", "subway", "tunnel",
-            ],
-        ),
-        (
-            PropKind::BladeStar,
-            &["star", "stars", "superstar", "famous", "sparkle", "shiny"],
-        ),
-    ];
-
-    for &(kind, words) in RULES {
-        if tokens.iter().any(|tok| words.contains(tok)) {
-            return Some(kind);
-        }
-    }
-    None
+    let line = crate::lyrics::LrcLine {
+        time_sec: 0.0,
+        text: line_text.into(),
+        words,
+        aligned: false,
+        audio_matched: false,
+    };
+    analyze_song_props(std::slice::from_ref(&line))[0].map(|(k, _)| k)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -453,7 +582,7 @@ fn push_extruded_poly(out: &mut Vec<Edge3D>, pts: &[(f32, f32)], half_z: f32, hi
     }
 }
 
-/// Generates a crisp 3D wireframe mesh (12–76 edges) for any of the 36 props!
+/// Generates a crisp 3D wireframe mesh for any of the 52 props.
 pub fn build_prop_edges(kind: PropKind) -> Vec<Edge3D> {
     let mut e = Vec::with_capacity(72);
     match kind {
@@ -891,6 +1020,193 @@ pub fn build_prop_edges(kind: PropKind) -> Vec<Edge3D> {
                 }
             }
         }
+        // ── 16 more models ──────────────────────────────────────────────────
+        PropKind::Snowflake => {
+            for i in 0..6 {
+                let a = (i as f32 / 6.0) * PI;
+                let (sa, ca) = a.sin_cos();
+                let tip = [ca * 0.98, sa * 0.98, 0.0];
+                push_edge(&mut e, [-tip[0], -tip[1], 0.0], tip, true);
+                for sgn in [-1.0f32, 1.0] {
+                    let m = [ca * 0.58 * sgn, sa * 0.58 * sgn, 0.0];
+                    let (sb, cb) = (a + 0.6).sin_cos();
+                    let (sc, cc) = (a - 0.6).sin_cos();
+                    push_edge(&mut e, m, [m[0] + cb * 0.26 * sgn, m[1] + sb * 0.26 * sgn, 0.0], false);
+                    push_edge(&mut e, m, [m[0] + cc * 0.26 * sgn, m[1] + sc * 0.26 * sgn, 0.0], false);
+                }
+            }
+            push_ring_xy(&mut e, 0.0, 0.0, 0.08, 0.22, 0.22, 6, true);
+            push_ring_xy(&mut e, 0.0, 0.0, -0.08, 0.22, 0.22, 6, false);
+        }
+        PropKind::BrokenHeart => {
+            let left: &[(f32, f32)] = &[
+                (0.0, -0.25), (-0.36, -0.68), (-0.78, -0.52), (-0.82, -0.05),
+                (-0.45, 0.42), (-0.08, 0.80), (0.06, 0.40), (-0.12, 0.10), (0.08, -0.12), (0.0, -0.25),
+            ];
+            let right: Vec<(f32, f32)> = left.iter().map(|&(x, y)| (-x + 0.22, y + 0.06)).collect();
+            push_extruded_poly(&mut e, left, 0.16, true);
+            push_extruded_poly(&mut e, &right, 0.16, false);
+        }
+        PropKind::Cloud => {
+            for (cx, cy, r) in [(-0.52f32, 0.12f32, 0.34f32), (-0.10, -0.18, 0.46), (0.40, -0.02, 0.38), (0.72, 0.22, 0.24)] {
+                push_ring_xy(&mut e, cx, cy, 0.16, r, r, 10, true);
+                push_ring_xy(&mut e, cx, cy, -0.16, r * 0.9, r * 0.9, 8, false);
+            }
+            push_edge(&mut e, [-0.86, 0.34, 0.16], [0.96, 0.34, 0.16], true);
+            for i in 0..4 {
+                let x = -0.45 + i as f32 * 0.32;
+                push_edge(&mut e, [x, 0.52, 0.0], [x - 0.10, 0.86, 0.0], false);
+            }
+        }
+        PropKind::Phone => {
+            push_box(&mut e, -0.46, 0.46, -0.92, 0.92, -0.06, 0.06, false);
+            push_box(&mut e, -0.38, 0.38, -0.76, 0.72, 0.06, 0.07, true);
+            push_ring_xy(&mut e, 0.0, 0.82, 0.07, 0.06, 0.06, 6, true);
+            push_box(&mut e, -0.40, -0.12, -0.88, -0.58, -0.10, -0.06, false);
+        }
+        PropKind::Key => {
+            push_ring_xy(&mut e, -0.52, 0.0, 0.08, 0.36, 0.36, 12, true);
+            push_ring_xy(&mut e, -0.52, 0.0, -0.08, 0.36, 0.36, 12, false);
+            push_ring_xy(&mut e, -0.52, 0.0, 0.08, 0.14, 0.14, 8, false);
+            push_box(&mut e, -0.16, 0.96, -0.07, 0.07, -0.07, 0.07, true);
+            push_box(&mut e, 0.56, 0.66, 0.07, 0.30, -0.06, 0.06, true);
+            push_box(&mut e, 0.80, 0.92, 0.07, 0.24, -0.06, 0.06, true);
+        }
+        PropKind::Yacht => {
+            let hull: &[(f32, f32)] = &[(-1.0, 0.10), (1.0, 0.10), (0.72, 0.48), (-0.82, 0.48), (-1.0, 0.10)];
+            push_extruded_poly(&mut e, hull, 0.30, true);
+            push_box(&mut e, -0.50, 0.40, -0.18, 0.10, -0.22, 0.22, false);
+            push_box(&mut e, -0.30, 0.18, -0.40, -0.18, -0.16, 0.16, false);
+            push_edge(&mut e, [0.05, -0.40, 0.0], [0.05, -0.98, 0.0], true);
+            push_edge(&mut e, [0.05, -0.98, 0.0], [0.70, 0.04, 0.0], true);
+        }
+        PropKind::Pill => {
+            for y in [-0.48f32, 0.0, 0.48] {
+                push_ring_xz(&mut e, y, 0.34, 0.34, 10, 0.0, y == 0.0);
+            }
+            for i in 0..6 {
+                let a = (i as f32 / 6.0) * 2.0 * PI;
+                let (sa, ca) = a.sin_cos();
+                push_edge(&mut e, [ca * 0.34, -0.48, sa * 0.34], [ca * 0.34, 0.48, sa * 0.34], i % 2 == 0);
+                push_edge(&mut e, [ca * 0.34, -0.48, sa * 0.34], [0.0, -0.86, 0.0], false);
+                push_edge(&mut e, [ca * 0.34, 0.48, sa * 0.34], [0.0, 0.86, 0.0], true);
+            }
+        }
+        PropKind::Cross => {
+            push_box(&mut e, -0.14, 0.14, -0.98, 0.98, -0.12, 0.12, true);
+            push_box(&mut e, -0.64, 0.64, -0.52, -0.26, -0.12, 0.12, true);
+        }
+        PropKind::Eye => {
+            let mut top = Vec::new();
+            let mut bot = Vec::new();
+            for i in 0..=12 {
+                let u = i as f32 / 12.0 * 2.0 - 1.0;
+                let h = (1.0 - u * u) * 0.52;
+                top.push([u * 0.98, -h, 0.0]);
+                bot.push([u * 0.98, h, 0.0]);
+            }
+            for w in top.windows(2) { push_edge(&mut e, w[0], w[1], true); }
+            for w in bot.windows(2) { push_edge(&mut e, w[0], w[1], true); }
+            push_ring_xy(&mut e, 0.0, 0.0, 0.05, 0.34, 0.34, 12, false);
+            push_ring_xy(&mut e, 0.0, 0.0, 0.10, 0.14, 0.14, 8, true);
+            for i in 0..5 {
+                let x = -0.6 + i as f32 * 0.3;
+                push_edge(&mut e, [x, -0.55 + x.abs() * 0.3, 0.0], [x * 1.15, -0.80 + x.abs() * 0.3, 0.0], false);
+            }
+        }
+        PropKind::Dice => {
+            push_box(&mut e, -0.62, 0.62, -0.62, 0.62, -0.62, 0.62, false);
+            for (x, y) in [(0.0f32, 0.0f32), (-0.30, -0.30), (0.30, 0.30)] {
+                push_ring_xy(&mut e, x, y, 0.63, 0.09, 0.09, 6, true);
+            }
+            for (x, y) in [(-0.30f32, -0.30f32), (0.30, 0.30), (-0.30, 0.30), (0.30, -0.30)] {
+                push_ring_xy(&mut e, x, y, -0.63, 0.09, 0.09, 6, true);
+            }
+        }
+        PropKind::MoneyBag => {
+            let pts: &[(f32, f32)] = &[
+                (-0.22, -0.52), (-0.62, -0.10), (-0.80, 0.40), (-0.58, 0.88), (0.58, 0.88),
+                (0.80, 0.40), (0.62, -0.10), (0.22, -0.52), (-0.22, -0.52),
+            ];
+            push_extruded_poly(&mut e, pts, 0.36, false);
+            push_edge(&mut e, [-0.22, -0.52, 0.0], [-0.36, -0.86, 0.0], true);
+            push_edge(&mut e, [0.22, -0.52, 0.0], [0.36, -0.86, 0.0], true);
+            push_edge(&mut e, [-0.36, -0.86, 0.0], [0.36, -0.86, 0.0], true);
+            let z = 0.38;
+            push_edge(&mut e, [0.0, 0.0, z], [0.0, 0.72, z], true);
+            push_edge(&mut e, [0.18, 0.14, z], [-0.16, 0.14, z], true);
+            push_edge(&mut e, [-0.16, 0.14, z], [-0.16, 0.36, z], true);
+            push_edge(&mut e, [-0.16, 0.36, z], [0.16, 0.36, z], true);
+            push_edge(&mut e, [0.16, 0.36, z], [0.16, 0.58, z], true);
+            push_edge(&mut e, [0.16, 0.58, z], [-0.18, 0.58, z], true);
+        }
+        PropKind::Mountain => {
+            let peaks = [([-1.0f32, 0.8f32], [-0.38f32, -0.62f32], [0.22f32, 0.8f32]), ([-0.18, 0.8], [0.42, -0.92], [1.0, 0.8])];
+            for (a, b, c) in peaks {
+                for z in [0.30f32, -0.30] {
+                    push_edge(&mut e, [a[0], a[1], z], [b[0], b[1], 0.0], z > 0.0);
+                    push_edge(&mut e, [b[0], b[1], 0.0], [c[0], c[1], z], z > 0.0);
+                }
+                push_edge(&mut e, [a[0], a[1], 0.30], [c[0], c[1], 0.30], false);
+            }
+            push_edge(&mut e, [0.22, -0.48, 0.1], [0.42, -0.56, 0.1], true);
+            push_edge(&mut e, [0.42, -0.56, 0.1], [0.60, -0.44, 0.1], true);
+        }
+        PropKind::Tornado => {
+            for i in 0..7 {
+                let t = i as f32 / 6.0;
+                let r = 0.12 + t * 0.82;
+                push_ring_xz(&mut e, 0.92 - t * 1.84, r, r * 0.45, 12, 0.0, i % 2 == 0);
+            }
+            let mut prev = [0.12, 0.92, 0.0];
+            for i in 1..=20 {
+                let t = i as f32 / 20.0;
+                let r = 0.12 + t * 0.82;
+                let a = t * 5.0 * PI;
+                let cur = [a.cos() * r, 0.92 - t * 1.84, a.sin() * r * 0.45];
+                push_edge(&mut e, prev, cur, true);
+                prev = cur;
+            }
+        }
+        PropKind::Bomb => {
+            push_ring_xy(&mut e, 0.0, 0.18, 0.0, 0.70, 0.70, 14, true);
+            push_ring_xz(&mut e, 0.18, 0.70, 0.70, 12, 0.0, false);
+            push_ring_xz(&mut e, 0.18, 0.70, 0.70, 12, PI * 0.5, false);
+            push_box(&mut e, -0.16, 0.16, -0.72, -0.50, -0.16, 0.16, false);
+            push_edge(&mut e, [0.0, -0.72, 0.0], [0.22, -0.92, 0.0], true);
+            push_edge(&mut e, [0.22, -0.92, 0.0], [0.44, -0.86, 0.0], true);
+            for i in 0..6 {
+                let a = (i as f32 / 6.0) * 2.0 * PI;
+                push_edge(&mut e, [0.44, -0.86, 0.0], [0.44 + a.cos() * 0.16, -0.86 + a.sin() * 0.16, 0.0], true);
+            }
+        }
+        PropKind::Handcuffs => {
+            for cx in [-0.48f32, 0.48] {
+                push_ring_xy(&mut e, cx, 0.20, 0.08, 0.40, 0.40, 12, true);
+                push_ring_xy(&mut e, cx, 0.20, -0.08, 0.40, 0.40, 12, false);
+                push_ring_xy(&mut e, cx, 0.20, 0.08, 0.26, 0.26, 10, false);
+            }
+            let mut prev = [-0.10, -0.12, 0.0];
+            for i in 1..=4 {
+                let x = -0.10 + i as f32 * 0.05;
+                let cur = [x, -0.26 - (i % 2) as f32 * 0.06, 0.0];
+                push_edge(&mut e, prev, cur, true);
+                prev = cur;
+            }
+            push_edge(&mut e, prev, [0.10, -0.12, 0.0], true);
+        }
+        PropKind::Ring => {
+            push_ring_xz(&mut e, 0.30, 0.62, 0.62, 16, PI * 0.5, true);
+            push_ring_xz(&mut e, 0.30, 0.50, 0.50, 14, PI * 0.5, false);
+            let top = [0.0, -0.92, 0.0];
+            let mid = [[0.26, -0.52, 0.0], [0.0, -0.52, 0.26], [-0.26, -0.52, 0.0], [0.0, -0.52, -0.26]];
+            for i in 0..4 {
+                let n = (i + 1) % 4;
+                push_edge(&mut e, top, mid[i], true);
+                push_edge(&mut e, mid[i], mid[n], true);
+                push_edge(&mut e, mid[i], [0.0, -0.32, 0.0], false);
+            }
+        }
     }
     e
 }
@@ -900,27 +1216,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_chanel_bag_and_builds_all_36_3d_props() {
-        assert_eq!(
-            detect_prop_for_lyric("Bought her a brand new Chanel bag"),
-            Some(PropKind::ChanelBag)
-        );
-        assert_eq!(
-            detect_prop_for_lyric("Rolex on my wrist"),
-            Some(PropKind::WatchRolex)
-        );
-        assert_eq!(
-            detect_prop_for_lyric("Private jet taking off"),
-            Some(PropKind::PrivateJet)
-        );
-        assert_eq!(
-            detect_prop_for_lyric("Alien from 2093"),
-            Some(PropKind::AlienHead)
-        );
+    fn detects_props_with_context_and_builds_all_3d_props() {
+        assert_eq!(detect_prop_for_lyric("Bought her a brand new Chanel bag"), Some(PropKind::ChanelBag));
+        assert_eq!(detect_prop_for_lyric("Rolex on my wrist"), Some(PropKind::WatchRolex));
+        assert_eq!(detect_prop_for_lyric("Private jet taking off"), Some(PropKind::PrivateJet));
+        assert_eq!(detect_prop_for_lyric("Alien from 2093"), Some(PropKind::AlienHead));
+        assert_eq!(detect_prop_for_lyric("She ice cold to me"), Some(PropKind::Snowflake));
+        assert_eq!(detect_prop_for_lyric("Ice on my neck"), Some(PropKind::Diamond));
+        assert_eq!(detect_prop_for_lyric("I secured the bag"), Some(PropKind::MoneyBag));
+        assert_eq!(detect_prop_for_lyric("You broke my heart"), Some(PropKind::BrokenHeart));
+        assert_eq!(detect_prop_for_lyric("Shawty hit my phone"), Some(PropKind::Phone));
+        // Generic filler shouldn't summon a model
+        assert_eq!(detect_prop_for_lyric("Yeah I feel it now"), None);
+        assert_eq!(detect_prop_for_lyric("Baby come and ride with me"), None);
+        assert_eq!(detect_prop_for_lyric("Your girl gon pull up on me"), None);
+        assert_eq!(detect_prop_for_lyric("Pull up in the Tonka"), Some(PropKind::SportsCar));
         for kind in PropKind::ALL {
             let edges = build_prop_edges(kind);
             assert!(
-                edges.len() >= 10 && edges.len() <= 96,
+                edges.len() >= 10 && edges.len() <= 110,
                 "prop {:?} had unexpected edge count {}",
                 kind,
                 edges.len()

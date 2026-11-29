@@ -15,9 +15,10 @@ use crate::{
         MAX_GPU_WORDS,
     },
     effects::Effects,
+    hyper::{CamMove, HyperPlan},
     lyrics::LrcLine,
     mood::{build_storyboard, BackdropImage, Mood, SongStoryboard},
-    props3d::{build_prop_edges, detect_prop_word, Edge3D, PropKind},
+    props3d::{analyze_song_props, build_prop_edges, Edge3D, PropKind},
     theme::{mix, Theme},
 };
 use ratatui::{
@@ -30,6 +31,12 @@ use std::{
     collections::HashMap,
     f32::consts::{FRAC_PI_2, PI},
 };
+
+/// How far ahead of the next line's first word the camera starts moving to it, so the
+/// big whip/turn mostly lands before the text appears (keeps the jumps, keeps it readable).
+const CAM_LEAD: f64 = 0.30;
+/// Fraction of each word's in-line offset the camera pans to (non-CenterStack layouts).
+const CAM_FOLLOW: f32 = 0.85;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CinemaStyle {
@@ -89,6 +96,14 @@ pub enum TextFx {
 }
 
 impl TextFx {
+    fn from_id(id: u8) -> Option<Self> {
+        use TextFx::*;
+        [Extrude3D, ChromeShine, GlitchSlice, NeonOutline, FireFlicker, LiquidWave, StrobeSplit,
+         MatrixRain, GoldHalo, VaporPrism, IceCrystal, RadarPulse, ShadowEcho]
+            .get(id as usize)
+            .copied()
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             TextFx::Extrude3D => "3D Block",
@@ -178,6 +193,18 @@ struct WorldWord {
     scale: f32,
     px_w: f32,
     punch: bool,
+    /// Every time this word is sung: runs of the same word ("go go go") collapse into one
+    /// on-screen word that re-fills on each repeat instead of laying out new copies.
+    reps: Vec<(f64, f64)>,
+    /// Hyper plan: 1 = accent, 2 = punch
+    emph: u8,
+    held: bool,
+    rhyme: bool,
+    /// Show the "×N" counter on repeats (single-word runs, last word of a repeated phrase/line)
+    badge: bool,
+    /// For repeat k: when this word goes back to blank (the moment its phrase starts again),
+    /// so the whole repeated phrase empties and refills word by word
+    blank_from: Vec<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -192,22 +219,55 @@ struct WorldLine {
     pitch: f32,
     /// Bank/roll on the plane (includes 2D ±90° TikTok flips!)
     roll: f32,
-    /// Exact 3D half-width & half-height of laid-out words (for exact window auto-fitting!)
-    half_w: f32,
-    half_h: f32,
     /// Relative zoom multiplier (multiplied by exact window auto-fit FOV in `render`)
     zoom: f32,
+    /// Stable per-line camera framing extents (constant for the whole line so the
+    /// zoom never pumps word-to-word — only changes when the camera moves to a new line).
+    fit_w: f32,
+    fit_h: f32,
+    /// TikTok-edit framing: where on screen this line sits (fractions of half-screen,
+    /// e.g. -0.3 = left third). (0,0) = centered.
+    frame_x: f32,
+    frame_y: f32,
+    /// Camera-only dutch tilt (radians) so the text sits at an angle on screen.
+    dutch: f32,
+    /// Giant background echo of this line's punch word (global word index).
+    echo_word: Option<usize>,
+    echo_outline: bool,
+    /// Cinematic letterbox bars slide in for this line.
+    bars: bool,
+    /// Extra edit looks for this line: light rays behind the text, mirrored backdrop, VHS.
+    rays: bool,
+    mirror: bool,
+    vhs: bool,
+    /// 0..1 how hard this line hits (Hyper-Analyze; 0.6 without a plan)
+    intensity: f32,
+    plan_flash: bool,
+    /// Hyper plan: camera lead (s), spring snap multiplier, beat-shake multiplier
+    cam_lead: f64,
+    snap: f32,
+    shake_k: f32,
     layout: LineLayout,
     move_kind: MoveKind,
     entrance: WordEntrance,
     text_fx: TextFx,
-    prop: PropKind,
+    /// Only set when this line actually mentions the object.
+    prop: Option<PropKind>,
     /// Exact timestamp of the word that mentions this prop (pops in off to the side on beat!)
     prop_trigger_t: Option<f64>,
     /// -1.0 = left flank, +1.0 = right flank
     prop_side: f32,
     ambient: Option<AmbientFx>,
     word_range: std::ops::Range<usize>,
+    /// Line whose on-screen words this line reuses (itself unless it repeats the line before)
+    canon: usize,
+    /// lrc word index -> global WorldWord index that displays it
+    word_map: Vec<Option<usize>>,
+    /// Hyper-generated / user .obj model for this line (when the built-in library has none)
+    custom_model: Option<String>,
+    section: Option<crate::hyper::Section>,
+    /// Split-screen backdrop grid (0 = off, 2 = 2x2, 3 = 3x3)
+    grid: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -239,6 +299,24 @@ pub struct CinemaState {
     built_style: CinemaStyle,
     built_len: usize,
     built_chars: usize,
+    built_hyper: u64,
+    /// Hyper-Analyze plan for the current song (camera, effects & beat grid per line)
+    pub hyper: Option<HyperPlan>,
+    last_beat: usize,
+    /// Line being sung right now (by lyric time; may be a repeat of an earlier line)
+    cur_li: usize,
+    custom_meshes: HashMap<String, Vec<Edge3D>>,
+    prop_cache_name: String,
+    /// Per-line camera feel (Hyper plan: hype lines snap, calm lines float)
+    live_style: CinemaStyle,
+    strobe_t: f32,
+    invert_t: f32,
+    pub active_model_name: Option<String>,
+    /// Hyper moments: build-up progress (0..1), beat cut-out amount (0..1), switch flash
+    riser_p: f32,
+    cutout_amt: f32,
+    switch_t: f32,
+    last_pos: f64,
     words: Vec<WorldWord>,
     lines: Vec<WorldLine>,
 
@@ -251,7 +329,7 @@ pub struct CinemaState {
     scene_cut_flash: f32,
 
     // Active 3D prop + lyric TextFX + ambient telemetry for HUD
-    pub active_prop: PropKind,
+    pub active_prop: Option<PropKind>,
     pub active_fx: TextFx,
     pub active_ambient: Option<AmbientFx>,
     prop_edges_cache: (Option<PropKind>, Vec<Edge3D>),
@@ -269,6 +347,28 @@ pub struct CinemaState {
     cam_zoom: f32,
     vel_zoom: f32,
     orbit_phase: f32,
+    /// Line the camera is framing (leads slightly into the next line so whips land
+    /// BEFORE its first word appears, instead of mid-move).
+    cam_li: usize,
+    /// Low-passed word-follow pan (line-local) + zoom so intra-line moves glide.
+    pan_x: f32,
+    pan_y: f32,
+    smooth_zoom: f32,
+    /// Smoothed window auto-fit FOV (was recomputed raw every frame -> zoom snaps).
+    fit_fov: f32,
+    last_render: Option<std::time::Instant>,
+    // Last rendered view geometry (lets `tick` convert screen framing -> world offsets)
+    view_sx_lim: f32,
+    view_sy_lim: f32,
+    view_fov: f32,
+    frame_off_world: [f32; 3],
+    // TikTok-edit VFX: white flash on cuts, backdrop zoom punch, letterbox bars
+    beat_flash: f32,
+    bg_punch: f32,
+    letterbox: f32,
+    fx_rays: f32,
+    fx_vhs: f32,
+    fx_mirror: bool,
 
     // VFX state
     shake_x: f32,
@@ -277,7 +377,9 @@ pub struct CinemaState {
     shake_phase: f32,
     glitch_amt: f32,
     last_bass: f32,
+    kick_cooldown: f32,
     last_triggered_word: Option<usize>,
+    last_triggered_rep: Option<(usize, usize)>,
     last_triggered_prop_li: Option<usize>,
     last_active_li: Option<usize>,
     exploding_line: Option<(usize, f32)>,
@@ -289,6 +391,9 @@ pub struct CinemaState {
     // Native 3D WGSL GPU renderer + zero-allocation upload buffers
     gpu: Option<CinemaGpu>,
     gpu_tried: bool,
+    /// Why the GPU couldn't be used (shown in the HUD); retried periodically.
+    pub gpu_error: Option<String>,
+    gpu_retry_at: Option<std::time::Instant>,
     gpu_words: Vec<GpuWord>,
     gpu_glyphs: Vec<u32>,
     gpu_shocks: Vec<GpuShockwave>,
@@ -306,6 +411,20 @@ impl Default for CinemaState {
             built_style: CinemaStyle::Whip90,
             built_len: 0,
             built_chars: 0,
+            built_hyper: 0,
+            hyper: None,
+            last_beat: 0,
+            cur_li: 0,
+            custom_meshes: HashMap::new(),
+            prop_cache_name: String::new(),
+            live_style: CinemaStyle::Whip90,
+            strobe_t: 0.0,
+            invert_t: 0.0,
+            active_model_name: None,
+            riser_p: 0.0,
+            cutout_amt: 0.0,
+            switch_t: 0.0,
+            last_pos: 0.0,
             words: Vec::new(),
             lines: Vec::new(),
             storyboard: None,
@@ -314,7 +433,7 @@ impl Default for CinemaState {
             active_mood: Mood::NeonCity,
             active_variant: 0,
             scene_cut_flash: 0.0,
-            active_prop: PropKind::CrystalPrism,
+            active_prop: None,
             active_fx: TextFx::Extrude3D,
             active_ambient: None,
             prop_edges_cache: (None, Vec::new()),
@@ -330,13 +449,31 @@ impl Default for CinemaState {
             cam_zoom: 1.25,
             vel_zoom: 0.0,
             orbit_phase: 0.0,
+            cam_li: 0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            smooth_zoom: 1.0,
+            fit_fov: 0.0,
+            last_render: None,
+            view_sx_lim: 1.6,
+            view_sy_lim: 1.0,
+            view_fov: 1.0,
+            frame_off_world: [0.0; 3],
+            beat_flash: 0.0,
+            bg_punch: 0.0,
+            letterbox: 0.0,
+            fx_rays: 0.0,
+            fx_vhs: 0.0,
+            fx_mirror: false,
             shake_x: 0.0,
             shake_y: 0.0,
             shake_rot: 0.0,
             shake_phase: 0.0,
             glitch_amt: 0.0,
             last_bass: 0.0,
+            kick_cooldown: 0.0,
             last_triggered_word: None,
+            last_triggered_rep: None,
             last_triggered_prop_li: None,
             last_active_li: None,
             exploding_line: None,
@@ -346,6 +483,8 @@ impl Default for CinemaState {
             initialized: false,
             gpu: None,
             gpu_tried: false,
+            gpu_error: None,
+            gpu_retry_at: None,
             gpu_words: Vec::with_capacity(MAX_GPU_WORDS),
             gpu_glyphs: Vec::with_capacity(1024),
             gpu_shocks: Vec::with_capacity(MAX_GPU_SHOCKS),
@@ -639,6 +778,15 @@ pub fn detect_ambient_fx(line_text: &str) -> Option<AmbientFx> {
 }
 
 impl CinemaState {
+    /// Beat-synced camera hit: a sharp shove in a random direction (+ a little twist) that
+    /// snaps back within ~0.15s, so it hits hard but the text is still readable between beats.
+    fn kick_shake(&mut self, amp: f32) {
+        let a = self.next_rand_f32() * 2.0 * PI;
+        self.shake_x += a.cos() * amp;
+        self.shake_y += a.sin() * amp * 0.8;
+        self.shake_rot += (self.next_rand_f32() - 0.5) * amp * 0.018;
+    }
+
     fn next_rand_f32(&mut self) -> f32 {
         self.rng = hash_u64(self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15));
         (self.rng & 0xFFFF) as f32 / 65535.0
@@ -655,10 +803,17 @@ impl CinemaState {
             .flat_map(|l| l.words.iter())
             .map(|w| w.text.len())
             .sum();
+        let hyper_sig = self
+            .hyper
+            .as_ref()
+            .filter(|p| p.lines.len() == lrc_lines.len())
+            .map(|p| p.lyrics_sig ^ p.beats.len() as u64 ^ 1)
+            .unwrap_or(0);
         if self.built_key == key
             && self.built_style == self.style
             && self.built_len == lrc_lines.len()
             && self.built_chars == total_chars
+            && self.built_hyper == hyper_sig
         {
             return None;
         }
@@ -667,6 +822,8 @@ impl CinemaState {
         self.built_style = self.style;
         self.built_len = lrc_lines.len();
         self.built_chars = total_chars;
+        self.built_hyper = hyper_sig;
+        self.last_beat = 0;
         self.words.clear();
         self.lines.clear();
         self.shockwaves.clear();
@@ -678,6 +835,7 @@ impl CinemaState {
         self.last_triggered_prop_li = None;
         self.last_active_li = None;
         self.exploding_line = None;
+        self.cam_li = 0;
 
         let mut fetch_list = None;
         if song_changed || self.storyboard.is_none() {
@@ -730,6 +888,30 @@ impl CinemaState {
             self.storyboard = Some(sb);
         }
 
+        // Hyper-Analyze look: the song's own camera style
+        let look = self.hyper.as_ref().filter(|_| hyper_sig != 0).and_then(|p| p.look.clone());
+        if let Some(l) = &look {
+            self.style = match l.style.as_str() {
+                "hyper" => CinemaStyle::Hyper,
+                "drift" => CinemaStyle::Drift,
+                _ => CinemaStyle::Whip90,
+            };
+            self.built_style = self.style;
+            self.auto_vibe_name = format!("Look: {}", l.name);
+        }
+        let look_grid = look.as_ref().is_some_and(|l| l.grid_drops);
+        let look_ambient = look.as_ref().and_then(|l| l.ambient.as_deref()).and_then(|a| match a {
+            "money" => Some(AmbientFx::MoneyRain),
+            "snow" => Some(AmbientFx::DiamondSnow),
+            "embers" => Some(AmbientFx::EmberRise),
+            "rain" => Some(AmbientFx::MidnightRain),
+            "hearts" => Some(AmbientFx::HeartFloat),
+            "stars" => Some(AmbientFx::StarDrift),
+            "notes" => Some(AmbientFx::MusicFloats),
+            "ash" => Some(AmbientFx::SkullAsh),
+            _ => None,
+        });
+
         if lrc_lines.is_empty() {
             return fetch_list;
         }
@@ -745,8 +927,54 @@ impl CinemaState {
         let mut cur_anchor = [0.0f32, 0.0, 0.0];
         let mut prev_layout: Option<LineLayout> = None;
         let mut prev_fx: Option<TextFx> = None;
+        let mut prev_frame: Option<usize> = None;
+        // Whole-song pass: which lines name an object, and on which word
+        let song_props = analyze_song_props(lrc_lines);
 
+        let line_toks = |l: &LrcLine| -> Vec<String> {
+            l.words
+                .iter()
+                .map(|w| w.text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase())
+                .collect()
+        };
         for (li, line) in lrc_lines.iter().enumerate() {
+            // A line that repeats the line before it doesn't get typed out again: it reuses
+            // the same on-screen words, which simply re-fill (camera holds, ×N counter ticks up).
+            if li > 0 && !line.words.is_empty() && line_toks(line) == line_toks(&lrc_lines[li - 1]) {
+                let mut wl = self.lines[li - 1].clone();
+                let canon = wl.canon;
+                let map = self.lines[canon].word_map.clone();
+                for (k, w) in line.words.iter().enumerate() {
+                    if let Some(Some(gi)) = map.get(k) {
+                        let ww = &mut self.words[*gi];
+                        ww.reps.push((w.start, w.end));
+                        ww.end = ww.end.max(w.end);
+                    }
+                }
+                if let Some(Some(gi)) = line
+                    .words
+                    .iter()
+                    .rposition(|w| !w.is_adlib)
+                    .and_then(|k| map.get(k))
+                {
+                    self.words[*gi].badge = true;
+                }
+                wl.prop_trigger_t = match song_props.get(li).copied().flatten() {
+                    Some((_, wi)) => line.words.get(wi).map(|w| w.start),
+                    None => self
+                        .hyper
+                        .as_ref()
+                        .filter(|_| hyper_sig != 0)
+                        .and_then(|p| p.lines.get(li))
+                        .and_then(|p| p.model_word)
+                        .and_then(|wi| line.words.get(wi))
+                        .map(|w| w.start)
+                        .filter(|_| wl.custom_model.is_some()),
+                };
+                wl.ambient = detect_ambient_fx(&line.text);
+                self.lines.push(wl);
+                continue;
+            }
             let h0 = hash_u64(seed ^ (li as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let h1 = hash_u64(h0 ^ 0x517c_c1b7_2722_0a95);
 
@@ -787,6 +1015,24 @@ impl CinemaState {
                         _ => MoveKind::DiagonalWhip,
                     },
                 }
+            };
+
+            let plan_line = self
+                .hyper
+                .as_ref()
+                .filter(|_| hyper_sig != 0)
+                .and_then(|p| p.lines.get(li))
+                .cloned();
+            let move_kind = match (&plan_line, li) {
+                (Some(p), l) if l > 0 => match p.camera {
+                    CamMove::Slide => MoveKind::Pan2DSlide,
+                    CamMove::Roll90 => MoveKind::Roll90_2D,
+                    CamMove::Dive => MoveKind::DiveZoom3D,
+                    CamMove::Turn180 => MoveKind::Turn180_3D,
+                    CamMove::Orbit => MoveKind::Orbit360_3D,
+                    CamMove::Diagonal => MoveKind::DiagonalWhip,
+                },
+                _ => move_kind,
             };
 
             if li > 0 {
@@ -847,6 +1093,70 @@ impl CinemaState {
                 .filter(|(_, w)| !w.is_adlib)
                 .map(|(i, _)| i)
                 .collect();
+            // Collapse repeats into the words already on screen: runs of one word ("go go go")
+            // AND repeated phrases ("it's her move, it's her move") re-fill instead of retyping.
+            let mut groups: HashMap<usize, Vec<(f64, f64)>> = HashMap::new();
+            let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+            let mut badge_leaders: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            let main_indices: Vec<usize> = {
+                let norm = |t: &str| -> String { t.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase() };
+                let toks: Vec<String> = main_indices.iter().map(|&wi| norm(&line.words[wi].text)).collect();
+                let n = toks.len();
+                let mut leader: Vec<usize> = (0..n).collect();
+                let mut p = 1;
+                while p < n {
+                    let mut matched = 0;
+                    for l in (1..=p.min(8)).rev() {
+                        if p + l <= n && toks[p - l..p] == toks[p..p + l] && toks[p..p + l].iter().all(|t| !t.is_empty()) {
+                            matched = l;
+                            break;
+                        }
+                    }
+                    if matched == 0 {
+                        p += 1;
+                        continue;
+                    }
+                    for j in 0..matched {
+                        leader[p + j] = leader[p - matched + j];
+                    }
+                    // The counter sits on the phrase's last word (or the word itself)
+                    badge_leaders.insert(main_indices[leader[p + matched - 1]]);
+                    p += matched;
+                }
+                let mut leaders = Vec::new();
+                for pos in 0..n {
+                    let wi = main_indices[pos];
+                    let lead = main_indices[leader[pos]];
+                    if lead == wi {
+                        leaders.push(wi);
+                    } else {
+                        let w = &line.words[wi];
+                        groups
+                            .entry(lead)
+                            .or_insert_with(|| vec![(line.words[lead].start, line.words[lead].end)])
+                            .push((w.start, w.end));
+                        members.entry(lead).or_insert_with(|| vec![lead]).push(wi);
+                    }
+                }
+                leaders
+            };
+            let reps_of = |wi: usize| -> Vec<(f64, f64)> {
+                groups.get(&wi).cloned().unwrap_or_else(|| vec![(line.words[wi].start, line.words[wi].end)])
+            };
+            let in_group = |lead: usize, k: usize| -> bool {
+                lead == k || members.get(&lead).is_some_and(|m| m.contains(&k))
+            };
+            let wplan = |wi: usize| -> Option<crate::hyper::WordPlan> {
+                plan_line.as_ref().and_then(|p| {
+                    // Strongest plan among the group's members
+                    p.words
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, _)| in_group(wi, *k))
+                        .map(|(_, w)| w.clone())
+                        .max_by_key(|w| w.emph)
+                })
+            };
             let adlib_indices: Vec<usize> = line
                 .words
                 .iter()
@@ -896,10 +1206,23 @@ impl CinemaState {
                     continue;
                 }
                 let pw = word_px_width(&chars);
-                let is_punch = (rank + 1 == main_indices.len() && chars.len() >= 3)
-                    || chars.len() >= 7
-                    || (main_indices.len() <= 2);
-                let w_scale = if is_punch { base_scale * 1.14 } else { base_scale };
+                let is_punch = match &plan_line {
+                    // Hyper plan: the word that lands on the strongest hit is THE punch word
+                    Some(p) => p.punch_word.is_some_and(|k| in_group(wi, k)) || main_indices.len() <= 1,
+                    None => {
+                        (rank + 1 == main_indices.len() && chars.len() >= 3)
+                            || chars.len() >= 7
+                            || (main_indices.len() <= 2)
+                    }
+                };
+                let accent = wplan(wi).is_some_and(|w| w.emph == 1);
+                let w_scale = if is_punch {
+                    base_scale * 1.14
+                } else if accent {
+                    base_scale * 1.06
+                } else {
+                    base_scale
+                };
                 main_items.push((wi, chars, pw, w_scale, is_punch));
             }
 
@@ -925,7 +1248,13 @@ impl CinemaState {
                             word_idx: wi,
                             chars,
                             start: w.start,
-                            end: w.end,
+                            end: reps_of(wi).last().map(|r| r.1).unwrap_or(w.end),
+                            reps: reps_of(wi),
+                            emph: wplan(wi).map(|p| p.emph).unwrap_or(0),
+                            held: wplan(wi).is_some_and(|p| p.held),
+                            rhyme: wplan(wi).is_some_and(|p| p.rhyme),
+                            badge: badge_leaders.contains(&wi),
+                            blank_from: Vec::new(),
                             is_adlib: false,
                             local_x: cx_w,
                             local_y: 0.0,
@@ -954,7 +1283,13 @@ impl CinemaState {
                             word_idx: wi,
                             chars,
                             start: w.start,
-                            end: w.end,
+                            end: reps_of(wi).last().map(|r| r.1).unwrap_or(w.end),
+                            reps: reps_of(wi),
+                            emph: wplan(wi).map(|p| p.emph).unwrap_or(0),
+                            held: wplan(wi).is_some_and(|p| p.held),
+                            rhyme: wplan(wi).is_some_and(|p| p.rhyme),
+                            badge: badge_leaders.contains(&wi),
+                            blank_from: Vec::new(),
                             is_adlib: false,
                             local_x: lx,
                             local_y: ly,
@@ -984,7 +1319,13 @@ impl CinemaState {
                             word_idx: wi,
                             chars,
                             start: w.start,
-                            end: w.end,
+                            end: reps_of(wi).last().map(|r| r.1).unwrap_or(w.end),
+                            reps: reps_of(wi),
+                            emph: wplan(wi).map(|p| p.emph).unwrap_or(0),
+                            held: wplan(wi).is_some_and(|p| p.held),
+                            rhyme: wplan(wi).is_some_and(|p| p.rhyme),
+                            badge: badge_leaders.contains(&wi),
+                            blank_from: Vec::new(),
                             is_adlib: false,
                             local_x: lx,
                             local_y: ly,
@@ -1012,7 +1353,13 @@ impl CinemaState {
                             word_idx: wi,
                             chars,
                             start: w.start,
-                            end: w.end,
+                            end: reps_of(wi).last().map(|r| r.1).unwrap_or(w.end),
+                            reps: reps_of(wi),
+                            emph: wplan(wi).map(|p| p.emph).unwrap_or(0),
+                            held: wplan(wi).is_some_and(|p| p.held),
+                            rhyme: wplan(wi).is_some_and(|p| p.rhyme),
+                            badge: badge_leaders.contains(&wi),
+                            blank_from: Vec::new(),
                             is_adlib: false,
                             local_x: lx,
                             local_y: ly,
@@ -1048,7 +1395,13 @@ impl CinemaState {
                             word_idx: wi,
                             chars,
                             start: w.start,
-                            end: w.end,
+                            end: reps_of(wi).last().map(|r| r.1).unwrap_or(w.end),
+                            reps: reps_of(wi),
+                            emph: wplan(wi).map(|p| p.emph).unwrap_or(0),
+                            held: wplan(wi).is_some_and(|p| p.held),
+                            rhyme: wplan(wi).is_some_and(|p| p.rhyme),
+                            badge: badge_leaders.contains(&wi),
+                            blank_from: Vec::new(),
                             is_adlib: false,
                             local_x: cx_w,
                             local_y: ly,
@@ -1096,7 +1449,13 @@ impl CinemaState {
                                 word_idx: wi,
                                 chars,
                                 start: w.start,
-                                end: w.end,
+                                end: reps_of(wi).last().map(|r| r.1).unwrap_or(w.end),
+                                reps: reps_of(wi),
+                                emph: wplan(wi).map(|p| p.emph).unwrap_or(0),
+                                held: wplan(wi).is_some_and(|p| p.held),
+                                rhyme: wplan(wi).is_some_and(|p| p.rhyme),
+                                badge: badge_leaders.contains(&wi),
+                                blank_from: Vec::new(),
                                 is_adlib: false,
                                 local_x: cx_w,
                                 local_y: ly,
@@ -1128,11 +1487,27 @@ impl CinemaState {
                     + (adlib_indices.len().saturating_sub(1)) as f32 * 3.2 * adlib_scale;
                 let mut ax = anchor_x + side * 6.0 - total_adlib_w * 0.5;
                 let gap = 3.2 * adlib_scale;
+                let mut prev_adlib: Option<(usize, Vec<char>)> = None;
                 for &wi in &adlib_indices {
                     let chars = clean_upper(&line.words[wi].text);
                     if chars.is_empty() {
                         continue;
                     }
+                    // "(yeah) (yeah)": the same adlib again re-fills the one already shown
+                    let akey: Vec<char> = chars.iter().filter(|c| c.is_alphanumeric()).copied().collect();
+                    if let Some((gi, k)) = &prev_adlib {
+                        if *k == akey {
+                            let w = &line.words[wi];
+                            let ww = &mut self.words[*gi];
+                            ww.reps.push((w.start, w.end));
+                            ww.end = ww.end.max(w.end);
+                            ww.badge = true;
+                            let lead = ww.word_idx;
+                            members.entry(lead).or_insert_with(|| vec![lead]).push(wi);
+                            continue;
+                        }
+                    }
+                    prev_adlib = Some((self.words.len(), akey));
                     let pw = word_px_width(&chars);
                     let ww = pw * adlib_scale;
                     let cx_a = ax + ww * 0.5;
@@ -1143,6 +1518,12 @@ impl CinemaState {
                         chars,
                         start: w.start,
                         end: w.end,
+                        reps: vec![(w.start, w.end)],
+                        emph: 0,
+                        held: false,
+                        rhyme: false,
+                        badge: false,
+                        blank_from: Vec::new(),
                         is_adlib: true,
                         local_x: cx_a,
                         local_y: anchor_y,
@@ -1156,6 +1537,18 @@ impl CinemaState {
             }
 
             let end_word_idx = self.words.len();
+            let mut word_map: Vec<Option<usize>> = vec![None; line.words.len()];
+            for gi in start_word_idx..end_word_idx {
+                let lead = self.words[gi].word_idx;
+                if let Some(slot) = word_map.get_mut(lead) {
+                    *slot = Some(gi);
+                }
+                for &m in members.get(&lead).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    if let Some(slot) = word_map.get_mut(m) {
+                        *slot = Some(gi);
+                    }
+                }
+            }
             let line_zoom = if main_indices.len() <= 2 {
                 1.08
             } else if main_indices.len() <= 5 {
@@ -1170,15 +1563,153 @@ impl CinemaState {
                 3 => WordEntrance::SpinWhip,
                 _ => WordEntrance::WaveCascade,
             };
-            let detected = detect_prop_word(&line.words);
-            let (prop, prop_trigger_t) = match detected {
-                Some((kind, wi)) => (kind, Some(line.words[wi].start)),
-                None => (PropKind::for_mood(line_mood, h1 ^ song_dna), None),
+            let (prop, prop_trigger_t) = match song_props.get(li).copied().flatten() {
+                Some((kind, wi)) => (Some(kind), line.words.get(wi).map(|w| w.start)),
+                None => (None, None),
             };
-            let prop_side = if (li as u64 ^ song_dna) & 1 == 0 { 1.0 } else { -1.0 };
-            let text_fx = pick_text_fx(&line.text, line_mood, h1 ^ song_dna, prev_fx);
+            let prop_side: f32 = if (li as u64 ^ song_dna) & 1 == 0 { 1.0 } else { -1.0 };
+            // No built-in model? Use the one Hyper-Analyze generated for this line's lyric
+            let (custom_model, prop_trigger_t) = match (&prop, plan_line.as_ref().and_then(|p| p.model.clone())) {
+                (None, Some(name)) => {
+                    if !self.custom_meshes.contains_key(&name) {
+                        if let Some(edges) = crate::modelgen::load_edges(&name) {
+                            self.custom_meshes.insert(name.clone(), edges);
+                        }
+                    }
+                    let t = plan_line
+                        .as_ref()
+                        .and_then(|p| p.model_word)
+                        .and_then(|wi| line.words.get(wi))
+                        .map(|w| w.start);
+                    if self.custom_meshes.contains_key(&name) && t.is_some() {
+                        (Some(name), t)
+                    } else {
+                        (None, prop_trigger_t)
+                    }
+                }
+                _ => (None, prop_trigger_t),
+            };
+            let has_model = prop.is_some() || custom_model.is_some();
+
+            // TikTok-edit framing: park the line on a rule-of-thirds spot instead of always
+            // dead-center, with an occasional dutch tilt, giant background echo word & bars.
+            let h2 = hash_u64(h1 ^ 0xD1B5_4A32_D192_ED03 ^ song_dna);
+            const FRAMES: [(f32, f32); 8] = [
+                (0.0, 0.0),
+                (-0.32, 0.0),
+                (0.32, 0.0),
+                (-0.26, -0.24),
+                (0.26, 0.24),
+                (0.26, -0.24),
+                (-0.26, 0.24),
+                (0.0, 0.26),
+            ];
+            let mut fi = if li == 0 { 0 } else { (h2 % FRAMES.len() as u64) as usize };
+            if prev_frame == Some(fi) {
+                fi = (fi + 3) % FRAMES.len();
+            }
+            prev_frame = Some(fi);
+            let frame_mul = match (layout, self.style) {
+                (LineLayout::CenterStack, _) => 0.5,
+                (_, CinemaStyle::Drift) => 0.75,
+                _ => 1.0,
+            };
+            let (frame_x, frame_y) = if has_model {
+                // Model gets its own side of the screen; the lyric moves to the other side.
+                (-prop_side * 0.22 * f32::max(frame_mul, 0.8), FRAMES[fi].1 * 0.5)
+            } else {
+                (FRAMES[fi].0 * frame_mul, FRAMES[fi].1 * frame_mul)
+            };
+            // Hyper: a repeated chorus line answers from the opposite side (call & response)
+            let frame_x = if plan_line.as_ref().is_some_and(|p| p.call_response) && !has_model {
+                if frame_x.abs() < 0.05 { 0.28 } else { -frame_x }
+            } else {
+                frame_x
+            };
+            let dutch = if li > 0 && (h2 >> 8) % 3 == 0 {
+                let mag = 0.07 + ((h2 >> 12) & 0xFF) as f32 / 255.0 * 0.06;
+                let mag = if self.style == CinemaStyle::Drift { mag * 0.6 } else { mag };
+                if (h2 >> 20) & 1 == 0 { mag } else { -mag }
+            } else {
+                0.0
+            };
+            let echo_chance = match self.style {
+                CinemaStyle::Hyper => 55,
+                CinemaStyle::Whip90 => 45,
+                CinemaStyle::Drift => 35,
+            };
+            let echo_word = if (h2 >> 24) % 100 < echo_chance {
+                (start_word_idx..end_word_idx)
+                    .filter(|&i| !self.words[i].is_adlib && self.words[i].chars.len() >= 3)
+                    .max_by_key(|&i| (self.words[i].punch, self.words[i].chars.len()))
+            } else {
+                None
+            };
+            let echo_word = match &plan_line {
+                Some(p) if p.echo => (start_word_idx..end_word_idx)
+                    .find(|&i| self.words[i].punch && !self.words[i].is_adlib)
+                    .or(echo_word)
+                    .or_else(|| {
+                        (start_word_idx..end_word_idx)
+                            .filter(|&i| !self.words[i].is_adlib && self.words[i].chars.len() >= 3)
+                            .max_by_key(|&i| self.words[i].chars.len())
+                    }),
+                Some(_) => None,
+                None => echo_word,
+            };
+            let echo_outline = (h2 >> 32) & 1 == 0;
+            let bars_chance = match self.style {
+                CinemaStyle::Drift => 40,
+                CinemaStyle::Whip90 => 22,
+                CinemaStyle::Hyper => 15,
+            };
+            let bars = li > 0 && (h2 >> 40) % 100 < bars_chance;
+            let h3 = hash_u64(h2 ^ 0x2545_F491_4F6C_DD1D);
+            let rays = (h3 % 100) < match self.style {
+                CinemaStyle::Drift => 45,
+                CinemaStyle::Whip90 => 35,
+                CinemaStyle::Hyper => 30,
+            };
+            let mirror = li > 0 && (h3 >> 8) % 100 < 14;
+            let vhs = line_mood == Mood::RetroVHS || (li > 0 && (h3 >> 16) % 100 < 8);
+            let (bars, rays, mirror) = match &plan_line {
+                Some(p) => (p.bars && li > 0, p.rays, p.mirror),
+                None => (bars, rays, mirror),
+            };
+            let intensity = plan_line.as_ref().map(|p| p.intensity).unwrap_or(0.6);
+            let plan_flash = plan_line.as_ref().map(|p| p.flash).unwrap_or(true);
+
+            // Stable framing: biggest word of the line + how far it sits from where the
+            // camera parks on it (camera follows `CAM_FOLLOW` of each word's offset).
+            let (fit_w, fit_h) = {
+                let residual = 1.0 - CAM_FOLLOW;
+                let mut ew = 0.0f32;
+                let mut eh = 0.0f32;
+                for w in self.words[start_word_idx..end_word_idx].iter().filter(|w| !w.is_adlib) {
+                    ew = ew.max(w.px_w * 0.5 * w.scale + 16.0 + w.local_x.abs() * residual);
+                    eh = eh.max(5.0 * w.scale + 12.0 + w.local_y.abs() * residual);
+                }
+                if ew == 0.0 {
+                    ew = max_abs_x.min(42.0);
+                    eh = max_abs_y.min(24.0);
+                }
+                match layout {
+                    LineLayout::CenterStack => (max_abs_x.max(ew) + 12.0, max_abs_y.max(eh) + 10.0),
+                    _ => (ew + 16.0, eh + 11.0),
+                }
+            };
+            let text_fx = plan_line
+                .as_ref()
+                .and_then(|p| p.text_fx)
+                .and_then(TextFx::from_id)
+                .unwrap_or_else(|| pick_text_fx(&line.text, line_mood, h1 ^ song_dna, prev_fx));
             prev_fx = Some(text_fx);
-            let ambient = detect_ambient_fx(&line.text);
+            let ambient = detect_ambient_fx(&line.text).or_else(|| {
+                plan_line
+                    .as_ref()
+                    .filter(|p| matches!(p.section, crate::hyper::Section::Chorus | crate::hyper::Section::Drop))
+                    .and(look_ambient)
+            });
 
             self.lines.push(WorldLine {
                 center,
@@ -1186,9 +1717,23 @@ impl CinemaState {
                 yaw: cur_yaw,
                 pitch: cur_pitch,
                 roll: cur_roll,
-                half_w: max_abs_x,
-                half_h: max_abs_y,
                 zoom: line_zoom,
+                fit_w,
+                fit_h,
+                frame_x,
+                frame_y,
+                dutch,
+                echo_word,
+                echo_outline,
+                bars,
+                rays,
+                mirror,
+                vhs,
+                intensity,
+                plan_flash,
+                cam_lead: plan_line.as_ref().map(|p| p.cam_lead as f64).unwrap_or(CAM_LEAD),
+                snap: plan_line.as_ref().map(|p| p.snap).unwrap_or(1.0),
+                shake_k: plan_line.as_ref().map(|p| p.shake).unwrap_or(1.0),
                 layout,
                 move_kind,
                 entrance,
@@ -1198,7 +1743,39 @@ impl CinemaState {
                 prop_side,
                 ambient,
                 word_range: start_word_idx..end_word_idx,
+                canon: li,
+                word_map,
+                custom_model: custom_model.clone(),
+                section: plan_line.as_ref().map(|p| p.section),
+                grid: match (plan_line.as_ref().map(|p| (p.section, p.intensity)), look_grid) {
+                    (Some((crate::hyper::Section::Drop, _)), _) => 3.0,
+                    (Some((crate::hyper::Section::Chorus, it)), true) if it > 0.78 => 2.0,
+                    _ => 0.0,
+                },
             });
+        }
+        // Repeat cycles: every word repeated the same number of times in a line belongs to the
+        // same repeated phrase; cycle k starts when the phrase's first word starts its k-th take
+        let mut i = 0;
+        while i < self.words.len() {
+            let li = self.words[i].line_idx;
+            let mut j = i;
+            while j < self.words.len() && self.words[j].line_idx == li {
+                j += 1;
+            }
+            let mut by_count: HashMap<(usize, bool), Vec<f64>> = HashMap::new();
+            for w in &self.words[i..j] {
+                if w.reps.len() > 1 {
+                    let e = by_count.entry((w.reps.len(), w.is_adlib)).or_insert_with(|| vec![f64::MAX; w.reps.len()]);
+                    for (k, r) in w.reps.iter().enumerate() {
+                        e[k] = e[k].min(r.0);
+                    }
+                }
+            }
+            for w in &mut self.words[i..j] {
+                w.blank_from = by_count.get(&(w.reps.len(), w.is_adlib)).cloned().unwrap_or_default();
+            }
+            i = j;
         }
         fetch_list
     }
@@ -1307,9 +1884,27 @@ impl CinemaState {
         if self.lines.is_empty() || lrc_lines.is_empty() {
             return;
         }
+        self.live_style = if self.built_hyper != 0 {
+            let it = self.lines[self.cam_li.min(self.lines.len() - 1)].intensity;
+            if it > 0.74 {
+                CinemaStyle::Hyper
+            } else if it < 0.30 {
+                CinemaStyle::Drift
+            } else {
+                self.style
+            }
+        } else {
+            self.style
+        };
         if playing {
             self.prop_spin = (self.prop_spin + dt * (0.95 + bass * 0.75)) % (2.0 * PI * 100.0);
-            self.orbit_phase = (self.orbit_phase + dt * 0.55) % (2.0 * PI * 100.0);
+            let in_gap = self
+                .hyper
+                .as_ref()
+                .is_some_and(|p| p.gaps.iter().any(|g| pos >= g.0 && pos <= g.1));
+            // Instrumental breaks: the camera drifts/orbits faster around the stage
+            let orbit_speed = if in_gap { 1.9 } else { 0.55 };
+            self.orbit_phase = (self.orbit_phase + dt * orbit_speed) % (2.0 * PI * 100.0);
         }
 
         let lead_pos = pos + 0.04;
@@ -1318,6 +1913,7 @@ impl CinemaState {
             .rposition(|l| l.time_sec <= lead_pos)
             .unwrap_or(0)
             .min(self.lines.len() - 1);
+        self.cur_li = active_li;
 
         // Advance active word-explosion shatter timer
         if let Some((_, ref mut age)) = self.exploding_line {
@@ -1332,6 +1928,9 @@ impl CinemaState {
         let cur_fx = self.lines[active_li].text_fx;
         let cur_amb = self.lines[active_li].ambient;
         self.active_prop = cur_prop;
+        self.active_model_name = cur_prop
+            .map(|p| p.label().to_string())
+            .or_else(|| self.lines[active_li].custom_model.as_deref().map(crate::modelgen::pretty_name));
         self.active_fx = cur_fx;
         if cur_amb.is_some() {
             self.active_ambient = cur_amb;
@@ -1339,14 +1938,45 @@ impl CinemaState {
 
         if playing && self.last_active_li != Some(active_li) {
             if let Some(prev_li) = self.last_active_li {
-                if prev_li < self.lines.len() && active_li == prev_li + 1 {
-                    self.exploding_line = Some((prev_li, 0.0));
+                if prev_li < self.lines.len()
+                    && active_li == prev_li + 1
+                    && self.lines[active_li].canon == self.lines[prev_li].canon
+                {
+                    // Same line again: no new layout, but the camera re-punches into it
+                    self.vel_zoom -= 1.4;
+                    self.beat_flash = self.beat_flash.max(0.25);
+                    self.kick_shake(1.6);
+                    self.glitch_amt = self.glitch_amt.max(0.5);
+                }
+                if prev_li < self.lines.len()
+                    && active_li == prev_li + 1
+                    && self.lines[active_li].canon != self.lines[prev_li].canon
+                {
+                    self.exploding_line = Some((self.lines[prev_li].canon, 0.0));
+                    let strobe = self
+                        .hyper
+                        .as_ref()
+                        .and_then(|p| p.look.as_ref())
+                        .is_some_and(|l| l.strobe_drops);
+                    if strobe && self.lines[active_li].section == Some(crate::hyper::Section::Drop) {
+                        self.strobe_t = 0.36;
+                    }
+                    let nl = &self.lines[active_li];
+                    if nl.plan_flash {
+                        let k = 0.4 + nl.intensity;
+                        self.beat_flash = self.beat_flash.max(k * match self.live_style {
+                            CinemaStyle::Hyper => 0.40,
+                            CinemaStyle::Whip90 => 0.30,
+                            CinemaStyle::Drift => 0.12,
+                        });
+                    }
+                    self.bg_punch = 1.0;
                     let ec = self.lines[prev_li].center;
                     self.glitch_amt = self.glitch_amt.max(0.85);
-                    self.vel_zoom -= match self.style {
-                        CinemaStyle::Hyper => 2.1,
-                        CinemaStyle::Whip90 => 1.4,
-                        CinemaStyle::Drift => 0.65,
+                    self.vel_zoom -= match self.live_style {
+                        CinemaStyle::Hyper => 1.3,
+                        CinemaStyle::Whip90 => 0.9,
+                        CinemaStyle::Drift => 0.45,
                     };
                     if self.shockwaves.len() < 6 {
                         self.shockwaves.push(Shockwave3D {
@@ -1410,11 +2040,22 @@ impl CinemaState {
         let range = self.lines[active_li].word_range.clone();
         let active_local: Option<usize> = {
             let line_words = &self.words[range.clone()];
+            // A refilling word is "active" again during its new take: the camera re-follows it
+            let in_take = |w: &WorldWord| -> Option<f64> {
+                w.reps.iter().filter(|r| pos >= r.0 && pos <= r.1 + 0.12).map(|r| r.0).fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))))
+            };
             line_words
                 .iter()
                 .enumerate()
+                .filter(|(_, w)| !w.is_adlib)
+                .filter_map(|(i, w)| in_take(w).map(|t| (i, t)))
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| (i, &line_words[i]))
+                .or_else(|| line_words
+                .iter()
+                .enumerate()
                 .rev()
-                .find(|(_, w)| !w.is_adlib && pos >= w.start && pos <= w.end + 0.12)
+                .find(|(_, w)| !w.is_adlib && pos >= w.start && pos <= w.end + 0.12))
                 .or_else(|| {
                     line_words
                         .iter()
@@ -1446,6 +2087,10 @@ impl CinemaState {
                     let (lr, ld, _) = basis_from_euler(wl.yaw, wl.pitch, wl.roll);
                     let wp = v_add(wl.center, v_add(v_scale(lr, lx), v_scale(ld, ly)));
                     self.glitch_amt = self.glitch_amt.max(if is_punch { 1.0 } else { 0.65 });
+                    if is_punch {
+                        // Snap-zoom on the punch word
+                        self.vel_zoom -= 0.8 * (0.5 + self.lines[active_li].intensity);
+                    }
                     let count = if is_punch { 12 } else { 6 };
                     for _ in 0..count {
                         if self.particles.len() >= MAX_GPU_PARTS {
@@ -1481,15 +2126,49 @@ impl CinemaState {
             }
         }
 
+        // Repeated word re-fills ("go go go"): every repeat hits like a new word
+        if let Some(local_i) = active_local {
+            let global_wi = range.start + local_i;
+            let k = self.words[global_wi].reps.iter().rposition(|r| pos >= r.0).unwrap_or(0);
+            if playing && k >= 1 && self.last_triggered_rep != Some((global_wi, k)) {
+                self.last_triggered_rep = Some((global_wi, k));
+                let (lx, ly) = (self.words[global_wi].local_x, self.words[global_wi].local_y);
+                let wl = &self.lines[active_li];
+                let (lr, ld, _) = basis_from_euler(wl.yaw, wl.pitch, wl.roll);
+                let wp = v_add(wl.center, v_add(v_scale(lr, lx), v_scale(ld, ly)));
+                self.vel_zoom -= 0.7;
+                self.glitch_amt = self.glitch_amt.max(0.6);
+                self.kick_shake(1.3);
+                for _ in 0..8 {
+                    if self.particles.len() >= MAX_GPU_PARTS {
+                        self.particles.remove(0);
+                    }
+                    let a = self.next_rand_f32() * 2.0 * PI;
+                    let spd = 30.0 + self.next_rand_f32() * 45.0;
+                    let vz = (self.next_rand_f32() - 0.5) * 20.0;
+                    let max_age = 0.30 + self.next_rand_f32() * 0.25;
+                    self.particles.push(Particle3D {
+                        pos: wp,
+                        vel: [a.cos() * spd, a.sin() * spd * 0.7, vz],
+                        age: 0.0,
+                        max_age,
+                        color: Color::Rgb(255, 225, 120),
+                        glyph: None,
+                        sway: 0.0,
+                    });
+                }
+            }
+        }
+
         // Fire a gold sparkle burst the exact millisecond an explicit 3D prop (e.g. Chanel Bag) pops in!
         if playing {
             if let Some(trig_t) = self.lines[active_li].prop_trigger_t {
                 if pos >= trig_t && self.last_triggered_prop_li != Some(active_li) {
                     self.last_triggered_prop_li = Some(active_li);
-                    let wl = &self.lines[active_li];
-                    let (lr, _, lf) = basis_from_euler(wl.yaw, wl.pitch, wl.roll);
-                    let side_off = wl.prop_side * (wl.half_w * 0.72 + 18.0);
-                    let p_pos = v_add(wl.center, v_add(v_scale(lr, side_off), v_scale(lf, 8.0)));
+                    let side = self.lines[active_li].prop_side;
+                    let (cr, cd, cf) = basis_from_euler(self.cam_yaw, self.cam_pitch, self.cam_roll);
+                    let (p_pos, _) = self.prop_slot(self.cam_pos, cr, cd, cf, side, 0.0, 0.0);
+                    self.beat_flash = self.beat_flash.max(0.18);
                     for _ in 0..12 {
                         if self.particles.len() >= MAX_GPU_PARTS {
                             self.particles.remove(0);
@@ -1512,41 +2191,92 @@ impl CinemaState {
             }
         }
 
+        // Camera line: once the current line has finished singing, start moving to the
+        // next line CAM_LEAD early so the whip lands as (not after) its first word hits.
+        let cam_li = {
+            let next = active_li + 1;
+            if next < self.lines.len() && next < lrc_lines.len() {
+                let cur_end = self.words[range.clone()]
+                    .iter()
+                    .map(|w| w.end)
+                    .fold(f64::MIN, f64::max);
+                if pos + self.lines[next].cam_lead >= lrc_lines[next].time_sec && pos >= cur_end - 0.02 {
+                    next
+                } else {
+                    active_li
+                }
+            } else {
+                active_li
+            }
+        };
+        let cam_line_changed = cam_li != self.cam_li;
+        self.cam_li = cam_li;
+
         // Compute mixed 2D + 3D camera target:
-        // Directly follows the active word in ANY direction (left->right, top->down, diagonal, zig-zag!)
-        // so text moving down pulls the camera down, and text moving right pulls the camera right!
-        let wl = &self.lines[active_li];
-        let orbit_sway = match self.style {
-            CinemaStyle::Drift => (self.orbit_phase * 1.1).sin() * 0.22,
-            CinemaStyle::Hyper => (self.orbit_phase * 1.4).sin() * 0.16,
-            CinemaStyle::Whip90 => (self.orbit_phase * 0.9).sin() * 0.14,
+        // Follows the active word in ANY direction (left->right, top->down, diagonal, zig-zag),
+        // low-passed so word-to-word pans glide instead of snapping.
+        let wl = &self.lines[cam_li];
+        let orbit_sway = match self.live_style {
+            CinemaStyle::Drift => (self.orbit_phase * 1.1).sin() * 0.18,
+            CinemaStyle::Hyper => (self.orbit_phase * 1.4).sin() * 0.12,
+            CinemaStyle::Whip90 => (self.orbit_phase * 0.9).sin() * 0.11,
         };
         let follow = match wl.layout {
             LineLayout::CenterStack => 0.35f32,
-            _ => 0.90f32,
+            _ => CAM_FOLLOW,
         };
-        let (word_pan_x, word_pan_y, mut t_zoom) = if let Some(local_i) = active_local {
-            let aw = &self.words[range.start + local_i];
-            let z = if aw.punch {
-                wl.zoom * 1.07
-            } else if aw.is_adlib {
-                wl.zoom * 1.03
-            } else {
-                wl.zoom
-            };
-            (aw.local_x * follow, aw.local_y * follow, z)
-        } else if let Some(first_w) = self.words.get(range.start) {
-            (first_w.local_x * follow, first_w.local_y * follow, wl.zoom)
+        let focus_word = if cam_li == active_li {
+            active_local.map(|i| &self.words[range.start + i])
         } else {
-            (0.0, 0.0, wl.zoom)
+            None
+        }
+        .or_else(|| {
+            self.words[wl.word_range.clone()]
+                .iter()
+                .find(|w| !w.is_adlib)
+                .or_else(|| self.words.get(wl.word_range.start))
+        });
+        let (tgt_pan_x, tgt_pan_y, mut tgt_zoom) = match focus_word {
+            Some(aw) => {
+                let z = if aw.punch {
+                    wl.zoom * 1.05
+                } else if aw.is_adlib {
+                    wl.zoom * 1.02
+                } else {
+                    wl.zoom
+                };
+                (aw.local_x * follow, aw.local_y * follow, z)
+            }
+            None => (0.0, 0.0, wl.zoom),
         };
         if playing {
-            t_zoom *= 1.0 + bass * match self.style {
-                CinemaStyle::Hyper => 0.09,
-                CinemaStyle::Whip90 => 0.06,
-                CinemaStyle::Drift => 0.03,
+            tgt_zoom *= 1.0 + bass * match self.live_style {
+                CinemaStyle::Hyper => 0.045,
+                CinemaStyle::Whip90 => 0.03,
+                CinemaStyle::Drift => 0.015,
             };
         }
+        let pan_tau = match self.live_style {
+            CinemaStyle::Hyper => 0.10,
+            CinemaStyle::Whip90 => 0.13,
+            CinemaStyle::Drift => 0.20,
+        };
+        let k_pan = 1.0 - (-dt / pan_tau).exp();
+        if cam_line_changed || !self.initialized {
+            // Pan is in line-local axes: snap it on line changes and let the big
+            // line-to-line spring move carry the camera.
+            self.pan_x = tgt_pan_x;
+            self.pan_y = tgt_pan_y;
+        } else {
+            self.pan_x += (tgt_pan_x - self.pan_x) * k_pan;
+            self.pan_y += (tgt_pan_y - self.pan_y) * k_pan;
+        }
+        if !self.initialized {
+            self.smooth_zoom = tgt_zoom;
+        }
+        self.smooth_zoom += (tgt_zoom - self.smooth_zoom) * (1.0 - (-dt / 0.16).exp());
+        // Build-ups creep the camera in (up to +30%) until the drop lands
+        let (word_pan_x, word_pan_y, t_zoom) = (self.pan_x, self.pan_y, self.smooth_zoom * (1.0 + self.riser_p * self.riser_p * 0.3));
 
         // Follow the active word smoothly along the line's 2D plane + subtle 3D orbital parallax
         let (lr, ld, lf) = basis_from_euler(wl.yaw, wl.pitch, wl.roll);
@@ -1557,9 +2287,24 @@ impl CinemaState {
                 v_add(v_scale(ld, word_pan_y), v_scale(lf, (self.orbit_phase * 0.7).cos() * 3.5)),
             ),
         );
+        // Off-center TikTok framing: shift the camera so the text lands on its
+        // rule-of-thirds spot (camera moves the opposite way of where text should sit).
+        let fov_now = self.view_fov.max(0.3);
+        self.frame_off_world = v_add(
+            v_scale(lr, -wl.frame_x * self.view_sx_lim * 68.0 / fov_now),
+            v_scale(ld, -wl.frame_y * self.view_sy_lim * 68.0 / fov_now),
+        );
+        let t_pos = v_add(t_pos, self.frame_off_world);
         let t_yaw = wl.yaw - orbit_sway * 0.14;
         let t_pitch = wl.pitch;
-        let t_roll = wl.roll + orbit_sway * 0.04;
+        let t_roll = wl.roll + wl.dutch + orbit_sway * 0.04;
+        let lb_target = if wl.bars { 1.0 } else { 0.0 };
+        self.letterbox += (lb_target - self.letterbox) * (1.0 - (-dt / 0.22).exp());
+        let k_fx = 1.0 - (-dt / 0.30).exp();
+        self.fx_rays += (if wl.rays { 1.0 } else { 0.0 } - self.fx_rays) * k_fx;
+        let look_vhs = self.hyper.as_ref().filter(|_| self.built_hyper != 0).and_then(|p| p.look.as_ref()).is_some_and(|l| l.vhs);
+        self.fx_vhs += (if wl.vhs || look_vhs { 1.0 } else { 0.0 } - self.fx_vhs) * k_fx;
+        self.fx_mirror = wl.mirror;
 
         if !self.initialized {
             self.cam_pos = t_pos;
@@ -1577,11 +2322,16 @@ impl CinemaState {
         }
 
         // Critically/snappily damped 3D camera springs
-        let (ang_k, ang_d, pos_k, pos_d, zoom_k, zoom_d) = match self.style {
-            CinemaStyle::Hyper => (58.0, 12.2, 42.0, 10.5, 42.0, 10.5),
-            CinemaStyle::Whip90 => (42.0, 10.8, 30.0, 9.2, 30.0, 9.2),
-            CinemaStyle::Drift => (18.0, 7.6, 16.0, 7.2, 16.0, 7.2),
+        // Critically damped (d = 2*sqrt(k)): still fast whips, but no overshoot/wobble
+        // past the target, so text settles instantly instead of swinging back and forth.
+        let (ang_k, pos_k, zoom_k): (f32, f32, f32) = match self.live_style {
+            CinemaStyle::Hyper => (64.0, 48.0, 40.0),
+            CinemaStyle::Whip90 => (46.0, 34.0, 30.0),
+            CinemaStyle::Drift => (18.0, 16.0, 16.0),
         };
+        let snap = self.lines[cam_li].snap.clamp(0.5, 1.6);
+        let (ang_k, pos_k, zoom_k) = (ang_k * snap, pos_k * snap, zoom_k * snap);
+        let (ang_d, pos_d, zoom_d) = (2.0 * ang_k.sqrt(), 2.0 * pos_k.sqrt(), 2.0 * zoom_k.sqrt());
 
         for axis in 0..3 {
             let a = (t_pos[axis] - self.cam_pos[axis]) * pos_k - self.vel_pos[axis] * pos_d;
@@ -1604,24 +2354,145 @@ impl CinemaState {
         self.vel_zoom += az * dt;
         self.cam_zoom = (self.cam_zoom + self.vel_zoom * dt).clamp(0.55, 2.8);
 
+        // Hyper-Analyze beat grid: pulse the camera on every real beat, flash on downbeats
+        let in_gap = self
+            .hyper
+            .as_ref()
+            .is_some_and(|p| p.gaps.iter().any(|g| pos >= g.0 && pos <= g.1));
+        let line_int = if in_gap { 0.85 } else { self.lines[cam_li].intensity };
+        let shake_k = if in_gap { 1.4 } else { self.lines[cam_li].shake_k };
+        // ── Hyper moments: build-ups, beat cut-outs, beat switches ──
+        let (mut riser_p, mut in_cut, mut riser_end, mut cut_end, mut switch_now) = (0.0f32, false, false, false, false);
+        if let Some(plan) = self.hyper.as_ref().filter(|_| self.built_hyper != 0) {
+            for &(a, b) in &plan.risers {
+                if pos >= a && pos < b {
+                    riser_p = (((pos - a) / (b - a).max(0.1)) as f32).clamp(0.0, 1.0);
+                }
+                if self.last_pos < b && pos >= b && pos - b < 0.25 {
+                    riser_end = true;
+                }
+            }
+            for &(a, b) in &plan.cutouts {
+                if pos >= a && pos < b {
+                    in_cut = true;
+                }
+                if self.last_pos < b && pos >= b && pos - b < 0.25 {
+                    cut_end = true;
+                }
+            }
+            for &t in &plan.switches {
+                if self.last_pos < t && pos >= t && pos - t < 0.25 {
+                    switch_now = true;
+                }
+            }
+        }
+        self.last_pos = pos;
+        self.riser_p = riser_p;
+        self.cutout_amt += ((if in_cut { 1.0 } else { 0.0 }) - self.cutout_amt) * (1.0 - (-dt / if in_cut { 0.05 } else { 0.12 }).exp());
+        self.switch_t = (self.switch_t - dt).max(0.0);
+        if playing {
+            if riser_p > 0.0 {
+                // Build-up: creep in, rising jitter & glitch
+                self.glitch_amt = self.glitch_amt.max(riser_p * 0.45);
+                if self.next_rand_f32() < riser_p * 0.35 {
+                    self.kick_shake(riser_p * 0.9);
+                }
+            }
+            if riser_end || cut_end {
+                // ...and the drop lands: everything at once
+                self.beat_flash = self.beat_flash.max(0.85);
+                self.bg_punch = 1.0;
+                self.glitch_amt = 1.0;
+                self.vel_zoom -= 2.6;
+                self.kick_shake(3.2);
+                let c = self.lines[self.cam_li.min(self.lines.len() - 1)].center;
+                if self.shockwaves.len() < 6 {
+                    self.shockwaves.push(Shockwave3D { pos: c, age: 0.0, max_age: 0.6, max_r: 110.0 });
+                }
+                let strobe = self.hyper.as_ref().and_then(|p| p.look.as_ref()).is_some_and(|l| l.strobe_drops);
+                if strobe {
+                    self.strobe_t = 0.36;
+                }
+            }
+            if switch_now {
+                self.switch_t = 0.55;
+                self.invert_t = 0.12;
+                self.glitch_amt = 1.0;
+                self.kick_shake(2.4);
+            }
+        }
+
+        let mut beat_hit: Option<f32> = None;
+        if let Some(plan) = self.hyper.as_ref().filter(|_| self.built_hyper != 0) {
+            let next = plan.beats.partition_point(|&b| b <= pos);
+            if next > self.last_beat && next - self.last_beat <= 2 && playing {
+                let bi = next - 1;
+                let downbeat = bi % 4 == plan.downbeat_offset % 4;
+                beat_hit = Some(if downbeat { 1.6 } else { 1.0 });
+                let style_k = match self.live_style {
+                    CinemaStyle::Hyper => 1.0,
+                    CinemaStyle::Whip90 => 0.75,
+                    CinemaStyle::Drift => 0.4,
+                };
+                self.vel_zoom -= (0.22 + line_int * 0.55) * style_k * if downbeat { 1.5 } else { 1.0 };
+                if downbeat && line_int > 0.55 {
+                    self.beat_flash = self.beat_flash.max(0.10 + (line_int - 0.55) * 0.35);
+                    self.bg_punch = self.bg_punch.max(0.5 * line_int);
+                }
+            }
+            self.last_beat = next;
+        }
+        let style_shake = match self.live_style {
+            CinemaStyle::Hyper => 1.0,
+            CinemaStyle::Whip90 => 0.8,
+            CinemaStyle::Drift => 0.45,
+        };
+        self.kick_cooldown = (self.kick_cooldown - dt).max(0.0);
+        let invert_look = self.hyper.as_ref().and_then(|p| p.look.as_ref()).is_some_and(|l| l.invert_downbeats);
+        if beat_hit.is_some_and(|m| m > 1.2) && invert_look && line_int > 0.62 {
+            self.invert_t = 0.08;
+        }
+        self.strobe_t = (self.strobe_t - dt).max(0.0);
+        self.invert_t = (self.invert_t - dt).max(0.0);
+        if let Some(mult) = beat_hit.filter(|_| self.cutout_amt < 0.5) {
+            // Real beat grid: shake on EVERY beat, harder on downbeats & hype lines
+            self.kick_shake(style_shake * (0.7 + 1.8 * line_int) * shake_k * mult * (1.0 + self.riser_p));
+        }
+        if self.cutout_amt > 0.5 {
+            // Beat cut-out: the frame freezes — kill the shake and hold still
+            self.shake_x *= 0.5;
+            self.shake_y *= 0.5;
+            self.shake_rot *= 0.5;
+        }
+
         // Bass kick camera shake + shockwaves
         self.shake_phase += dt * 42.0;
         let bass_jump = (bass - self.last_bass).max(0.0);
         self.last_bass = bass;
         if playing && (bass > 0.56 || bass_jump > 0.14) {
-            let amp = match self.style {
-                CinemaStyle::Hyper => 1.6,
-                CinemaStyle::Whip90 => 1.0,
-                CinemaStyle::Drift => 0.3,
-            } * (bass * 0.65 + bass_jump * 1.4);
+            let amp = match self.live_style {
+                CinemaStyle::Hyper => 0.85,
+                CinemaStyle::Whip90 => 0.55,
+                CinemaStyle::Drift => 0.18,
+            } * (bass * 0.65 + bass_jump * 1.4)
+                * (0.4 + line_int);
             self.shake_x += self.shake_phase.sin() * amp;
             self.shake_y += (self.shake_phase * 1.37).cos() * amp;
-            self.shake_rot += (self.shake_phase * 0.73).sin() * amp * 0.012;
+            self.shake_rot += (self.shake_phase * 0.73).sin() * amp * 0.006;
+            // No Hyper plan: use the kicks themselves as the beat
+            if self.built_hyper == 0 && bass_jump > 0.14 && self.kick_cooldown <= 0.0 {
+                self.kick_cooldown = 0.12;
+                self.kick_shake(style_shake * (0.8 + bass_jump * 5.0).min(2.6));
+            }
             if bass_jump > 0.16 {
+                if self.live_style == CinemaStyle::Hyper {
+                    self.beat_flash = self.beat_flash.max(0.22);
+                }
                 self.glitch_amt = self.glitch_amt.max((bass_jump * 3.5).min(1.0));
                 if self.shockwaves.len() < 6 {
+                    let c = self.lines[cam_li].center;
                     self.shockwaves.push(Shockwave3D {
-                        pos: wl.center,
+                        pos: c,
                         age: 0.0,
                         max_age: 0.44,
                         max_r: 62.0 + bass * 35.0,
@@ -1629,11 +2500,17 @@ impl CinemaState {
                 }
             }
         }
-        let shake_decay = (-dt * 16.0).exp();
+        let shake_decay = (-dt * 17.0).exp();
+        // Hard cap: hits hard, but snaps back fast enough to read between beats
+        self.shake_x = self.shake_x.clamp(-4.0, 4.0);
+        self.shake_y = self.shake_y.clamp(-3.4, 3.4);
+        self.shake_rot = self.shake_rot.clamp(-0.05, 0.05);
         self.shake_x *= shake_decay;
         self.shake_y *= shake_decay;
         self.shake_rot *= shake_decay;
         self.glitch_amt = (self.glitch_amt - dt * 5.0).max(0.0);
+        self.beat_flash = (self.beat_flash - dt * 6.0).max(0.0);
+        self.bg_punch *= (-dt * 5.0).exp();
 
         // Advance shockwaves & 3D world-space particles (both explosion sparks & persistent ambients!)
         for sw in &mut self.shockwaves {
@@ -1663,6 +2540,28 @@ impl CinemaState {
         self.particles.retain(|pt| pt.age < pt.max_age);
     }
 
+    /// Screen-anchored side slot for the 3D model: a fixed spot on the left/right of the
+    /// frame (it never chases the lyric). Returns (world center, world size).
+    fn prop_slot(&self, cam_pos: [f32; 3], right: [f32; 3], down: [f32; 3], fwd: [f32; 3], side: f32, slide: f32, bob: f32) -> ([f32; 3], f32) {
+        const D: f32 = 60.0;
+        let fov = self.view_fov.max(0.3);
+        let half_w = self.view_sx_lim * D / fov;
+        let half_h = self.view_sy_lim * D / fov;
+        let x = side * (0.71 + slide * 0.45) * half_w;
+        let y = (-0.04 + bob) * half_h;
+        let c = v_add(cam_pos, v_add(v_scale(fwd, D), v_add(v_scale(right, x), v_scale(down, y))));
+        // Size by screen height, but never wider than the side slot
+        let size = (0.30 * half_h).min(0.20 * half_w);
+        (c, size)
+    }
+
+    /// Hyper plan for the line on screen: (section label, director's note)
+    pub fn hyper_now(&self) -> Option<(&'static str, &str)> {
+        let plan = self.hyper.as_ref().filter(|_| self.built_hyper != 0)?;
+        let p = plan.lines.get(self.last_active_li.unwrap_or(0))?;
+        Some((p.section.label(), p.note.as_str()))
+    }
+
     pub fn angle_degrees(&self) -> i32 {
         (self.cam_yaw.to_degrees().rem_euclid(360.0).round() as i32) % 360
     }
@@ -1671,15 +2570,9 @@ impl CinemaState {
         if let Some(gpu) = &self.gpu {
             gpu.short_label()
         } else if self.gpu_tried {
-            "CPU".into()
+            "No GPU (see `itmp gpu-info`)".into()
         } else {
             "3D WGSL".into()
-        }
-    }
-
-    fn ensure_prop_mesh(&mut self, kind: PropKind) {
-        if self.prop_edges_cache.0 != Some(kind) {
-            self.prop_edges_cache = (Some(kind), build_prop_edges(kind));
         }
     }
 
@@ -1697,9 +2590,38 @@ impl CinemaState {
         if area.width < 12 || area.height < 6 {
             return;
         }
-        if !self.gpu_tried {
+        // Hyper look: the song's own palette
+        let look = self
+            .hyper
+            .as_ref()
+            .filter(|_| self.built_hyper != 0)
+            .and_then(|p| p.look.clone());
+        let look_theme;
+        let t: &Theme = match &look {
+            Some(l) => {
+                let c = |v: [u8; 3]| Color::Rgb(v[0], v[1], v[2]);
+                look_theme = Theme { accent: c(l.accent), gold: c(l.gold), bright: c(l.bright), ..*t };
+                &look_theme
+            }
+            None => t,
+        };
+        let retry_due = self
+            .gpu_retry_at
+            .is_some_and(|t0| std::time::Instant::now() >= t0);
+        if !self.gpu_tried || (self.gpu.is_none() && retry_due) {
             self.gpu_tried = true;
-            self.gpu = CinemaGpu::try_init();
+            match CinemaGpu::init_detailed() {
+                Ok(g) => {
+                    self.gpu = Some(g);
+                    self.gpu_error = None;
+                    self.gpu_retry_at = None;
+                }
+                Err(e) => {
+                    self.gpu_error = Some(e);
+                    self.gpu_retry_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                }
+            }
         }
         if self.gpu.is_none() || self.lines.is_empty() {
             return;
@@ -1730,23 +2652,17 @@ impl CinemaState {
             .map(|i| self.words[i].line_idx)
             .unwrap_or(0)
             .min(self.lines.len().saturating_sub(1));
-
-        // Exact roll-aware window auto-fit: accounts for BOTH active word size AND line bounds
-        // rotated through live camera roll, so text can NEVER clip out of bounds at ANY window size!
-        let wl_fit = &self.lines[active_li];
-        let active_word_ext = self.words[wl_fit.word_range.clone()]
-            .iter()
-            .rev()
-            .find(|w| !w.is_adlib && pos >= w.start)
-            .map(|w| (w.px_w * 0.5 * w.scale + 16.0, 5.0 * w.scale + 12.0))
-            .unwrap_or((wl_fit.half_w.min(42.0), wl_fit.half_h.min(24.0)));
-        let (req_w, req_h) = match wl_fit.layout {
-            LineLayout::CenterStack => (
-                wl_fit.half_w.max(active_word_ext.0) + 12.0,
-                wl_fit.half_h.max(active_word_ext.1) + 10.0,
-            ),
-            _ => (active_word_ext.0 + 14.0, active_word_ext.1 + 10.0),
+        // The lyric line actually being sung (a repeated line shares its words with `active_li`)
+        let true_li = if self.lines.get(self.cur_li).is_some_and(|l| l.canon == active_li) {
+            self.cur_li
+        } else {
+            active_li
         };
+
+        // Roll-aware window auto-fit from the camera line's STABLE framing extents,
+        // low-passed so the zoom glides between lines instead of snapping every word.
+        let wl_fit = &self.lines[self.cam_li.min(self.lines.len() - 1)];
+        let (req_w, req_h) = (wl_fit.fit_w, wl_fit.fit_h);
         // Account for 90° camera rolls rotating wide words onto the vertical axis
         let rel_roll = (wl_fit.roll - cam_roll).abs();
         let (sr_f, cr_f) = (rel_roll.sin().abs(), rel_roll.cos().abs());
@@ -1756,17 +2672,42 @@ impl CinemaState {
         let sx_lim = (pw * 0.5 / half_min).max(0.8);
         let sy_lim = (ph * 0.5 / half_min).max(0.8);
         let stage_d = 68.0f32;
-        let fit_x = (sx_lim * 0.74 * stage_d) / eff_hw;
-        let fit_y = (sy_lim * 0.70 * stage_d) / eff_hh;
-        let base_fit_fov = fit_x.min(fit_y).clamp(0.62, 2.05);
-        let fov_scale = (base_fit_fov * self.cam_zoom).clamp(0.58, 2.35);
+        // Leave room for the off-center framing spot and letterbox bars
+        let mut avail_x = (0.93 - wl_fit.frame_x.abs()).min(0.74);
+        if wl_fit.prop.is_some() || wl_fit.custom_model.is_some() {
+            // Keep the lyric clear of the model's side slot (which starts ~0.52 across)
+            avail_x = avail_x.min(0.50 - wl_fit.prop_side * wl_fit.frame_x).max(0.30);
+        }
+        let avail_y = (0.90 - wl_fit.frame_y.abs() - self.letterbox * 0.22).clamp(0.35, 0.70);
+        let fit_x = (sx_lim * avail_x * stage_d) / eff_hw;
+        let fit_y = (sy_lim * avail_y * stage_d) / eff_hh;
+        self.view_sx_lim = sx_lim;
+        self.view_sy_lim = sy_lim;
+        let target_fit = fit_x.min(fit_y).clamp(0.62, 2.05);
+        let now = std::time::Instant::now();
+        let rdt = self
+            .last_render
+            .map(|t0| now.duration_since(t0).as_secs_f32())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        self.last_render = Some(now);
+        if self.fit_fov <= 0.0 || rdt >= 1.0 {
+            self.fit_fov = target_fit;
+        } else {
+            // Zooming OUT (text got bigger) must be quick so nothing clips; zooming in can ease.
+            let tau = if target_fit < self.fit_fov { 0.07 } else { 0.18 };
+            self.fit_fov += (target_fit - self.fit_fov) * (1.0 - (-rdt / tau).exp());
+        }
+        let fov_scale = (self.fit_fov * self.cam_zoom).clamp(0.58, 2.35);
+        self.view_fov = fov_scale;
 
         let motion = (self.vel_yaw.abs() * 0.42
             + self.vel_roll.abs() * 0.55
             + (self.vel_pos[0].hypot(self.vel_pos[1]).hypot(self.vel_pos[2]) * 0.008)
             + self.vel_zoom.abs() * 0.65
-            + bass * 0.45)
-            .min(1.6);
+            + bass * 0.45
+            + self.riser_p * 1.1)
+            .min(1.8);
         let glitch_px = if self.glitch_amt > 0.12 {
             (self.glitch_amt * 2.6).min(3.5)
         } else {
@@ -1823,58 +2764,56 @@ impl CinemaState {
 
         // 3. Project the 3D Spinning Wireframe Prop (appears ON THE TRIGGER WORD off to the side!)
         //    + 3D Tunnel Warp Rings on fly-throughs + Bass Stage Laser Sweeps!
-        let prop_kind = self.lines[active_li].prop;
-        let prop_trigger_t = self.lines[active_li].prop_trigger_t;
-        self.ensure_prop_mesh(prop_kind);
+        let prop_kind = self.lines[true_li].prop;
+        let prop_trigger_t = self.lines[true_li].prop_trigger_t;
+        let custom = self.lines[true_li].custom_model.clone();
+        let has_model = prop_kind.is_some() || custom.is_some();
+        let key = match (prop_kind, &custom) {
+            (Some(k), _) => format!("b:{k:?}"),
+            (None, Some(n)) => format!("c:{n}"),
+            _ => String::new(),
+        };
+        if !key.is_empty() && key != self.prop_cache_name {
+            self.prop_edges_cache = (
+                prop_kind,
+                match (prop_kind, &custom) {
+                    (Some(k), _) => build_prop_edges(k),
+                    (None, Some(n)) => self.custom_meshes.get(n).cloned().unwrap_or_default(),
+                    _ => Vec::new(),
+                },
+            );
+            self.prop_cache_name = key;
+        }
 
         self.gpu_edges.clear();
         {
-            let wl = &self.lines[active_li];
-            let (lr, ld, lf) = basis_from_euler(wl.yaw, wl.pitch, wl.roll);
+            let wl = &self.lines[true_li];
+            let (lr, ld, lf) = (cam_right, cam_down, cam_fwd);
 
-            // Explicit prop (e.g. "Chanel" -> Chanel Bag) waits until that EXACT word is spoken,
-            // then pops in off to the left/right side with elastic overshoot!
-            let (show_prop, pop_scale, explicit_prop) = match prop_trigger_t {
-                Some(trig_t) => {
-                    if pos < trig_t {
-                        (false, 0.0f32, true)
-                    } else {
-                        let u = ((pos - trig_t) / 0.24).clamp(0.0, 1.0) as f32;
-                        let inv = 1.0 - u;
-                        let elastic = 1.0 - inv * inv * inv + (u * PI).sin() * inv * 0.35;
-                        (true, elastic.clamp(0.15, 1.25), true)
-                    }
+            // A model only exists on the line that names it: it waits for the exact word,
+            // slides in from the screen edge with an elastic overshoot, and slides back out
+            // as soon as the camera leaves for the next line.
+            let leaving = self.cam_li != true_li;
+            let (show_prop, pop_scale) = match (has_model, prop_trigger_t) {
+                (true, Some(trig_t)) if pos >= trig_t && !leaving => {
+                    let u = ((pos - trig_t) / 0.28).clamp(0.0, 1.0) as f32;
+                    let inv = 1.0 - u;
+                    let elastic = 1.0 - inv * inv * inv + (u * PI).sin() * inv * 0.30;
+                    (true, elastic.clamp(0.10, 1.25))
                 }
-                None => (true, 1.0, false),
+                _ => (false, 0.0f32),
             };
 
             if show_prop {
-                // Place off to the left or right flank of the active word so the 3D model
-                // frames the lyric cleanly and stays in view even when camera follows text down/right!
-                let active_off = self.words[wl.word_range.clone()]
-                    .iter()
-                    .rev()
-                    .find(|w| !w.is_adlib && pos >= w.start)
-                    .map(|w| (w.local_x, w.local_y, w.px_w * 0.5 * w.scale))
-                    .unwrap_or((0.0, 0.0, 22.0));
-                let slide_in = (1.0 - pop_scale.min(1.0)) * 22.0;
-                let side_dist = (active_off.2 + 20.0 + slide_in).clamp(26.0, 52.0);
-                let prop_center = v_add(
-                    wl.center,
-                    v_add(
-                        v_scale(lr, active_off.0 + wl.prop_side * side_dist),
-                        v_add(
-                            v_scale(ld, active_off.1 + if explicit_prop { -3.0 } else { -10.0 }),
-                            v_scale(lf, 10.0),
-                        ),
-                    ),
-                );
-                let base_sz = if explicit_prop { 22.0 } else { 15.0 };
-                let prop_scale = base_sz * pop_scale * (1.0 + bass * 0.14);
+                let slide = (1.0 - pop_scale.min(1.0)).max(0.0);
+                let bob = (phase * 1.3).sin() * 0.03;
+                let (prop_center, size) =
+                    self.prop_slot(cam_pos, cam_right, cam_down, cam_fwd, wl.prop_side, slide, bob);
+                let prop_scale = size * pop_scale.max(0.35) * (1.0 + bass * 0.10);
                 let (sy, cy_s) = self.prop_spin.sin_cos();
                 let (sx, cx_s) = (0.26 + (self.prop_spin * 0.5).sin() * 0.18).sin_cos();
 
-                let base_c = mix(t.bg, t.accent, if explicit_prop { 0.72 } else { 0.45 });
+                let base_c = mix(t.bg, t.accent, 0.78);
                 let hi_c = mix(t.gold, t.bright, 0.40 + bass as f64 * 0.45);
                 let base_u32 = color_to_u32(base_c);
                 let hi_u32 = color_to_u32(hi_c);
@@ -2036,7 +2975,14 @@ impl CinemaState {
             let Some(wl) = self.lines.get(word.line_idx) else {
                 continue;
             };
-            let is_singing = !is_exploding && pos >= word.start && pos < word.end;
+            // Which repeat of this word we're on ("go go go" = one word, three fills)
+            let k_rep = word.reps.iter().rposition(|r| pos >= r.0).unwrap_or(0);
+            let (rep_s, rep_e) = word.reps.get(k_rep).copied().unwrap_or((word.start, word.end));
+            let is_singing = !is_exploding && pos >= rep_s && pos < rep_e;
+            // Its phrase started over but this word's new take hasn't come yet: show it EMPTY
+            let is_blank = !is_exploding
+                && word.reps.get(k_rep + 1).is_some()
+                && word.blank_from.get(k_rep + 1).is_some_and(|&b| pos >= b);
             let is_sung = is_exploding || pos >= word.end;
             let afterglow = if is_sung && !is_exploding {
                 (1.0 - (pos - word.end) / 0.36).clamp(0.0, 1.0)
@@ -2087,6 +3033,16 @@ impl CinemaState {
                 }
             } else if !is_exploding && is_singing && word.punch {
                 wave_amp = 0.45 * bass;
+            }
+            // Each repeat slams the same word again instead of typing a new one
+            let since_rep = (pos - rep_s) as f32;
+            if !is_exploding && k_rep >= 1 && (0.0..0.30).contains(&since_rep) {
+                fly_scale *= 1.0 + 0.24 * (-since_rep * 10.0).exp();
+                fly_rot += 0.05 * (-since_rep * 12.0).exp() * if k_rep % 2 == 0 { 1.0 } else { -1.0 };
+            }
+            // Held notes shimmer while they're sustained
+            if is_singing && word.held {
+                wave_amp = wave_amp.max(0.35 + bass * 0.2);
             }
 
             let (w_pos, w_right_u, w_down_u, w_normal, lf_depth) = if is_camera_adlib {
@@ -2194,18 +3150,24 @@ impl CinemaState {
                 let c = if fx.rainbow_spectrum {
                     let hue = (phase * 40.0 + word.word_idx as f32 * 20.0).rem_euclid(360.0);
                     crate::effects::hsv_to_rgb(hue, 0.82, 0.98)
-                } else if word.punch {
+                } else if word.punch || word.rhyme {
                     mix(t.gold, t.bright, 0.55 + bass as f64 * 0.45)
+                } else if word.emph >= 1 {
+                    mix(t.accent, t.bright, 0.60 + bass as f64 * 0.40)
                 } else {
                     mix(t.accent, t.bright, 0.40 + bass as f64 * 0.45)
                 };
                 (c, 7)
+            } else if word.rhyme {
+                (mix(t.bright, t.gold, 0.55), 5)
             } else {
                 (mix(t.bright, t.accent, afterglow * 0.35), 5)
             };
 
-            let sung_u_cut = if is_singing {
-                let frac = ((pos - word.start) / (word.end - word.start).max(0.06)).clamp(0.0, 1.0) as f32;
+            let sung_u_cut = if is_blank {
+                0.0
+            } else if is_singing {
+                let frac = ((pos - rep_s) / (rep_e - rep_s).max(0.06)).clamp(0.0, 1.0) as f32;
                 word.px_w * frac
             } else {
                 word.px_w + 1.0
@@ -2221,13 +3183,13 @@ impl CinemaState {
 
             let mut wflags: u32 = word_prio << 8;
             wflags |= 1;
-            if is_singing {
+            if is_singing || is_blank {
                 wflags |= 2;
             }
             if do_glitch {
                 wflags |= 4;
             }
-            if word_prio >= 6 {
+            if word_prio >= 5 {
                 wflags |= 8;
             }
 
@@ -2253,7 +3215,112 @@ impl CinemaState {
                 _pad: 0,
             });
             char_cursor += n_chars as u32;
+
+            // "×3" counter next to a word that keeps getting repeated
+            if k_rep >= 1 && !is_exploding && is_active_line && word.badge {
+                let label: Vec<char> = format!("X{}", k_rep + 1).chars().collect();
+                let b_scale = eff_scale * 0.55;
+                let b_w = word_px_width(&label);
+                let b_pos = v_add(
+                    w_pos,
+                    v_add(
+                        v_scale(w_right_u, word.px_w * 0.5 * eff_scale + b_w * 0.5 * b_scale + 3.0),
+                        v_scale(w_down_u, -3.5 * eff_scale + 3.5 * b_scale),
+                    ),
+                );
+                let pop = 1.0 + 0.35 * (-since_rep.max(0.0) * 9.0).exp();
+                push_flat_word(
+                    &mut self.gpu_words,
+                    &mut self.gpu_glyphs,
+                    &mut char_cursor,
+                    &label,
+                    b_pos,
+                    w_right_u,
+                    w_down_u,
+                    w_normal,
+                    b_scale * pop,
+                    color_to_u32(mix(t.gold, t.bright, 0.35 + bass as f64 * 0.4)),
+                    (6u32 << 8) | 1 | 8 | 16,
+                    TextFx::GoldHalo as u32,
+                    (cam_pos, cam_right, cam_down, cam_fwd, fov_scale, cx, cy, half_min, pw, ph),
+                );
+            }
         }
+
+        // 4b. Giant background echo of the punch word (big hollow / dim filled TikTok type
+        //     far behind the lyric), slamming in the moment that word is sung.
+        if self.cam_li == true_li && self.gpu_words.len() < MAX_GPU_WORDS {
+            let wl = &self.lines[true_li];
+            if let Some(ew) = wl.echo_word.and_then(|i| self.words.get(i)) {
+                let since = (pos - ew.start) as f32;
+                if since >= 0.0 && ew.px_w > 0.0 && (char_cursor as usize) + ew.chars.len() <= MAX_GPU_GLYPHS {
+                    let (lr, ld, lf) = basis_from_euler(wl.yaw, wl.pitch, wl.roll);
+                    let pop = 1.0 + 0.28 * (-since * 9.0).exp() + (since * 0.025).min(0.10);
+                    let sc = (330.0 / ew.px_w).clamp(3.5, 16.0) * pop * (1.0 + bass * 0.05);
+                    let drift = (phase * 0.35).sin() * 6.0;
+                    let e_pos = v_add(
+                        v_add(wl.cam_anchor, self.frame_off_world),
+                        v_add(v_scale(lf, 68.0 + 52.0), v_scale(lr, drift)),
+                    );
+                    let hw = ew.px_w * 0.5 * sc + 2.0;
+                    let hh = 3.5 * sc + 2.0;
+                    let (mut min_x, mut max_x, mut min_y, mut max_y) = (pw, 0.0f32, ph, 0.0f32);
+                    let mut any = false;
+                    for sx_c in [-hw, hw] {
+                        for sy_c in [-hh, hh] {
+                            let c = v_add(e_pos, v_add(v_scale(lr, sx_c), v_scale(ld, sy_c)));
+                            if let Some((px_c, py_c, _)) =
+                                project_3d(c, cam_pos, cam_right, cam_down, cam_fwd, fov_scale, cx, cy, half_min)
+                            {
+                                any = true;
+                                min_x = min_x.min(px_c);
+                                max_x = max_x.max(px_c);
+                                min_y = min_y.min(py_c);
+                                max_y = max_y.max(py_c);
+                            }
+                        }
+                    }
+                    let (min_x, max_x, min_y, max_y) =
+                        (min_x.max(0.0), max_x.min(pw), min_y.max(0.0), max_y.min(ph));
+                    if any && min_x < max_x && min_y < max_y {
+                        for &ch in &ew.chars {
+                            let packed = pack_glyph_5x7(glyph_5x7(ch));
+                            self.gpu_glyphs.push(packed[0]);
+                            self.gpu_glyphs.push(packed[1]);
+                        }
+                        let fade_in = (since / 0.08).clamp(0.0, 1.0) as f64;
+                        let col = if wl.echo_outline {
+                            mix(t.bg, t.accent, (0.50 + bass as f64 * 0.25) * fade_in)
+                        } else {
+                            mix(t.bg, t.accent, (0.24 + bass as f64 * 0.10) * fade_in)
+                        };
+                        let inv = 1.0 / sc;
+                        let r_s = v_scale(lr, inv);
+                        let d_s = v_scale(ld, inv);
+                        let n = v_scale(lf, -1.0);
+                        // prio 3, active, bit4 = no extrusion
+                        let wflags = (3u32 << 8) | 1 | 16;
+                        self.gpu_words.push(GpuWord {
+                            pos_pxw: [e_pos[0], e_pos[1], e_pos[2], ew.px_w],
+                            right_sung: [r_s[0], r_s[1], r_s[2], ew.px_w + 1.0],
+                            down_exp: [d_s[0], d_s[1], d_s[2], 0.0],
+                            norm_wave: [n[0], n[1], n[2], 0.0],
+                            bounds: [min_x, max_x, min_y, max_y],
+                            char_offset: char_cursor,
+                            char_len: ew.chars.len() as u32,
+                            fg_lit: color_to_u32(col),
+                            fg_unsung: color_to_u32(col),
+                            wflags,
+                            text_fx: if wl.echo_outline { TextFx::NeonOutline as u32 } else { TextFx::Extrude3D as u32 },
+                            seed: 7,
+                            _pad: 0,
+                        });
+                        char_cursor += ew.chars.len() as u32;
+                    }
+                }
+            }
+        }
+        let _ = char_cursor;
 
         // 5. Upload steady mood backdrop & dispatch 3D WGSL compute shader!
         let backdrop_dims = if fx.edit_backdrops {
@@ -2287,7 +3354,7 @@ impl CinemaState {
         if fx.rainbow_spectrum {
             flags |= 4;
         }
-        if self.style == CinemaStyle::Hyper {
+        if self.live_style == CinemaStyle::Hyper {
             flags |= 8;
         }
 
@@ -2312,13 +3379,20 @@ impl CinemaState {
             bass,
             glitch: self.glitch_amt,
             motion,
-            cut_flash: self.scene_cut_flash,
-            kb_zoom: 1.08,
-            kb_pan_x: 0.0,
-            kb_pan_y: 0.0,
+            cut_flash: {
+                // Drop strobe: rapid white bursts for the first ~0.36s of a drop
+                let strobe = if self.strobe_t > 0.0 && ((0.36 - self.strobe_t) * 22.0) as i32 % 2 == 0 { 0.9 } else { 0.0 };
+                (self.scene_cut_flash * 0.5).max(self.beat_flash).max(strobe)
+            },
+            // Backdrop punches in on cuts & kicks and drifts against the framing (parallax)
+            kb_zoom: 1.10 + self.bg_punch * 0.10 + bass * 0.04,
+            kb_pan_x: ((phase * 0.07).sin() * 0.018 - self.lines[self.cam_li.min(self.lines.len() - 1)].frame_x * 0.03)
+                .clamp(-0.04, 0.04),
+            kb_pan_y: ((phase * 0.05).cos() * 0.012 - self.lines[self.cam_li.min(self.lines.len() - 1)].frame_y * 0.025)
+                .clamp(-0.04, 0.04),
             bright_scale: 0.30,
             glitch_px,
-            _pad2: 0.0,
+            letterbox: self.letterbox,
             cam_pos: [cam_pos[0], cam_pos[1], cam_pos[2], 0.0],
             cam_right: [cam_right[0], cam_right[1], cam_right[2], 0.0],
             cam_up: [cam_down[0], cam_down[1], cam_down[2], 0.0],
@@ -2329,6 +3403,30 @@ impl CinemaState {
             col_gold: color_to_vec4(t.gold),
             col_bright: color_to_vec4(t.bright),
             col_faint: color_to_vec4(t.faint),
+            fx_a: {
+                // Rays fan out from where the lyric sits on screen
+                let wl = &self.lines[self.cam_li.min(self.lines.len() - 1)];
+                [cx + wl.frame_x * pw * 0.5, cy + wl.frame_y * ph * 0.5, self.fx_rays, self.fx_vhs]
+            },
+            fx_b: [
+                if self.fx_mirror { 1.0 } else { 0.0 },
+                match self.live_style {
+                    CinemaStyle::Hyper => 1.0,
+                    CinemaStyle::Whip90 => 0.7,
+                    CinemaStyle::Drift => 0.35,
+                },
+                1.0,
+                look.as_ref().map(|l| l.grain).unwrap_or(if self.fx_vhs > 0.2 { 1.0 } else { 0.35 }),
+            ],
+            fx_c: [
+                look.as_ref().map(|l| l.duotone).unwrap_or(0.0),
+                look.as_ref().map(|l| l.contrast).unwrap_or(1.0),
+                if self.switch_t > 0.0 { 2.0 } else { self.lines[true_li].grid },
+                if self.invert_t > 0.0 { 1.0 } else { 0.0 },
+            ],
+            fx_d: [self.cutout_amt, self.riser_p, 0.0, 0.0],
+            col_duo_a: look.as_ref().map(|l| [l.duo_a[0] as f32 / 255.0, l.duo_a[1] as f32 / 255.0, l.duo_a[2] as f32 / 255.0, 1.0]).unwrap_or([0.0; 4]),
+            col_duo_b: look.as_ref().map(|l| [l.duo_b[0] as f32 / 255.0, l.duo_b[1] as f32 / 255.0, l.duo_b[2] as f32 / 255.0, 1.0]).unwrap_or([1.0; 4]),
         };
 
         if let Some(gpu) = self.gpu.as_mut() {
@@ -2344,6 +3442,75 @@ impl CinemaState {
             );
         }
     }
+}
+
+type ProjCtx = ([f32; 3], [f32; 3], [f32; 3], [f32; 3], f32, f32, f32, f32, f32, f32);
+
+/// Pushes a simple flat (non-extruded) billboard word onto the GPU word list.
+#[allow(clippy::too_many_arguments)]
+fn push_flat_word(
+    words: &mut Vec<GpuWord>,
+    glyphs: &mut Vec<u32>,
+    cursor: &mut u32,
+    chars: &[char],
+    pos: [f32; 3],
+    right: [f32; 3],
+    down: [f32; 3],
+    normal: [f32; 3],
+    scale: f32,
+    color: u32,
+    wflags: u32,
+    text_fx: u32,
+    ctx: ProjCtx,
+) {
+    let (cam_pos, cr, cd, cf, fov, cx, cy, half_min, pw, ph) = ctx;
+    if words.len() >= MAX_GPU_WORDS || (*cursor as usize) + chars.len() > MAX_GPU_GLYPHS {
+        return;
+    }
+    let px_w = word_px_width(chars);
+    let hw = px_w * 0.5 * scale + 2.0;
+    let hh = 3.5 * scale + 2.0;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (pw, 0.0f32, ph, 0.0f32);
+    let mut any = false;
+    for sx in [-hw, hw] {
+        for sy in [-hh, hh] {
+            let c = v_add(pos, v_add(v_scale(right, sx), v_scale(down, sy)));
+            if let Some((x, y, _)) = project_3d(c, cam_pos, cr, cd, cf, fov, cx, cy, half_min) {
+                any = true;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let (min_x, max_x, min_y, max_y) = ((min_x - 3.0).max(0.0), (max_x + 3.0).min(pw), (min_y - 3.0).max(0.0), (max_y + 3.0).min(ph));
+    if !any || min_x >= max_x || min_y >= max_y {
+        return;
+    }
+    for &ch in chars {
+        let packed = pack_glyph_5x7(glyph_5x7(ch));
+        glyphs.push(packed[0]);
+        glyphs.push(packed[1]);
+    }
+    let inv = 1.0 / scale.max(0.05);
+    let (r, d) = (v_scale(right, inv), v_scale(down, inv));
+    words.push(GpuWord {
+        pos_pxw: [pos[0], pos[1], pos[2], px_w],
+        right_sung: [r[0], r[1], r[2], px_w + 1.0],
+        down_exp: [d[0], d[1], d[2], 0.0],
+        norm_wave: [normal[0], normal[1], normal[2], 0.0],
+        bounds: [min_x, max_x, min_y, max_y],
+        char_offset: *cursor,
+        char_len: chars.len() as u32,
+        fg_lit: color,
+        fg_unsung: color,
+        wflags,
+        text_fx,
+        seed: 3,
+        _pad: 0,
+    });
+    *cursor += chars.len() as u32;
 }
 
 /// Crisp bold 5×7 bitmap font (MSB bit 4 = leftmost pixel, bit 0 = rightmost).
@@ -2440,7 +3607,7 @@ mod tests {
         let mut st = CinemaState::default();
         st.ensure_scene("test-3d", "Test 3D", &lines);
         assert_eq!(st.lines.len(), 4);
-        assert_eq!(st.lines[0].prop, PropKind::ChanelBag);
+        assert_eq!(st.lines[0].prop, Some(PropKind::ChanelBag));
         // ChanelBag must wait until the exact word "Chanel" starts (word #2 at 0.76s)!
         assert!(
             (st.lines[0].prop_trigger_t.unwrap() - 0.76).abs() < 0.01,
@@ -2449,7 +3616,10 @@ mod tests {
         );
         assert!(matches!(st.lines[0].text_fx, TextFx::ChromeShine | TextFx::GoldHalo));
         assert_eq!(st.lines[1].ambient, Some(AmbientFx::MoneyRain));
-        assert_eq!(st.lines[2].prop, PropKind::PlanetSaturn);
+        assert_eq!(st.lines[2].prop, Some(PropKind::PlanetSaturn));
+        // "I'm too rich (yeah)" names money, not an object with a model of its own... but
+        // "Burn it in fire" does; lines that name nothing must show no model at all.
+        assert_eq!(st.lines[3].prop, Some(PropKind::Flame));
         assert!(matches!(
             st.lines[2].text_fx,
             TextFx::NeonOutline | TextFx::MatrixRain | TextFx::RadarPulse
@@ -2459,6 +3629,10 @@ mod tests {
             st.auto_vibe_name.starts_with("Auto:"),
             "expected auto-director vibe name, got {}",
             st.auto_vibe_name
+        );
+        assert!(
+            st.lines.iter().any(|l| l.frame_x != 0.0 || l.frame_y != 0.0),
+            "expected some lines framed off-center"
         );
         // Verify adjacent lines do not repeat the exact same spatial layout
         for pair in st.lines.windows(2) {
@@ -2478,6 +3652,35 @@ mod tests {
         for step in 0..90 {
             st.tick(0.03, step as f64 * 0.03, 0.7, true, &lines);
         }
+
+        // "go go go go" collapses into ONE on-screen word with 4 fills
+        let rep_lines = vec![mk_line(0.0, &[("Go", false), ("go,", false), ("GO", false), ("go", false), ("now", false)])];
+        let mut st3 = CinemaState::default();
+        st3.ensure_scene("rep-test", "Rep", &rep_lines);
+        let main: Vec<&WorldWord> = st3.words.iter().filter(|w| !w.is_adlib).collect();
+        assert_eq!(main.len(), 2, "expected the repeated word to collapse");
+        assert_eq!(main[0].reps.len(), 4);
+        assert!((main[0].end - (0.38 * 3.0 + 0.35)).abs() < 1e-6);
+
+        // Repeated phrase within a line + an identical following line + repeated adlibs
+        let phrase = vec![
+            mk_line(0.0, &[("It's", false), ("her", false), ("move,", false), ("it's", false), ("her", false), ("move", false)]),
+            mk_line(3.0, &[("It's", false), ("her", false), ("move,", false), ("it's", false), ("her", false), ("move", false)]),
+            mk_line(6.0, &[("New", false), ("line", false), ("(yeah)", true), ("(yeah)", true)]),
+        ];
+        let mut st4 = CinemaState::default();
+        st4.ensure_scene("phrase-test", "Phrase", &phrase);
+        let main: Vec<&WorldWord> = st4.words.iter().filter(|w| !w.is_adlib && w.line_idx == 0).collect();
+        assert_eq!(main.len(), 3, "the repeated phrase should collapse into one copy");
+        assert_eq!(main[0].reps.len(), 4, "2 in line 1 + 2 in the identical line 2");
+        // When the phrase restarts, every word in it goes blank at the same moment
+        assert_eq!(main[1].blank_from[1], main[0].reps[1].0);
+        assert_eq!(main[2].blank_from[3], main[0].reps[3].0);
+        assert_eq!(st4.lines[1].canon, 0);
+        assert_eq!(st4.words.iter().filter(|w| w.line_idx == 1).count(), 0);
+        let adl: Vec<&WorldWord> = st4.words.iter().filter(|w| w.is_adlib).collect();
+        assert_eq!(adl.len(), 1);
+        assert_eq!(adl[0].reps.len(), 2);
         assert!(
             st.particles.iter().any(|p| p.glyph == Some('$')),
             "expected persistent 3D world-space '$' money particles after 'rich' lyric"

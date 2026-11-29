@@ -20,7 +20,7 @@ pub const MAX_GPU_WORDS: usize = 128;
 pub const MAX_GPU_GLYPHS: usize = 4096; // chars (2 u32s per char)
 pub const MAX_GPU_SHOCKS: usize = 8;
 pub const MAX_GPU_PARTS: usize = 160;
-pub const MAX_GPU_EDGES: usize = 128;
+pub const MAX_GPU_EDGES: usize = 192;
 const MAX_BACKDROP_PX: usize = 256 * 128;
 
 #[repr(C)]
@@ -54,7 +54,8 @@ pub struct GpuUniforms {
     pub kb_pan_y: f32,
     pub bright_scale: f32,
     pub glitch_px: f32,
-    pub _pad2: f32,
+    /// 0..1 cinematic letterbox bar amount
+    pub letterbox: f32,
 
     pub cam_pos: [f32; 4],
     pub cam_right: [f32; 4],
@@ -67,6 +68,16 @@ pub struct GpuUniforms {
     pub col_gold: [f32; 4],
     pub col_bright: [f32; 4],
     pub col_faint: [f32; 4],
+    /// (ray_origin_x_px, ray_origin_y_px, light_rays, vhs)
+    pub fx_a: [f32; 4],
+    /// (mirror, vignette_pulse, chroma_split, film_grain)
+    pub fx_b: [f32; 4],
+    /// (duotone, contrast, grid_n, invert)
+    pub fx_c: [f32; 4],
+    pub col_duo_a: [f32; 4],
+    pub col_duo_b: [f32; 4],
+    /// (beat cut-out freeze, build-up progress, -, -)
+    pub fx_d: [f32; 4],
 }
 
 #[repr(C)]
@@ -167,9 +178,29 @@ pub struct CinemaGpu {
 
 impl CinemaGpu {
     /// Initializes a native 3D GPU compute pipeline compiling `src/cinema.wgsl`.
+    #[allow(dead_code)]
     pub fn try_init() -> Option<Self> {
+        Self::init_detailed().ok()
+    }
+
+    /// Like `try_init`, but says WHY the GPU couldn't be used (shown in the Cinema HUD
+    /// and by `itmp gpu-info`). Tries Vulkan/Metal first, then any other backend.
+    pub fn init_detailed() -> Result<Self, String> {
+        let mut errors = Vec::new();
+        for backends in [wgpu::Backends::PRIMARY, wgpu::Backends::all()] {
+            match std::panic::catch_unwind(|| Self::init_with(backends)) {
+                Ok(Ok(gpu)) => return Ok(gpu),
+                Ok(Err(e)) => errors.push(e),
+                Err(_) => errors.push("GPU init panicked".into()),
+            }
+        }
+        errors.dedup();
+        Err(errors.join("; "))
+    }
+
+    fn init_with(backends: wgpu::Backends) -> Result<Self, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::PRIMARY;
+        desc.backends = backends;
         let instance = wgpu::Instance::new(desc);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -177,20 +208,24 @@ impl CinemaGpu {
             force_fallback_adapter: false,
             ..Default::default()
         }))
-        .ok()?;
+        .map_err(|e| format!("no GPU adapter ({e})"))?;
 
         let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu {
+            return Err(format!("only a software renderer was found ({})", info.name));
+        }
         let adapter_name = info.name.clone();
         let backend_name = format!("{:?}", info.backend);
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("itmp-cinema-gpu"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
             memory_hints: wgpu::MemoryHints::Performance,
             ..Default::default()
         }))
-        .ok()?;
+        .map_err(|e| format!("{adapter_name}: device request failed ({e})"))?;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("itmp-cinema-3d-wgsl"),
@@ -284,7 +319,11 @@ impl CinemaGpu {
             &edges_buf,
         );
 
-        Some(Self {
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            return Err(format!("{adapter_name}: shader/pipeline error: {err}"));
+        }
+
+        Ok(Self {
             adapter_name,
             backend_name,
             device,
@@ -314,7 +353,7 @@ impl CinemaGpu {
             .replace("NVIDIA GeForce ", "")
             .replace("AMD Radeon ", "")
             .replace("Intel(R) ", "");
-        format!("3D WGSL · {short}")
+        format!("3D WGSL · {short} ({})", self.backend_name)
     }
 
     pub fn ensure_backdrop(&mut self, rgb: &[[u8; 3]]) {
@@ -681,7 +720,7 @@ mod tests {
             kb_pan_y: 0.0,
             bright_scale: 0.30,
             glitch_px: 1.2,
-            _pad2: 0.0,
+            letterbox: 0.0,
             cam_pos: [0.0, 0.0, 0.0, 0.0],
             cam_right: [1.0, 0.0, 0.0, 0.0],
             cam_up: [0.0, 1.0, 0.0, 0.0],
@@ -692,6 +731,12 @@ mod tests {
             col_gold: [0.95, 0.78, 0.28, 1.0],
             col_bright: [0.96, 0.96, 0.98, 1.0],
             col_faint: [0.25, 0.28, 0.35, 1.0],
+            fx_a: [120.0, 80.0, 0.5, 0.5],
+            fx_b: [1.0, 0.5, 0.5, 0.5],
+            fx_c: [0.8, 1.2, 3.0, 1.0],
+            col_duo_a: [0.0, 0.0, 0.1, 1.0],
+            col_duo_b: [1.0, 0.8, 0.5, 1.0],
+            fx_d: [0.5, 0.5, 0.0, 0.0],
         };
         // 3D word floating directly in front of camera at z = 65
         let inv_s = 1.0 / 3.2f32;
@@ -762,3 +807,4 @@ mod tests {
         );
     }
 }
+

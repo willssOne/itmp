@@ -38,7 +38,7 @@ struct Uniforms {
     kb_pan_y: f32,
     bright_scale: f32,
     glitch_px: f32,
-    _pad2: f32,
+    letterbox: f32,
 
     // 3D camera basis
     cam_pos: vec4<f32>,
@@ -53,6 +53,16 @@ struct Uniforms {
     col_gold: vec4<f32>,
     col_bright: vec4<f32>,
     col_faint: vec4<f32>,
+    // (ray_origin_x_px, ray_origin_y_px, light_rays, vhs)
+    fx_a: vec4<f32>,
+    // (mirror, vignette_pulse, chroma_split, film_grain)
+    fx_b: vec4<f32>,
+    // (duotone, contrast, grid_n, invert)
+    fx_c: vec4<f32>,
+    col_duo_a: vec4<f32>,
+    col_duo_b: vec4<f32>,
+    // (beat cut-out freeze, build-up progress, -, -)
+    fx_d: vec4<f32>,
 };
 
 struct GpuWord {
@@ -404,6 +414,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cy = ph * 0.5;
     let inv_half_min = 2.0 / max(min(pw, ph), 1.0);
 
+    // Cinematic letterbox bars
+    let bar_rows = u.letterbox * f32(u.rows) * 0.11;
+    if (bar_rows > 0.25 && (f32(cell_y) + 0.5 < bar_rows || f32(u.rows - cell_y) - 0.5 < bar_rows)) {
+        out_cells[cell_y * u.cols + cell_x] = GpuCell(32u, 0u, pack_bg_ansi256(vec3<f32>(0.0), cell_x, cell_y), 0u);
+        return;
+    }
+
     let uv = vec2<f32>(
         (f32(cell_x) + 0.5) / max(f32(u.cols), 1.0),
         (f32(cell_y) + 0.5) / max(f32(u.rows), 1.0)
@@ -428,17 +445,50 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // 2. Rock-steady mood edit photo or procedural backdrop
-    let vig = clamp((1.0 - ndc.y * ndc.y * 0.36) * (1.0 - ndc.x * ndc.x * 0.26), 0.22, 1.0);
+    let vig_base = clamp((1.0 - ndc.y * ndc.y * 0.36) * (1.0 - ndc.x * ndc.x * 0.26), 0.22, 1.0);
+    // Bass-pumped vignette: edges breathe darker on kicks
+    let edge = clamp(length(ndc) * 0.75, 0.0, 1.0);
+    let vig = vig_base * (1.0 - u.fx_b.y * u.bass * edge * edge * 0.55);
     let has_backdrop = (u.flags & 1u) != 0u;
     let mono_studio = (u.flags & 2u) != 0u;
     var bg_col: vec3<f32>;
 
     if (has_backdrop && u.backdrop_w > 1u && u.backdrop_h > 1u) {
-        let base_uv = vec2<f32>(
-            0.5 + (ndc.x * 0.5) / u.kb_zoom + u.kb_pan_x,
+        var nx = ndc.x;
+        // Kaleidoscope mirror edit: left half reflects the right half
+        if (u.fx_b.x > 0.5) {
+            nx = abs(nx);
+        }
+        var base_uv = vec2<f32>(
+            0.5 + (nx * 0.5) / u.kb_zoom + u.kb_pan_x,
             0.5 + (ndc.y * 0.5) / u.kb_zoom + u.kb_pan_y
         ) + refract_uv;
-        let img_rgb = sample_backdrop_raw(base_uv);
+        // VHS: per-row horizontal wobble + tracking tear
+        if (u.fx_a.w > 0.01) {
+            let row_j = sin(f32(cell_y) * 0.9 + u.time * 23.0) * 0.004;
+            let tear_y = fract(u.time * 0.11);
+            let tear = select(0.0, 0.03, abs(uv.y - tear_y) < 0.025);
+            base_uv.x += (row_j + tear) * u.fx_a.w;
+        }
+        // Split-screen grid edit (drops / peak choruses): the backdrop repeats in N x N tiles,
+        // every other tile mirrored, each pulsing on the bass
+        if (u.fx_c.z >= 2.0) {
+            let g = u.fx_c.z;
+            let tile = floor(uv * g);
+            var tuv = fract(uv * g);
+            if ((u32(tile.x + tile.y) & 1u) == 1u) {
+                tuv.x = 1.0 - tuv.x;
+            }
+            let z = 1.0 + u.bass * 0.08;
+            base_uv = vec2<f32>(0.5) + (tuv - vec2<f32>(0.5)) / (u.kb_zoom * z) + refract_uv;
+        }
+        var img_rgb = sample_backdrop_raw(base_uv);
+        // RGB channel split on hits / cuts
+        let chroma = u.fx_b.z * max(u.glitch, u.cut_flash);
+        if (chroma > 0.03) {
+            let o = vec2<f32>(0.012 * chroma, 0.0);
+            img_rgb = vec3<f32>(sample_backdrop_raw(base_uv + o).r, img_rgb.g, sample_backdrop_raw(base_uv - o).b);
+        }
         bg_col = img_rgb * u.mood_grade.xyz * (u.bright_scale * vig);
         if ((cell_y & 1u) == 0u) {
             bg_col *= 0.94;
@@ -446,12 +496,75 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
         bg_col = procedural_mood_bg(uv + refract_uv, ndc) * vig;
     }
+    // Song look: duotone grade + contrast, optional negative flip on hype downbeats
+    if (u.fx_c.x > 0.01) {
+        let luma = clamp(dot(bg_col, vec3<f32>(0.299, 0.587, 0.114)) * 2.2, 0.0, 1.0);
+        let duo = mix(u.col_duo_a.xyz, u.col_duo_b.xyz, luma) * 0.55;
+        bg_col = mix(bg_col, duo, u.fx_c.x);
+    }
+    if (abs(u.fx_c.y - 1.0) > 0.01) {
+        bg_col = clamp((bg_col - vec3<f32>(0.12)) * u.fx_c.y + vec3<f32>(0.12), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (u.fx_c.w > 0.5) {
+        bg_col = vec3<f32>(0.62) - min(bg_col, vec3<f32>(0.62));
+    }
+    // Beat cut-out: the world drains to grey and dims while the beat is gone
+    if (u.fx_d.x > 0.01) {
+        let lg = dot(bg_col, vec3<f32>(0.299, 0.587, 0.114));
+        bg_col = mix(bg_col, vec3<f32>(lg) * 0.45, u.fx_d.x);
+    }
+    // Build-up: edges glow brighter as it climbs
+    if (u.fx_d.y > 0.01) {
+        bg_col += u.col_accent.xyz * (u.fx_d.y * u.fx_d.y) * 0.22 * clamp(length(ndc) - 0.3, 0.0, 1.0);
+    }
     if (shock_glow > 0.01) {
         bg_col += u.col_accent.xyz * shock_glow;
+    }
+    // TikTok cut flash (backdrop only; letters get a dark plate below so they stay readable)
+    // Volumetric light rays fanning out from behind the lyric
+    if (u.fx_a.z > 0.01) {
+        let dv = cell_px - u.fx_a.xy;
+        let ang = atan2(dv.y, dv.x * 0.5);
+        let beams = pow(max(0.0, sin(ang * 9.0 + u.time * 0.45) * sin(ang * 4.0 - u.time * 0.3)), 3.0);
+        let fall = 1.0 / (1.0 + length(dv) * 0.012);
+        bg_col += mix(u.col_accent.xyz, u.col_gold.xyz, 0.35) * beams * fall * u.fx_a.z * (0.35 + u.bass * 0.55);
+    }
+    // VHS scanlines + rolling bright band
+    if (u.fx_a.w > 0.01) {
+        let band = smoothstep(0.0, 0.06, abs(fract(uv.y * 0.6 - u.time * 0.18) - 0.5) - 0.44);
+        bg_col *= 1.0 - u.fx_a.w * (select(0.0, 0.18, (cell_y & 1u) == 1u));
+        bg_col += vec3<f32>(0.05, 0.04, 0.07) * u.fx_a.w * (1.0 - band);
+    }
+    // Film grain shimmer
+    if (u.fx_b.w > 0.01) {
+        let g = hash21(vec2<f32>(f32(cell_x), f32(cell_y)) + vec2<f32>(floor(u.time * 24.0) * 1.7, 0.0)) - 0.5;
+        bg_col += vec3<f32>(g * 0.06 * u.fx_b.w);
+    }
+    let flash = clamp(u.cut_flash, 0.0, 1.0);
+    if (flash > 0.01) {
+        bg_col = mix(bg_col, mix(u.col_bright.xyz, vec3<f32>(1.0), 0.5), flash * 0.6);
+    }
+
+    // Readability: dim the backdrop under/around any visible lyric box so text pops.
+    var near_text = false;
+    for (var wi0 = 0u; wi0 < u.word_count; wi0++) {
+        let wb = words[wi0].bounds;
+        if (((words[wi0].wflags >> 8u) & 0xFFu) >= 5u
+            && cell_px.x >= wb.x && cell_px.x <= wb.y && cell_px.y >= wb.z && cell_px.y <= wb.w) {
+            near_text = true;
+            break;
+        }
     }
 
     // 3. Evaluate all 8 Braille subpixels (2x4) in true 3D perspective space!
     var braille_mask: u32 = 0u;
+    // Subpixels that are the FRONT face of a lyric letter. In any cell that has letter
+    // strokes, ONLY those dots are drawn, so extrusion / glitch ghosts / stars / sparks
+    // can't fill in the gaps of letters and smear them.
+    var front_mask: u32 = 0u;
+    var front_prio: u32 = 0u;
+    var front_fg: vec3<f32> = u.col_bright.xyz;
+    var front_bold: bool = false;
     var best_prio: u32 = 0u;
     var best_fg: vec3<f32> = u.col_faint.xyz;
     var is_bold: bool = false;
@@ -483,6 +596,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var p_z: f32 = 1e6;
             var p_col: vec3<f32> = star_col;
             var p_bold = false;
+            var p_front = false;
 
             // (a) True 3D spherical starfield / parallax dust (rushes across screen during 180°/360° camera turns!)
             let yaw_s = atan2(ray_dir.x, ray_dir.z);
@@ -642,22 +756,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (w.text_fx == 2u) {
                     let slice_row = floor(v_loc);
                     let sr = hash21(vec2<f32>(slice_row + f32(w.seed & 63u), floor(u.time * 12.0)));
-                    if (sr > 0.72) {
-                        u_loc += (sr - 0.86) * 8.0 * (0.4 + u.bass);
+                    if (sr > 0.80 && u.bass > 0.35) {
+                        u_loc += (sr - 0.90) * 4.0 * u.bass;
                     }
                 }
                 // 5 = LiquidWave (silky underwater ripple)
                 if (w.text_fx == 5u) {
-                    u_loc += sin(v_loc * 0.9 + u.time * 5.0) * 0.65;
-                    v_loc += cos(u_loc * 0.35 - u.time * 4.2) * 0.55;
+                    u_loc += sin(v_loc * 0.9 + u.time * 4.0) * 0.32;
+                    v_loc += cos(u_loc * 0.35 - u.time * 3.4) * 0.26;
                 }
                 // 4 = FireFlicker (heat shimmer near letter tops)
                 if (w.text_fx == 4u && v_loc < 3.5) {
-                    u_loc += sin(v_loc * 2.2 + u.time * 14.0 + f32(w.seed & 31u)) * 0.45 * (1.0 - v_loc / 3.5);
+                    u_loc += sin(v_loc * 2.2 + u.time * 14.0 + f32(w.seed & 31u)) * 0.25 * (1.0 - v_loc / 3.5);
                 }
                 // 6 = StrobeSplit (top & bottom halves shear apart on bass kicks!)
                 if (w.text_fx == 6u) {
-                    let shear = (u.bass * u.bass) * 1.65;
+                    let shear = (u.bass * u.bass) * 0.85;
                     u_loc += select(-shear, shear, v_loc < 3.5);
                 }
                 // Per-character elastic fly-in wave cascade
@@ -677,7 +791,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // so as the camera orbits 360°/180°, you see real 3D block letter thickness!
                 let back_pos = w_pos - nrm * 2.8;
                 let t_back = dot(back_pos - u.cam_pos.xyz, nrm) / denom;
-                if (t_back > 2.0) {
+                if (t_back > 2.0 && (w.wflags & 16u) == 0u) {
                     let rel_b = (u.cam_pos.xyz + ray_dir * t_back) - back_pos;
                     let ub = dot(rel_b, w.right_sung.xyz) + px_w * 0.5;
                     let vb = dot(rel_b, w.down_exp.xyz) + 3.5;
@@ -689,20 +803,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             hit = true;
                             p_z = t_back;
                             p_prio = ext_prio;
-                            p_col = mix(u.col_bg.xyz, unpack_rgb(w.fg_lit), 0.36);
+                            p_col = mix(u.col_bg.xyz, unpack_rgb(w.fg_lit), 0.30);
                             p_bold = false;
+                            p_front = false;
                         }
                     }
                 }
 
                 // RGB chromatic aberration ghost split on punch words, kicks & GlitchSlice
-                if ((do_glitch || w.text_fx == 2u) && (u.glitch_px > 0.2 || w.text_fx == 2u)) {
-                    let g_off = max(u.glitch_px, select(0.0, 0.9, w.text_fx == 2u)) * 0.45;
+                if (do_glitch && u.glitch_px > 0.2) {
+                    let g_off = u.glitch_px * 0.40;
                     if (sample_word_glyph(w, u_loc + g_off, v_loc) && (u_loc + g_off) <= sung_u_cut) {
                         hit = true;
                         if (t_hit <= p_z + 1.0 && 5u >= p_prio) {
                             p_prio = 5u;
                             p_col = glitch_cyan;
+                            p_front = false;
                         }
                     }
                     if (sample_word_glyph(w, u_loc - g_off, v_loc) && (u_loc - g_off) <= sung_u_cut) {
@@ -710,6 +826,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         if (t_hit <= p_z + 1.0 && 5u >= p_prio) {
                             p_prio = 5u;
                             p_col = glitch_red;
+                            p_front = false;
                         }
                     }
                 }
@@ -784,6 +901,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             }
                         }
                         p_col = col_f;
+                        p_front = true;
                     }
                 } else if (w.text_fx == 12u && !(is_singing && u_loc > sung_u_cut)) {
                     // ShadowEcho double-depth trailing ghost offset behind each letter
@@ -806,6 +924,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
 
+            if (hit && p_front && p_prio >= 5u) {
+                front_mask |= bit;
+                if (p_prio >= front_prio) {
+                    front_prio = p_prio;
+                    front_fg = p_col;
+                    front_bold = p_bold;
+                }
+            }
             if (hit) {
                 braille_mask |= bit;
                 if (p_prio >= best_prio) {
@@ -817,8 +943,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    if (front_mask != 0u) {
+        braille_mask = front_mask;
+        best_fg = front_fg;
+        is_bold = front_bold;
+        best_prio = max(best_prio, front_prio);
+    }
     if (text_shadow > 0.5) {
-        bg_col *= 0.40;
+        bg_col *= 0.32;
+    } else if (near_text) {
+        bg_col *= 0.55;
     }
     if (mono_studio) {
         let luma = dot(bg_col, vec3<f32>(0.299, 0.587, 0.114));
