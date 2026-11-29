@@ -784,7 +784,7 @@ impl CinemaState {
         let a = self.next_rand_f32() * 2.0 * PI;
         self.shake_x += a.cos() * amp;
         self.shake_y += a.sin() * amp * 0.8;
-        self.shake_rot += (self.next_rand_f32() - 0.5) * amp * 0.018;
+        self.shake_rot += (self.next_rand_f32() - 0.5) * amp * 0.03;
     }
 
     fn next_rand_f32(&mut self) -> f32 {
@@ -2443,9 +2443,9 @@ impl CinemaState {
             self.last_beat = next;
         }
         let style_shake = match self.live_style {
-            CinemaStyle::Hyper => 1.0,
-            CinemaStyle::Whip90 => 0.8,
-            CinemaStyle::Drift => 0.45,
+            CinemaStyle::Hyper => 1.6,
+            CinemaStyle::Whip90 => 1.35,
+            CinemaStyle::Drift => 0.85,
         };
         self.kick_cooldown = (self.kick_cooldown - dt).max(0.0);
         let invert_look = self.hyper.as_ref().and_then(|p| p.look.as_ref()).is_some_and(|l| l.invert_downbeats);
@@ -2469,20 +2469,23 @@ impl CinemaState {
         self.shake_phase += dt * 42.0;
         let bass_jump = (bass - self.last_bass).max(0.0);
         self.last_bass = bass;
-        if playing && (bass > 0.56 || bass_jump > 0.14) {
+        let in_cutout = self.cutout_amt > 0.5;
+        if playing && !in_cutout && (bass > 0.40 || bass_jump > 0.10) {
+            // Continuous 808 rumble: the louder the bass, the harder the frame vibrates
             let amp = match self.live_style {
-                CinemaStyle::Hyper => 0.85,
-                CinemaStyle::Whip90 => 0.55,
-                CinemaStyle::Drift => 0.18,
-            } * (bass * 0.65 + bass_jump * 1.4)
-                * (0.4 + line_int);
+                CinemaStyle::Hyper => 2.1,
+                CinemaStyle::Whip90 => 1.6,
+                CinemaStyle::Drift => 0.9,
+            } * (bass * bass * 1.3 + bass_jump * 2.6)
+                * (0.6 + line_int);
             self.shake_x += self.shake_phase.sin() * amp;
             self.shake_y += (self.shake_phase * 1.37).cos() * amp;
-            self.shake_rot += (self.shake_phase * 0.73).sin() * amp * 0.006;
-            // No Hyper plan: use the kicks themselves as the beat
-            if self.built_hyper == 0 && bass_jump > 0.14 && self.kick_cooldown <= 0.0 {
-                self.kick_cooldown = 0.12;
-                self.kick_shake(style_shake * (0.8 + bass_jump * 5.0).min(2.6));
+            self.shake_rot += (self.shake_phase * 0.73).sin() * amp * 0.012;
+            // Every bass hit is a hard shove + a zoom punch (on top of the beat-grid hits)
+            if bass_jump > 0.10 && self.kick_cooldown <= 0.0 {
+                self.kick_cooldown = 0.09;
+                self.kick_shake(style_shake * (1.2 + bass_jump * 9.0).min(4.5));
+                self.vel_zoom -= (bass_jump * 5.0).min(1.6);
             }
             if bass_jump > 0.16 {
                 if self.live_style == CinemaStyle::Hyper {
@@ -2500,11 +2503,11 @@ impl CinemaState {
                 }
             }
         }
-        let shake_decay = (-dt * 17.0).exp();
-        // Hard cap: hits hard, but snaps back fast enough to read between beats
-        self.shake_x = self.shake_x.clamp(-4.0, 4.0);
-        self.shake_y = self.shake_y.clamp(-3.4, 3.4);
-        self.shake_rot = self.shake_rot.clamp(-0.05, 0.05);
+        let shake_decay = (-dt * 15.0).exp();
+        // Cap: violent on the bass, but still snaps back within ~0.2s
+        self.shake_x = self.shake_x.clamp(-8.0, 8.0);
+        self.shake_y = self.shake_y.clamp(-6.5, 6.5);
+        self.shake_rot = self.shake_rot.clamp(-0.10, 0.10);
         self.shake_x *= shake_decay;
         self.shake_y *= shake_decay;
         self.shake_rot *= shake_decay;
