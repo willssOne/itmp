@@ -27,6 +27,9 @@ pub struct TrackEntry {
     pub liked: bool,
     #[serde(default)]
     pub lrc_offset_ms: i32,
+    /// Number of times this track has been played.
+    #[serde(default)]
+    pub play_count: u32,
     /// YouTube video id the audio came from, for exact "already downloaded" checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
@@ -71,6 +74,24 @@ pub struct Library {
     /// Visualizer rendering style.
     #[serde(default)]
     pub viz_mode: crate::visualizer::VizMode,
+    /// Optional visual & lyric effects.
+    #[serde(default)]
+    pub effects: crate::effects::Effects,
+    /// Procedural Cinema lyrics camera style.
+    #[serde(default)]
+    pub cinema_style: crate::cinema::CinemaStyle,
+    /// Real-time audio DSP effects rack (reverb, 8D spatial, stereo width, tone, karaoke, normalizer).
+    #[serde(default)]
+    pub dsp: crate::dsp::AudioDsp,
+    /// Built-in color theme preset (`Auto` follows Omarchy when present).
+    #[serde(default)]
+    pub theme_preset: crate::theme::ThemePreset,
+    /// Active sort order for library views.
+    #[serde(default)]
+    pub sort_order: crate::qol::SortOrder,
+    /// Persisted playback volume (0..=100).
+    #[serde(default)]
+    pub volume: Option<i32>,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -250,6 +271,7 @@ fn read_and_sync(dir: &Path) -> Library {
                     last_used: mtime,
                     liked: false,
                     lrc_offset_ms: 0,
+                    play_count: 0,
                     source_id: None,
                 });
             seen.insert(fname, entry);

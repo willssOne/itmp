@@ -1,0 +1,392 @@
+//! Real-time audio DSP effects rack applied inside mpv via FFmpeg `lavfi` filters,
+//! plus one-click studio "vibe" macros that combine DSP, speed/pitch, and EQ.
+
+use crate::{eq::Equalizer, tempo::Tune};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReverbMode {
+    #[default]
+    Off,
+    Room,
+    Hall,
+    Cathedral,
+}
+
+impl ReverbMode {
+    pub fn next(self) -> Self {
+        match self {
+            ReverbMode::Off => ReverbMode::Room,
+            ReverbMode::Room => ReverbMode::Hall,
+            ReverbMode::Hall => ReverbMode::Cathedral,
+            ReverbMode::Cathedral => ReverbMode::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReverbMode::Off => "Off",
+            ReverbMode::Room => "Room",
+            ReverbMode::Hall => "Hall",
+            ReverbMode::Cathedral => "Cathedral",
+        }
+    }
+
+    fn filter(self) -> Option<&'static str> {
+        match self {
+            ReverbMode::Off => None,
+            ReverbMode::Room => Some("aecho=0.85:0.86:45|75:0.30|0.20"),
+            ReverbMode::Hall => Some("aecho=0.82:0.88:85|145|210:0.40|0.28|0.18"),
+            ReverbMode::Cathedral => Some("aecho=0.80:0.90:120|220|360:0.46|0.34|0.24"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StereoMode {
+    #[default]
+    Normal,
+    Wide,
+    Mono,
+}
+
+impl StereoMode {
+    pub fn next(self) -> Self {
+        match self {
+            StereoMode::Normal => StereoMode::Wide,
+            StereoMode::Wide => StereoMode::Mono,
+            StereoMode::Mono => StereoMode::Normal,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StereoMode::Normal => "Normal",
+            StereoMode::Wide => "Wide",
+            StereoMode::Mono => "Mono",
+        }
+    }
+
+    fn filter(self) -> Option<&'static str> {
+        match self {
+            StereoMode::Normal => None,
+            StereoMode::Wide => Some("extrastereo=m=1.65"),
+            StereoMode::Mono => Some("pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToneFilter {
+    #[default]
+    Clean,
+    LoFi,
+    Underwater,
+    ClubBass,
+    Radio,
+}
+
+impl ToneFilter {
+    pub fn next(self) -> Self {
+        match self {
+            ToneFilter::Clean => ToneFilter::LoFi,
+            ToneFilter::LoFi => ToneFilter::Underwater,
+            ToneFilter::Underwater => ToneFilter::ClubBass,
+            ToneFilter::ClubBass => ToneFilter::Radio,
+            ToneFilter::Radio => ToneFilter::Clean,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ToneFilter::Clean => "Clean",
+            ToneFilter::LoFi => "Lo-Fi",
+            ToneFilter::Underwater => "Underwater",
+            ToneFilter::ClubBass => "Club Bass",
+            ToneFilter::Radio => "AM Radio",
+        }
+    }
+
+    fn filter(self) -> Option<&'static str> {
+        match self {
+            ToneFilter::Clean => None,
+            ToneFilter::LoFi => {
+                Some("highpass=f=140,lowpass=f=3600,acompressor=threshold=-18dB:ratio=2.8")
+            }
+            ToneFilter::Underwater => Some("lowpass=f=480,aecho=0.85:0.85:55:0.32"),
+            ToneFilter::ClubBass => {
+                Some("volume=-3.5dB,bass=g=6.5:f=72:w=0.65,acompressor=threshold=-16dB:ratio=2.5")
+            }
+            ToneFilter::Radio => Some("highpass=f=420,lowpass=f=2400,acompressor=threshold=-20dB:ratio=4"),
+        }
+    }
+}
+
+/// Real-time audio DSP settings persisted in `Library`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioDsp {
+    pub reverb: ReverbMode,
+    /// Auto-panning 8D spatial swirl around the stereo field.
+    pub spatial_8d: bool,
+    pub stereo: StereoMode,
+    pub tone: ToneFilter,
+    /// Center-channel vocal cancellation for karaoke / instrumental listening.
+    pub vocal_cut: bool,
+    /// Dynamic loudness normalizer to keep quiet & loud songs at a consistent level.
+    pub normalize: bool,
+}
+
+impl AudioDsp {
+    pub fn is_active(&self) -> bool {
+        self.reverb != ReverbMode::Off
+            || self.spatial_8d
+            || self.stereo != StereoMode::Normal
+            || self.tone != ToneFilter::Clean
+            || self.vocal_cut
+            || self.normalize
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Short compact summary for the player bar / header badge.
+    pub fn badge(&self) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        let mut tags: Vec<&'static str> = Vec::new();
+        if self.tone != ToneFilter::Clean {
+            tags.push(self.tone.label());
+        }
+        if self.reverb != ReverbMode::Off {
+            tags.push(self.reverb.label());
+        }
+        if self.spatial_8d {
+            tags.push("8D");
+        }
+        if self.vocal_cut {
+            tags.push("Karaoke");
+        }
+        if self.stereo != StereoMode::Normal {
+            tags.push(self.stereo.label());
+        }
+        if self.normalize {
+            tags.push("Norm");
+        }
+        Some(tags.join("·"))
+    }
+
+    /// Compiles enabled DSP effects into an FFmpeg `lavfi` filter graph.
+    pub fn filter_graph(&self) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        let mut parts: Vec<&'static str> = Vec::with_capacity(6);
+        if self.vocal_cut {
+            parts.push("stereotools=mlev=0.05");
+        }
+        if let Some(f) = self.tone.filter() {
+            parts.push(f);
+        }
+        if let Some(f) = self.stereo.filter() {
+            parts.push(f);
+        }
+        if let Some(f) = self.reverb.filter() {
+            parts.push(f);
+        }
+        if self.spatial_8d {
+            parts.push("apulsator=mode=sine:hz=0.14:amount=0.85");
+        }
+        if self.normalize {
+            parts.push("dynaudnorm=f=150:g=15:p=0.92");
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(","))
+        }
+    }
+}
+
+/// One-click combo vibes that coordinate Audio DSP, Speed/Pitch, and EQ together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioVibe {
+    Clean,
+    SlowedReverb,
+    Nightcore,
+    Spatial8D,
+    LoFiChill,
+    Karaoke,
+    ClubCar,
+    Underwater,
+}
+
+impl AudioVibe {
+    pub const ALL: [AudioVibe; 8] = [
+        AudioVibe::Clean,
+        AudioVibe::SlowedReverb,
+        AudioVibe::Nightcore,
+        AudioVibe::Spatial8D,
+        AudioVibe::LoFiChill,
+        AudioVibe::Karaoke,
+        AudioVibe::ClubCar,
+        AudioVibe::Underwater,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioVibe::Clean => "Clean Studio",
+            AudioVibe::SlowedReverb => "Slowed + Reverb",
+            AudioVibe::Nightcore => "Nightcore",
+            AudioVibe::Spatial8D => "8D Headphones",
+            AudioVibe::LoFiChill => "Lo-Fi Chill",
+            AudioVibe::Karaoke => "Karaoke",
+            AudioVibe::ClubCar => "Club / Car",
+            AudioVibe::Underwater => "Underwater",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            AudioVibe::Clean => "Clean",
+            AudioVibe::SlowedReverb => "Slowed+Rev",
+            AudioVibe::Nightcore => "Nightcore",
+            AudioVibe::Spatial8D => "8D Audio",
+            AudioVibe::LoFiChill => "Lo-Fi",
+            AudioVibe::Karaoke => "Karaoke",
+            AudioVibe::ClubCar => "Club",
+            AudioVibe::Underwater => "Underwater",
+        }
+    }
+
+    pub fn apply(self, dsp: &mut AudioDsp, tune: &mut Tune, eq: &mut Equalizer) {
+        let keep_norm = dsp.normalize;
+        match self {
+            AudioVibe::Clean => {
+                dsp.reset();
+                dsp.normalize = keep_norm;
+                tune.reset();
+                eq.reset();
+            }
+            AudioVibe::SlowedReverb => {
+                *dsp = AudioDsp {
+                    reverb: ReverbMode::Hall,
+                    stereo: StereoMode::Wide,
+                    normalize: keep_norm,
+                    ..AudioDsp::default()
+                };
+                *tune = Tune {
+                    speed: 0.85,
+                    semitones: 12.0 * 0.85f64.log2(),
+                    linked: true,
+                };
+                eq.apply_preset(1); // Bass Boost
+            }
+            AudioVibe::Nightcore => {
+                *dsp = AudioDsp {
+                    reverb: ReverbMode::Off,
+                    stereo: StereoMode::Normal,
+                    normalize: keep_norm,
+                    ..AudioDsp::default()
+                };
+                *tune = Tune {
+                    speed: 1.25,
+                    semitones: 12.0 * 1.25f64.log2(),
+                    linked: true,
+                };
+                eq.apply_preset(8); // Treble
+            }
+            AudioVibe::Spatial8D => {
+                *dsp = AudioDsp {
+                    reverb: ReverbMode::Room,
+                    spatial_8d: true,
+                    stereo: StereoMode::Wide,
+                    normalize: keep_norm,
+                    ..AudioDsp::default()
+                };
+                tune.reset();
+                eq.reset();
+            }
+            AudioVibe::LoFiChill => {
+                *dsp = AudioDsp {
+                    reverb: ReverbMode::Room,
+                    tone: ToneFilter::LoFi,
+                    normalize: keep_norm,
+                    ..AudioDsp::default()
+                };
+                *tune = Tune {
+                    speed: 0.95,
+                    semitones: 12.0 * 0.95f64.log2(),
+                    linked: true,
+                };
+                eq.apply_preset(7); // Late Night
+            }
+            AudioVibe::Karaoke => {
+                *dsp = AudioDsp {
+                    reverb: ReverbMode::Room,
+                    vocal_cut: true,
+                    normalize: keep_norm,
+                    ..AudioDsp::default()
+                };
+                tune.reset();
+                eq.reset();
+            }
+            AudioVibe::ClubCar => {
+                *dsp = AudioDsp {
+                    reverb: ReverbMode::Off,
+                    stereo: StereoMode::Wide,
+                    tone: ToneFilter::ClubBass,
+                    normalize: keep_norm,
+                    ..AudioDsp::default()
+                };
+                tune.reset();
+                eq.apply_preset(2); // 808 / Sub
+            }
+            AudioVibe::Underwater => {
+                *dsp = AudioDsp {
+                    reverb: ReverbMode::Hall,
+                    tone: ToneFilter::Underwater,
+                    normalize: keep_norm,
+                    ..AudioDsp::default()
+                };
+                *tune = Tune {
+                    speed: 0.92,
+                    semitones: 12.0 * 0.92f64.log2(),
+                    linked: true,
+                };
+                eq.reset();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_dsp_emits_no_graph_and_vibes_compose_cleanly() {
+        let mut dsp = AudioDsp::default();
+        assert!(!dsp.is_active());
+        assert!(dsp.filter_graph().is_none());
+
+        let mut tune = Tune::default();
+        let mut eq = Equalizer::default();
+        AudioVibe::SlowedReverb.apply(&mut dsp, &mut tune, &mut eq);
+        assert!(dsp.is_active());
+        assert!((tune.speed - 0.85).abs() < 1e-6);
+        let graph = dsp.filter_graph().expect("slowed+reverb graph");
+        assert!(graph.contains("aecho="));
+        assert!(graph.contains("extrastereo="));
+
+        AudioVibe::Spatial8D.apply(&mut dsp, &mut tune, &mut eq);
+        let g8d = dsp.filter_graph().unwrap();
+        assert!(g8d.contains("apulsator="));
+
+        AudioVibe::Clean.apply(&mut dsp, &mut tune, &mut eq);
+        assert!(!dsp.is_active());
+        assert!((tune.speed - 1.0).abs() < 1e-6);
+    }
+}

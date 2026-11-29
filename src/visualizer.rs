@@ -18,6 +18,7 @@ use ratatui::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     f32::consts::PI,
     path::Path,
     process::{Command, Stdio},
@@ -28,6 +29,7 @@ const SAMPLE_RATE: usize = 22_050;
 const FFT_SIZE: usize = 512;
 const HOP_SIZE: usize = 735; // 33.33 ms per frame (30 fps)
 const FRAME_SEC: f64 = HOP_SIZE as f64 / SAMPLE_RATE as f64;
+const WATERFALL_HISTORY: usize = 64;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VizMode {
@@ -36,17 +38,28 @@ pub enum VizMode {
     Mirror,
     Wave,
     Pulse,
+    Waterfall,
+    Starfield,
 }
 
 impl VizMode {
-    pub const ALL: [VizMode; 4] = [VizMode::Bars, VizMode::Mirror, VizMode::Wave, VizMode::Pulse];
+    pub const ALL: [VizMode; 6] = [
+        VizMode::Bars,
+        VizMode::Mirror,
+        VizMode::Wave,
+        VizMode::Pulse,
+        VizMode::Waterfall,
+        VizMode::Starfield,
+    ];
 
     pub fn next(self) -> Self {
         match self {
             VizMode::Bars => VizMode::Mirror,
             VizMode::Mirror => VizMode::Wave,
             VizMode::Wave => VizMode::Pulse,
-            VizMode::Pulse => VizMode::Bars,
+            VizMode::Pulse => VizMode::Waterfall,
+            VizMode::Waterfall => VizMode::Starfield,
+            VizMode::Starfield => VizMode::Bars,
         }
     }
 
@@ -56,6 +69,8 @@ impl VizMode {
             VizMode::Mirror => "Mirror",
             VizMode::Wave => "Wave",
             VizMode::Pulse => "Pulse",
+            VizMode::Waterfall => "Waterfall",
+            VizMode::Starfield => "Starfield",
         }
     }
 }
@@ -65,6 +80,10 @@ pub struct AudioSpectrum {
     pub frame_sec: f64,
     pub frames: Vec<[u8; SPECTRUM_BANDS]>,
     pub bass_energy: Vec<u8>,
+    /// Compact 240-bin song-wide loudness skyline for the Waveform Seekbar.
+    pub waveform: Vec<u8>,
+    /// Auto-detected track tempo in beats per minute (68..=180 BPM).
+    pub bpm: Option<u16>,
 }
 
 impl AudioSpectrum {
@@ -106,6 +125,8 @@ impl AudioSpectrum {
                 frame_sec: FRAME_SEC,
                 frames: Vec::new(),
                 bass_energy: Vec::new(),
+                waveform: Vec::new(),
+                bpm: None,
             };
         }
 
@@ -183,7 +204,7 @@ impl AudioSpectrum {
         }
         let bass_scale = (bass_peak * 0.90).max(0.15);
 
-        let frames = raw_frames
+        let frames: Vec<[u8; SPECTRUM_BANDS]> = raw_frames
             .into_iter()
             .map(|fr| {
                 let mut out = [0u8; SPECTRUM_BANDS];
@@ -194,16 +215,34 @@ impl AudioSpectrum {
                 out
             })
             .collect();
-        let bass_energy = raw_bass
+        let bass_energy: Vec<u8> = raw_bass
             .into_iter()
             .map(|v| ((v / bass_scale).clamp(0.0, 1.0).powf(1.1) * 255.0).round() as u8)
             .collect();
+        let waveform = build_waveform(&frames, &bass_energy, 240);
+        let bpm = estimate_bpm(&bass_energy, FRAME_SEC);
 
         Self {
             frame_sec: FRAME_SEC,
             frames,
             bass_energy,
+            waveform,
+            bpm,
         }
+    }
+
+    /// Samples the precomputed song-wide loudness skyline at normalized position `u` in `0.0..=1.0`.
+    pub fn waveform_at(&self, u: f32) -> f32 {
+        if self.waveform.is_empty() {
+            return 0.0;
+        }
+        let pos = u.clamp(0.0, 1.0) * (self.waveform.len() - 1) as f32;
+        let lo = pos.floor() as usize;
+        let hi = (lo + 1).min(self.waveform.len() - 1);
+        let frac = pos - lo as f32;
+        let a = self.waveform[lo] as f32 / 255.0;
+        let b = self.waveform[hi] as f32 / 255.0;
+        a + (b - a) * frac
     }
 
     pub fn sample_at(&self, t_sec: f64) -> ([f32; SPECTRUM_BANDS], f32) {
@@ -271,6 +310,91 @@ fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
+/// Downsamples the spectrum frames into a crisp song-wide loudness skyline for the seekbar.
+fn build_waveform(frames: &[[u8; SPECTRUM_BANDS]], bass: &[u8], bins: usize) -> Vec<u8> {
+    if frames.is_empty() || bins == 0 {
+        return Vec::new();
+    }
+    let n = frames.len();
+    let mut out = Vec::with_capacity(bins);
+    for i in 0..bins {
+        let lo = (i * n) / bins;
+        let hi = (((i + 1) * n) / bins).max(lo + 1).min(n);
+        let mut peak = 0.0f32;
+        for f in lo..hi {
+            let avg = frames[f].iter().map(|&v| v as f32).sum::<f32>() / (SPECTRUM_BANDS as f32 * 255.0);
+            let b = bass.get(f).copied().unwrap_or(0) as f32 / 255.0;
+            let energy = (avg * 0.65 + b * 0.45).clamp(0.0, 1.0);
+            if energy > peak {
+                peak = energy;
+            }
+        }
+        out.push((peak.powf(0.85) * 255.0).round() as u8);
+    }
+    out
+}
+
+/// Estimates track BPM (68..=180) via autocorrelation of the positive bass-onset flux envelope.
+fn estimate_bpm(bass: &[u8], frame_sec: f64) -> Option<u16> {
+    // Need at least ~6 seconds of audio to get a reliable beat periodicity.
+    if bass.len() < 180 {
+        return None;
+    }
+    // Use up to ~90s from the meaty middle of the track for speed and accuracy.
+    let start = if bass.len() > 2700 { bass.len() / 6 } else { 0 };
+    let end = (start + 2700).min(bass.len());
+    let slice = &bass[start..end];
+
+    let mut flux = Vec::with_capacity(slice.len());
+    flux.push(0.0f32);
+    for i in 1..slice.len() {
+        let d = (slice[i] as f32 - slice[i - 1] as f32).max(0.0) / 255.0;
+        flux.push(d);
+    }
+    let mean = flux.iter().sum::<f32>() / flux.len().max(1) as f32;
+    if mean < 0.008 {
+        return None;
+    }
+    for v in &mut flux {
+        *v = (*v - mean * 0.8).max(0.0);
+    }
+
+    let min_lag = ((60.0 / 180.0) / frame_sec).round() as usize;
+    let max_lag = ((60.0 / 68.0) / frame_sec).round() as usize;
+    let mut best_lag = 0usize;
+    let mut best_score = 0.0f32;
+    for lag in min_lag..=max_lag.min(flux.len() / 3) {
+        let mut sum = 0.0f32;
+        let len = flux.len() - lag;
+        for i in 0..len {
+            sum += flux[i] * flux[i + lag];
+        }
+        let mut score = sum / len as f32;
+        // Include harmonic reinforcement at 2x lag (every 2 beats) for rhythmic stability
+        if lag * 2 < flux.len() {
+            let mut h2 = 0.0f32;
+            let len2 = flux.len() - lag * 2;
+            for i in 0..len2 {
+                h2 += flux[i] * flux[i + lag * 2];
+            }
+            score += 0.35 * (h2 / len2 as f32);
+        }
+        // Subtle perceptual prior centering common music tempos (~95..145 BPM)
+        let bpm = 60.0 / (lag as f64 * frame_sec);
+        let prior = 1.0 - ((bpm - 118.0) / 110.0).powi(2) * 0.12;
+        score *= prior as f32;
+        if score > best_score {
+            best_score = score;
+            best_lag = lag;
+        }
+    }
+    if best_lag == 0 || best_score <= 1e-5 {
+        return None;
+    }
+    let bpm = (60.0 / (best_lag as f64 * frame_sec)).round() as u16;
+    Some(bpm.clamp(68, 180))
+}
+
 /// Live smoothed animation state updated every frame (60 fps).
 pub struct VisualizerState {
     pub spectrum: Option<AudioSpectrum>,
@@ -280,6 +404,9 @@ pub struct VisualizerState {
     pub peak_vel: [f32; SPECTRUM_BANDS],
     pub bass: f32,
     pub phase: f32,
+    pub warp_z: f32,
+    pub history: VecDeque<[u8; SPECTRUM_BANDS]>,
+    history_accum: f32,
 }
 
 impl Default for VisualizerState {
@@ -292,6 +419,9 @@ impl Default for VisualizerState {
             peak_vel: [0.0; SPECTRUM_BANDS],
             bass: 0.0,
             phase: 0.0,
+            warp_z: 0.0,
+            history: VecDeque::with_capacity(WATERFALL_HISTORY),
+            history_accum: 0.0,
         }
     }
 }
@@ -345,6 +475,28 @@ impl VisualizerState {
         }
         let bass_k = if target_bass > self.bass { attack } else { decay };
         self.bass = (self.bass + (target_bass - self.bass) * bass_k).clamp(0.0, 1.0);
+
+        // Advance 3D starfield warp speed proportionally to bass hits
+        let warp_speed = if playing {
+            0.45 + self.bass * 2.85
+        } else {
+            0.08
+        };
+        self.warp_z = (self.warp_z + dt * warp_speed) % 1000.0;
+
+        // Push spectrum history rows at ~24 Hz for Waterfall spectrogram mode
+        self.history_accum += dt;
+        if self.history_accum >= 0.042 {
+            self.history_accum = 0.0;
+            let mut snap = [0u8; SPECTRUM_BANDS];
+            for i in 0..SPECTRUM_BANDS {
+                snap[i] = (self.levels[i] * 255.0).round() as u8;
+            }
+            self.history.push_front(snap);
+            if self.history.len() > WATERFALL_HISTORY {
+                self.history.pop_back();
+            }
+        }
     }
 
     /// Interpolates the 24 bands smoothly across any requested column count.
@@ -373,8 +525,13 @@ impl VisualizerState {
     }
 }
 
-fn bar_color(t: &Theme, frac: f32) -> Color {
-    let f = frac.clamp(0.0, 1.0) as f64;
+fn bar_color(t: &Theme, frac: f32, col_u: f32, phase: f32, rainbow: bool) -> Color {
+    let f = frac.clamp(0.0, 1.0);
+    if rainbow {
+        let hue = (phase * 28.0 + col_u * 220.0 + f * 75.0).rem_euclid(360.0);
+        return crate::effects::hsv_to_rgb(hue, 0.85, (0.76 + f * 0.24).clamp(0.0, 1.0));
+    }
+    let f = f as f64;
     if f < 0.45 {
         mix(t.accent, t.gold, f / 0.45)
     } else if f < 0.80 {
@@ -384,22 +541,31 @@ fn bar_color(t: &Theme, frac: f32) -> Color {
     }
 }
 
-const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const BLOCKS: [char; 9] = [' ', '░', '░', '▒', '▄', '▄', '▓', '▓', '█'];
 
 /// Renders the chosen visualizer mode directly into `area`.
-pub fn render(f: &mut Frame, viz: &VisualizerState, mode: VizMode, t: &Theme, area: Rect) {
+pub fn render(
+    f: &mut Frame,
+    viz: &VisualizerState,
+    mode: VizMode,
+    t: &Theme,
+    area: Rect,
+    rainbow: bool,
+) {
     if area.width < 8 || area.height < 2 {
         return;
     }
     match mode {
-        VizMode::Bars => render_bars(f, viz, t, area),
-        VizMode::Mirror => render_mirror(f, viz, t, area),
-        VizMode::Wave => render_wave(f, viz, t, area),
-        VizMode::Pulse => render_pulse(f, viz, t, area),
+        VizMode::Bars => render_bars(f, viz, t, area, rainbow),
+        VizMode::Mirror => render_mirror(f, viz, t, area, rainbow),
+        VizMode::Wave => render_wave(f, viz, t, area, rainbow),
+        VizMode::Pulse => render_pulse(f, viz, t, area, rainbow),
+        VizMode::Waterfall => render_waterfall(f, viz, t, area, rainbow),
+        VizMode::Starfield => render_starfield(f, viz, t, area, rainbow),
     }
 }
 
-fn render_bars(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
+fn render_bars(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect, rainbow: bool) {
     let w = area.width as usize;
     let h = area.height as usize;
     // Choose bar width + gap so wide screens get chunky readable bars with clean spacing.
@@ -419,14 +585,15 @@ fn render_bars(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
     for row in 0..h {
         let from_bottom = h - 1 - row;
         let row_frac = (from_bottom as f32 + 0.5) / h as f32;
-        let color = bar_color(t, row_frac);
-        let peak_color = mix(color, t.bright, 0.55);
 
         let mut spans: Vec<Span<'static>> = Vec::with_capacity(count * 2 + 1);
         if left_pad > 0 {
             spans.push(Span::raw(" ".repeat(left_pad)));
         }
         for i in 0..count {
+            let col_u = i as f32 / (count.saturating_sub(1).max(1)) as f32;
+            let color = bar_color(t, row_frac, col_u, viz.phase, rainbow);
+            let peak_color = mix(color, t.bright, 0.55);
             let level = vals[i] * h as f32;
             let peak_row = ((peaks[i] * h as f32).floor() as usize).min(h - 1);
             let fill = (level - from_bottom as f32).clamp(0.0, 1.0);
@@ -434,13 +601,13 @@ fn render_bars(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
             let ch = if idx > 0 {
                 BLOCKS[idx.min(8)]
             } else if peaks[i] > 0.04 && peak_row == from_bottom {
-                '▔'
+                '▀'
             } else {
                 ' '
             };
             let style = if idx > 0 {
                 Style::default().fg(color)
-            } else if ch == '▔' {
+            } else if ch == '▀' {
                 Style::default().fg(peak_color).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
@@ -458,7 +625,7 @@ fn render_bars(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
     }
 }
 
-fn render_mirror(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
+fn render_mirror(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect, rainbow: bool) {
     let w = area.width as usize;
     let h = area.height as usize;
     let mid = h / 2;
@@ -477,12 +644,6 @@ fn render_mirror(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
         let is_top = row < mid;
         let dist = if is_top { mid - 1 - row } else { row - mid };
         let frac = ((dist as f32 + 0.5) / half_h).clamp(0.0, 1.0);
-        let base_c = bar_color(t, frac);
-        let color = if is_top {
-            base_c
-        } else {
-            mix(t.bg, base_c, 0.58)
-        };
 
         let mut spans: Vec<Span<'static>> = Vec::with_capacity(count * 2 + 1);
         if left_pad > 0 {
@@ -493,6 +654,13 @@ fn render_mirror(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
                 half_cols - 1 - i
             } else {
                 (i - half_cols).min(half_cols - 1)
+            };
+            let col_u = center_dist as f32 / half_cols.max(1) as f32;
+            let base_c = bar_color(t, frac, col_u, viz.phase, rainbow);
+            let color = if is_top {
+                base_c
+            } else {
+                mix(t.bg, base_c, 0.58)
             };
             let v = half_vals[center_dist];
             let p = half_peaks[center_dist];
@@ -515,7 +683,7 @@ fn render_mirror(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
             } else if idx >= 3 {
                 '▀'
             } else if idx >= 1 {
-                '▔'
+                '░'
             } else {
                 ' '
             };
@@ -594,7 +762,7 @@ impl BrailleCanvas {
         }
     }
 
-    fn draw_to(&self, f: &mut Frame, t: &Theme, area: Rect) {
+    fn draw_to(&self, f: &mut Frame, t: &Theme, area: Rect, phase: f32, rainbow: bool) {
         for r in 0..self.rows {
             let mut spans = Vec::with_capacity(self.cols);
             for c in 0..self.cols {
@@ -604,7 +772,8 @@ impl BrailleCanvas {
                     spans.push(Span::raw(" "));
                 } else {
                     let ch = char::from_u32(0x2800 + mask as u32).unwrap_or(' ');
-                    let color = bar_color(t, self.heat[idx]);
+                    let col_u = c as f32 / self.cols.max(1) as f32;
+                    let color = bar_color(t, self.heat[idx], col_u, phase, rainbow);
                     spans.push(Span::styled(ch.to_string(), Style::default().fg(color)));
                 }
             }
@@ -616,7 +785,7 @@ impl BrailleCanvas {
     }
 }
 
-fn render_wave(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
+fn render_wave(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect, rainbow: bool) {
     let mut canvas = BrailleCanvas::new(area.width as usize, area.height as usize);
     let pw = canvas.px_w();
     let ph = canvas.px_h();
@@ -655,10 +824,10 @@ fn render_wave(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
         }
     }
 
-    canvas.draw_to(f, t, area);
+    canvas.draw_to(f, t, area, viz.phase, rainbow);
 }
 
-fn render_pulse(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
+fn render_pulse(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect, rainbow: bool) {
     let mut canvas = BrailleCanvas::new(area.width as usize, area.height as usize);
     let pw = canvas.px_w() as f32;
     let ph = canvas.px_h() as f32;
@@ -702,7 +871,108 @@ fn render_pulse(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect) {
         }
     }
 
-    canvas.draw_to(f, t, area);
+    canvas.draw_to(f, t, area, viz.phase, rainbow);
+}
+
+/// Scrolling time-frequency spectrogram cascade (newest row at bottom, flowing upward).
+fn render_waterfall(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect, rainbow: bool) {
+    let w = area.width as usize;
+    let h = area.height as usize;
+    const SHADES: [char; 5] = [' ', '░', '▒', '▓', '█'];
+
+    for row in 0..h {
+        // Bottom row is live (`hist_idx = 0`), scrolling upward into the past
+        let hist_idx = h - 1 - row;
+        let age_fade = 1.0 - (hist_idx as f32 / (h.max(1) as f32)) * 0.58;
+        let snap = viz.history.get(hist_idx);
+
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(w);
+        for col in 0..w {
+            let u = if w <= 1 {
+                0.0
+            } else {
+                col as f32 / (w - 1) as f32
+            };
+            let energy = if let Some(s) = snap {
+                let pos = u * (SPECTRUM_BANDS - 1) as f32;
+                let lo = pos.floor() as usize;
+                let hi = (lo + 1).min(SPECTRUM_BANDS - 1);
+                let frac = pos - lo as f32;
+                let a = s[lo] as f32 / 255.0;
+                let b = s[hi] as f32 / 255.0;
+                (a + (b - a) * frac) * age_fade
+            } else {
+                0.0
+            };
+
+            if energy < 0.06 {
+                spans.push(Span::raw(" "));
+            } else {
+                let shade_i = ((energy * 4.4).round() as usize).clamp(1, 4);
+                let base_c = bar_color(t, energy, u, viz.phase, rainbow);
+                let color = if hist_idx == 0 {
+                    mix(base_c, t.bright, 0.25)
+                } else {
+                    mix(t.bg, base_c, (0.35 + energy * 0.65) as f64)
+                };
+                spans.push(Span::styled(SHADES[shade_i].to_string(), Style::default().fg(color)));
+            }
+        }
+        f.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(area.x, area.y + row as u16, area.width, 1),
+        );
+    }
+}
+
+/// 3D bass-reactive warp starfield rendered onto a Braille sub-pixel canvas.
+fn render_starfield(f: &mut Frame, viz: &VisualizerState, t: &Theme, area: Rect, rainbow: bool) {
+    let mut canvas = BrailleCanvas::new(area.width as usize, area.height as usize);
+    let pw = canvas.px_w() as f32;
+    let ph = canvas.px_h() as f32;
+    let cx = pw * 0.5;
+    let cy = ph * 0.5;
+    let scale = pw.min(ph) * 0.55;
+    let star_count = 96usize;
+
+    for i in 0..star_count {
+        // Deterministic golden-ratio star distribution
+        let fi = i as f32;
+        let angle = fi * 2.399_963_2 + (viz.phase * 0.08 * if i % 2 == 0 { 1.0 } else { -0.7 });
+        let spread = 0.22 + ((i.wrapping_mul(37) % 100) as f32 / 100.0) * 1.15;
+        let z_offset = (i.wrapping_mul(73) % 100) as f32 / 100.0;
+        let z = 1.0 - ((viz.warp_z * 0.62 + z_offset) % 1.0);
+        let z_clamped = z.max(0.06);
+
+        let band = i % SPECTRUM_BANDS;
+        let energy = viz.levels[band];
+        let proj = (spread / z_clamped) * scale * (0.72 + viz.bass * 0.22);
+        let px = cx + angle.cos() * proj * 1.15;
+        let py = cy + angle.sin() * proj;
+
+        let heat = ((1.0 - z_clamped) * 0.68 + energy * 0.52).clamp(0.12, 1.0);
+        let streak_len = (1.0 + (1.0 - z_clamped) * (2.5 + viz.bass * 6.5 + energy * 3.0)) as isize;
+        let dx = angle.cos();
+        let dy = angle.sin();
+
+        for step in 0..streak_len.min(10) {
+            let sx = (px - dx * step as f32 * 0.9).round() as isize;
+            let sy = (py - dy * step as f32 * 0.9).round() as isize;
+            let fade = (1.0 - step as f32 / (streak_len.max(1) as f32)) * heat;
+            canvas.set(sx, sy, fade.clamp(0.08, 1.0));
+        }
+    }
+
+    // Subtle bass core ring at the vanishing point
+    let core = (1.5 + viz.bass * 4.0).round() as isize;
+    for s in 0..24 {
+        let th = s as f32 / 24.0 * 2.0 * PI;
+        let rx = (cx + th.cos() * core as f32 * 1.2).round() as isize;
+        let ry = (cy + th.sin() * core as f32).round() as isize;
+        canvas.set(rx, ry, (0.35 + viz.bass * 0.65).clamp(0.2, 1.0));
+    }
+
+    canvas.draw_to(f, t, area, viz.phase, rainbow);
 }
 
 #[cfg(test)]

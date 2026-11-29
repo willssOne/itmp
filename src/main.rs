@@ -2,13 +2,20 @@ mod art;
 mod artist;
 mod cache;
 mod censor;
+mod cinema;
+mod cinema_gpu;
 mod downloader;
+mod dsp;
+mod effects;
 mod eq;
 mod genius;
 mod lyrics;
 mod metacache;
+mod mood;
 mod names;
 mod player;
+mod props3d;
+mod qol;
 mod repair;
 mod spotify;
 mod sync;
@@ -82,6 +89,7 @@ enum View {
     Artist,
     Album,
     Visualizer,
+    Cinema,
     Settings,
 }
 
@@ -101,6 +109,12 @@ enum SearchTab {
     Albums,
     Eps,
     Singles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Effects,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +161,8 @@ enum InputMode {
     NewPlaylist,
     AddToPlaylist(String),
     SearchResults,
+    LibraryFilter,
+    CommandPalette,
 }
 
 enum WorkerMsg {
@@ -161,7 +177,10 @@ enum WorkerMsg {
     Synced(String, Result<(u64, u64), String>),
     LyricsFetched(String, bool),
     LyricsAligned(String, Vec<LrcLine>),
+    SyncSetupDone(Result<(), String>),
     SpectrumReady(String, Option<visualizer::AudioSpectrum>),
+    MoodBackdropReady(mood::Mood, usize, mood::BackdropImage),
+    CoverBackdropReady(String, mood::BackdropImage),
     SpotifyLoginDone(Result<SpotifySession, String>),
     SpotifyCollectionsDone(Result<Vec<SpotifyCollection>, String>),
     SpotifyTracksDone(Result<(SpotifyCollection, Vec<SpotifyTrackSpec>), String>),
@@ -279,11 +298,19 @@ enum ButtonAction {
     ToggleTuneLink,
     ResetTune,
     OpenVisualizer,
+    OpenCinema,
+    CinemaStyle(cinema::CinemaStyle),
+    CycleCinemaStyle,
+    ToggleCinemaHud,
+    ToggleEditBackdrops,
     VizMode(visualizer::VizMode),
     CycleVizMode,
     ToggleEq,
     EqPreset(usize),
     EqReset,
+    SettingsTab(SettingsTab),
+    EffectPreset(effects::EffectPreset),
+    SetupWhisperSync,
     ArtistImportAll,
     ArtistTab(ArtistTab),
     SearchTab(SearchTab),
@@ -292,6 +319,33 @@ enum ButtonAction {
     OpenAlbumArtist,
     OpenCurrentArtist,
     ClosePopup,
+    // Real-time Audio DSP & Vibe macros
+    CycleReverb,
+    Toggle8D,
+    CycleStereo,
+    CycleToneFilter,
+    ToggleVocalCut,
+    ToggleNormalize,
+    DspReset,
+    AudioVibe(dsp::AudioVibe),
+    // Themes & Effects
+    ThemePreset(theme::ThemePreset),
+    CycleTheme,
+    ToggleEffect(effects::EffectId),
+    // Quality of Life
+    ToggleMute,
+    CycleSort,
+    StartLibraryFilter,
+    ClearLibraryFilter,
+    StepAbLoop,
+    ClearAbLoop,
+    CycleSleepTimer,
+    SetSleepMinutes(u64),
+    SetSleepEndOfTrack,
+    JumpToPlaying,
+    OpenCommandPalette,
+    ToggleHelp,
+    ClearQueue,
 }
 
 #[derive(Debug, Clone)]
@@ -340,9 +394,12 @@ struct App {
     loaded_at: Instant,
     seen_active: bool,
 
+    base_theme: theme::Theme,
     theme: theme::Theme,
     theme_stamp: Option<std::time::SystemTime>,
     theme_checked: Instant,
+    cover_accent: Option<Color>,
+    cover_accent_file: Option<String>,
 
     jobs: VecDeque<Job>,
     active_job: Option<Job>,
@@ -389,6 +446,8 @@ struct App {
     playlist_pick_state: ListState,
 
     // Spotify linking & playlist browser (lives in Settings!)
+    settings_tab: SettingsTab,
+    effects_state: ListState,
     spotify: SpotifySession,
     spotify_cols: Vec<SpotifyCollection>,
     spotify_col_state: ListState,
@@ -423,7 +482,16 @@ struct App {
     meta_cache: metacache::MetaCache,
     genius_popup: Option<GeniusPopup>,
     viz: visualizer::VisualizerState,
+    cinema: cinema::CinemaState,
     eq_band: usize,
+
+    // QoL state: inline library filter, A-B loop, sleep timer, mute, command palette & help
+    library_filter: String,
+    ab_loop: qol::AbLoop,
+    sleep_timer: qol::SleepTimer,
+    muted_volume: Option<i32>,
+    show_help: bool,
+    palette_state: ListState,
 
     status: String,
     status_at: Instant,
@@ -463,6 +531,11 @@ impl App {
                 let _ = tx.send(WorkerMsg::Repaired(repair::repair_library(&dir)));
             });
         }
+        let base_theme = theme::Theme::for_preset(lib.theme_preset);
+        let mut effects_state = ListState::default();
+        effects_state.select(Some(0));
+        let mut palette_state = ListState::default();
+        palette_state.select(Some(0));
         let meta_cache = metacache::MetaCache::load(&dir);
         let mut app = Self {
             dir,
@@ -476,9 +549,12 @@ impl App {
             was_playing_file: false,
             loaded_at: now,
             seen_active: false,
-            theme: theme::Theme::load(),
+            base_theme,
+            theme: base_theme,
             theme_stamp: theme::Theme::stamp(),
             theme_checked: now,
+            cover_accent: None,
+            cover_accent_file: None,
             jobs: VecDeque::new(),
             active_job: None,
             next_job_id: 0,
@@ -514,6 +590,8 @@ impl App {
             search_albums_list: Vec::new(),
             search_album_state: ListState::default(),
             playlist_pick_state: ListState::default(),
+            settings_tab: SettingsTab::General,
+            effects_state,
             spotify,
             spotify_cols: initial_sp_cols,
             spotify_col_state: initial_sp_state,
@@ -541,17 +619,29 @@ impl App {
             meta_cache,
             genius_popup: None,
             viz: visualizer::VisualizerState::default(),
+            cinema: cinema::CinemaState::default(),
             eq_band: 0,
+            library_filter: String::new(),
+            ab_loop: qol::AbLoop::default(),
+            sleep_timer: qol::SleepTimer::default(),
+            muted_volume: None,
+            show_help: false,
+            palette_state,
             status: String::new(),
             status_at: now - Duration::from_secs(10),
             busy: false,
             tx,
             rx,
         };
+        if let Some(saved_vol) = app.lib.volume {
+            app.player.volume = saved_vol.clamp(0, 100);
+        }
         app.lib.tune = app.lib.tune.sanitized();
         app.player.set_tune(app.lib.tune);
         app.lib.eq = app.lib.eq.sanitized();
-        app.player.set_eq(app.lib.eq);
+        app.player.set_eq_and_dsp(app.lib.eq, app.lib.dsp);
+        app.cinema.style = app.lib.cinema_style;
+        app.refresh_effective_theme();
         app.index_saved();
         app.rebuild_track_list();
         app.play_context = app.track_list.clone();
@@ -797,14 +887,48 @@ impl App {
     }
 
     fn rebuild_track_list(&mut self) {
-        let list: Vec<String> = match &self.view {
+        let sort_order = self.lib.sort_order;
+        let sort_tracks = |keys: &mut Vec<String>, entries: &HashMap<String, TrackEntry>| {
+            keys.sort_by(|a, b| {
+                let ea = &entries[a];
+                let eb = &entries[b];
+                match sort_order {
+                    qol::SortOrder::LikedFirst => {
+                        eb.liked.cmp(&ea.liked).then_with(|| a.cmp(b))
+                    }
+                    qol::SortOrder::Recent => {
+                        eb.last_used.cmp(&ea.last_used).then_with(|| a.cmp(b))
+                    }
+                    qol::SortOrder::Title => ea
+                        .title
+                        .to_ascii_lowercase()
+                        .cmp(&eb.title.to_ascii_lowercase())
+                        .then_with(|| a.cmp(b)),
+                    qol::SortOrder::Artist => ea
+                        .artist
+                        .to_ascii_lowercase()
+                        .cmp(&eb.artist.to_ascii_lowercase())
+                        .then_with(|| {
+                            ea.title
+                                .to_ascii_lowercase()
+                                .cmp(&eb.title.to_ascii_lowercase())
+                        }),
+                    qol::SortOrder::Duration => {
+                        eb.duration_sec.cmp(&ea.duration_sec).then_with(|| a.cmp(b))
+                    }
+                    qol::SortOrder::MostPlayed => eb
+                        .play_count
+                        .cmp(&ea.play_count)
+                        .then_with(|| eb.last_used.cmp(&ea.last_used))
+                        .then_with(|| a.cmp(b)),
+                }
+            });
+        };
+
+        let mut list: Vec<String> = match &self.view {
             View::AllTracks => {
                 let mut keys: Vec<String> = self.lib.entries.keys().cloned().collect();
-                keys.sort_by(|a, b| {
-                    let ea = &self.lib.entries[a];
-                    let eb = &self.lib.entries[b];
-                    eb.liked.cmp(&ea.liked).then_with(|| a.cmp(b))
-                });
+                sort_tracks(&mut keys, &self.lib.entries);
                 keys
             }
             View::Liked => {
@@ -815,7 +939,7 @@ impl App {
                     .filter(|e| e.liked)
                     .map(|e| e.filename.clone())
                     .collect();
-                keys.sort();
+                sort_tracks(&mut keys, &self.lib.entries);
                 keys
             }
             View::Queue => {
@@ -829,8 +953,24 @@ impl App {
                 .get(*idx)
                 .map(|p| p.tracks.clone())
                 .unwrap_or_default(),
-            View::Search | View::Artist | View::Album | View::Visualizer | View::Settings => Vec::new(),
+            View::Search
+            | View::Artist
+            | View::Album
+            | View::Visualizer
+            | View::Cinema
+            | View::Settings => Vec::new(),
         };
+
+        let q = self.library_filter.trim();
+        if !q.is_empty() && !list.is_empty() {
+            list.retain(|fname| {
+                self.lib.entries.get(fname).is_some_and(|e| {
+                    let hay = format!("{} {} {}", e.title, e.artist, e.album);
+                    qol::fuzzy_score(&hay, q).is_some()
+                })
+            });
+        }
+
         self.track_list = list;
         if self.track_list.is_empty() {
             self.track_state.select(None);
@@ -969,6 +1109,7 @@ impl App {
                 | View::Artist
                 | View::Album
                 | View::Visualizer
+                | View::Cinema
                 | View::Settings
         ) && !self.track_list.is_empty()
         {
@@ -1000,6 +1141,17 @@ impl App {
         }
         // Lyrics first, so the filter is in place before the first sample plays.
         self.refresh_lyrics_for(fname);
+        self.refresh_cover_accent(Some(fname));
+        self.cinema.cover_backdrop = None;
+        if let Some(cover_path) = self.cover_path_for(fname) {
+            let tx = self.tx.clone();
+            let track_name = fname.to_string();
+            thread::spawn(move || {
+                if let Some(bg) = mood::BackdropImage::load_from_path(&cover_path) {
+                    let _ = tx.send(WorkerMsg::CoverBackdropReady(track_name, bg));
+                }
+            });
+        }
         if self.viz.spectrum_file.as_deref() != Some(fname) {
             self.viz.spectrum = None;
             self.viz.spectrum_file = Some(fname.to_string());
@@ -1013,6 +1165,7 @@ impl App {
         }
         match self.player.play_file(&full, fname) {
             Ok(()) => {
+                self.ab_loop.clear();
                 self.was_playing_file = true;
                 self.smooth_pos = 0.0;
                 self.loaded_at = Instant::now();
@@ -1025,6 +1178,7 @@ impl App {
                 let label = self.edit(|lib| {
                     let e = lib.entries.get_mut(fname)?;
                     e.last_used = now_ts();
+                    e.play_count = e.play_count.saturating_add(1);
                     Some(if e.artist.is_empty() {
                         e.title.clone()
                     } else {
@@ -1621,18 +1775,18 @@ impl App {
             }
             return;
         }
-        if self.lrc_lines.iter().any(|l| l.aligned) {
-            return;
-        }
-        if sync::available() {
+        let already_aligned = self.lrc_lines.iter().any(|l| l.aligned);
+        if !already_aligned && sync::available() {
             self.aligner.request(fname);
         }
-        // A quick estimate to show while (or if) the real alignment isn't ready.
+        // Analyze real audio vocal envelope in background:
+        // - For unaligned tracks: matches word & adlib timing + vocal sustain drags
+        // - For Whisper-aligned tracks: preserves exact Whisper timings + applies vocal sustain drags
         thread::spawn(move || {
             if let Some(env) = AudioEnvelope::extract(&dir.join(&file)) {
-                let estimated = load_lrc(&dir, &file, Some(&env));
-                if !estimated.is_empty() {
-                    let _ = tx.send(WorkerMsg::LyricsAligned(file, estimated));
+                let enriched = load_lrc(&dir, &file, Some(&env));
+                if !enriched.is_empty() {
+                    let _ = tx.send(WorkerMsg::LyricsAligned(file, enriched));
                 }
             }
         });
@@ -1700,11 +1854,11 @@ impl App {
         }
     }
 
-    /// With the filter on, time the next song's words before it starts.
+    /// Time the next song's words in the background before it starts.
     fn prepare_next(&mut self) {
         let next = self.queue.front().or_else(|| self.upcoming.front());
         if let Some(file) = next {
-            if self.lib.censor && sync::available() && sync::needs_alignment(&self.dir, file) {
+            if sync::available() && sync::needs_alignment(&self.dir, file) {
                 self.aligner.request_later(file);
             }
         }
@@ -1752,6 +1906,299 @@ impl App {
         }
     }
 
+    fn change_dsp(&mut self, edit_dsp: impl FnOnce(&mut dsp::AudioDsp), notice: impl Into<String>) {
+        let dsp = self.edit(|lib| {
+            edit_dsp(&mut lib.dsp);
+            lib.dsp
+        });
+        if self.player.set_dsp(dsp) {
+            self.set_notice(notice);
+        } else {
+            self.set_notice("Audio FX failed: mpv rejected the filter");
+        }
+    }
+
+    fn apply_audio_vibe(&mut self, vibe: dsp::AudioVibe) {
+        let (dsp, tune, eq) = self.edit(|lib| {
+            vibe.apply(&mut lib.dsp, &mut lib.tune, &mut lib.eq);
+            (lib.dsp, lib.tune, lib.eq)
+        });
+        let ok_af = self.player.set_eq_and_dsp(eq, dsp);
+        let ok_tune = self.player.set_tune(tune);
+        if ok_af && ok_tune {
+            self.set_notice(format!("Audio vibe: {}", vibe.label()));
+        } else {
+            self.set_notice(format!("Audio vibe '{}' partially applied", vibe.label()));
+        }
+    }
+
+    fn set_theme_preset(&mut self, preset: theme::ThemePreset) {
+        self.edit(|lib| lib.theme_preset = preset);
+        self.base_theme = theme::Theme::for_preset(preset);
+        self.refresh_effective_theme();
+        self.set_notice(format!("Theme: {}", preset.label()));
+    }
+
+    fn set_volume_saved(&mut self, vol: i32) {
+        let clamped = vol.clamp(0, 100);
+        if clamped > 0 {
+            self.muted_volume = None;
+        }
+        self.player.set_volume(clamped);
+        self.edit(|lib| lib.volume = Some(clamped));
+    }
+
+    fn toggle_mute(&mut self) {
+        if let Some(prev) = self.muted_volume.take() {
+            let v = prev.clamp(5, 100);
+            self.player.set_volume(v);
+            self.edit(|lib| lib.volume = Some(v));
+            self.set_notice(format!("Unmuted ({v}%)"));
+        } else {
+            let prev = self.player.volume.max(15);
+            self.muted_volume = Some(prev);
+            self.player.set_volume(0);
+            self.set_notice("Muted (M to restore)");
+        }
+    }
+
+    fn jump_to_playing(&mut self) {
+        let Some(cur) = self.player.current_file.clone() else {
+            self.set_notice("Nothing playing right now");
+            return;
+        };
+        if !matches!(self.view, View::AllTracks | View::Liked | View::Playlist(_) | View::Queue) {
+            self.view = View::AllTracks;
+            self.sidebar_state.select(Some(0));
+            self.rebuild_track_list();
+        }
+        if let Some(pos) = self.track_list.iter().position(|f| f == &cur) {
+            self.track_state.select(Some(pos));
+            self.focus = Focus::Main;
+            self.set_notice("Jumped to currently playing track");
+        } else {
+            self.library_filter.clear();
+            self.view = View::AllTracks;
+            self.sidebar_state.select(Some(0));
+            self.rebuild_track_list();
+            if let Some(pos) = self.track_list.iter().position(|f| f == &cur) {
+                self.track_state.select(Some(pos));
+                self.focus = Focus::Main;
+                self.set_notice("Jumped to playing track in All Tracks");
+            }
+        }
+    }
+
+    fn reorder_queue_selected(&mut self, delta: isize) {
+        if !matches!(self.view, View::Queue) {
+            return;
+        }
+        let Some(sel) = self.track_state.selected() else {
+            return;
+        };
+        let qlen = self.queue.len();
+        if sel < qlen {
+            let target = (sel as isize + delta).clamp(0, qlen.saturating_sub(1) as isize) as usize;
+            if target != sel {
+                self.queue.swap(sel, target);
+                self.rebuild_track_list();
+                self.track_state.select(Some(target));
+            }
+        } else {
+            let u_idx = sel - qlen;
+            let ulen = self.upcoming.len();
+            if u_idx < ulen {
+                let target =
+                    (u_idx as isize + delta).clamp(0, ulen.saturating_sub(1) as isize) as usize;
+                if target != u_idx {
+                    self.upcoming.swap(u_idx, target);
+                    self.rebuild_track_list();
+                    self.track_state.select(Some(qlen + target));
+                }
+            }
+        }
+    }
+
+    fn open_command_palette(&mut self) {
+        self.input_buf.clear();
+        self.show_downloads_menu = false;
+        self.show_help = false;
+        self.genius_popup = None;
+        self.palette_state.select(Some(0));
+        self.input_mode = InputMode::CommandPalette;
+    }
+
+    fn palette_entries(&self) -> Vec<(String, String, ButtonAction)> {
+        let mut all: Vec<(String, String, ButtonAction)> = Vec::new();
+
+        // 1. Audio Vibes (one-click DSP + Speed + EQ combos)
+        for vibe in dsp::AudioVibe::ALL {
+            all.push((
+                "VIBE".into(),
+                format!("Audio Vibe: {}", vibe.label()),
+                ButtonAction::AudioVibe(vibe),
+            ));
+        }
+
+        // 2. Real-time Audio DSP Rack
+        all.push((
+            "DSP".into(),
+            format!("Reverb: cycle (now {})", self.lib.dsp.reverb.label()),
+            ButtonAction::CycleReverb,
+        ));
+        all.push((
+            "DSP".into(),
+            format!(
+                "8D Spatial Audio: toggle (now {})",
+                if self.lib.dsp.spatial_8d { "ON" } else { "OFF" }
+            ),
+            ButtonAction::Toggle8D,
+        ));
+        all.push((
+            "DSP".into(),
+            format!("Stereo Space: cycle (now {})", self.lib.dsp.stereo.label()),
+            ButtonAction::CycleStereo,
+        ));
+        all.push((
+            "DSP".into(),
+            format!("Tone Filter: cycle (now {})", self.lib.dsp.tone.label()),
+            ButtonAction::CycleToneFilter,
+        ));
+        all.push((
+            "DSP".into(),
+            format!(
+                "Karaoke Vocal Cut: toggle (now {})",
+                if self.lib.dsp.vocal_cut { "ON" } else { "OFF" }
+            ),
+            ButtonAction::ToggleVocalCut,
+        ));
+        all.push((
+            "DSP".into(),
+            format!(
+                "Loudness Normalizer: toggle (now {})",
+                if self.lib.dsp.normalize { "ON" } else { "OFF" }
+            ),
+            ButtonAction::ToggleNormalize,
+        ));
+        all.push(("DSP".into(), "Reset Audio DSP Effects".into(), ButtonAction::DspReset));
+
+        // 3. QoL Controls
+        all.push((
+            "QOL".into(),
+            format!(
+                "A-B Loop: step ({})",
+                self.ab_loop.badge().unwrap_or_else(|| "off".into())
+            ),
+            ButtonAction::StepAbLoop,
+        ));
+        if self.ab_loop.a.is_some() {
+            all.push(("QOL".into(), "A-B Loop: clear".into(), ButtonAction::ClearAbLoop));
+        }
+        all.push((
+            "QOL".into(),
+            format!(
+                "Sleep Timer: cycle ({})",
+                self.sleep_timer.badge().unwrap_or_else(|| "off".into())
+            ),
+            ButtonAction::CycleSleepTimer,
+        ));
+        all.push(("QOL".into(), "Sleep Timer: End of current track".into(), ButtonAction::SetSleepEndOfTrack));
+        all.push(("QOL".into(), "Sleep Timer: 15 minutes".into(), ButtonAction::SetSleepMinutes(15)));
+        all.push(("QOL".into(), "Sleep Timer: 30 minutes".into(), ButtonAction::SetSleepMinutes(30)));
+        all.push(("QOL".into(), "Sleep Timer: 60 minutes".into(), ButtonAction::SetSleepMinutes(60)));
+        all.push(("QOL".into(), "Sleep Timer: Off".into(), ButtonAction::SetSleepMinutes(0)));
+        all.push((
+            "QOL".into(),
+            format!("Sort Library: cycle (now {})", self.lib.sort_order.label()),
+            ButtonAction::CycleSort,
+        ));
+        all.push(("QOL".into(), "Filter Library Tracks".into(), ButtonAction::StartLibraryFilter));
+        if !self.library_filter.is_empty() {
+            all.push(("QOL".into(), "Clear Library Filter".into(), ButtonAction::ClearLibraryFilter));
+        }
+        all.push(("QOL".into(), "Jump to Currently Playing Track".into(), ButtonAction::JumpToPlaying));
+        all.push((
+            "QOL".into(),
+            if self.muted_volume.is_some() {
+                "Unmute Audio".into()
+            } else {
+                "Mute Audio".into()
+            },
+            ButtonAction::ToggleMute,
+        ));
+        all.push(("QOL".into(), "Keybinds & Shortcuts Cheat Sheet".into(), ButtonAction::ToggleHelp));
+        all.push(("QOL".into(), "Clear Up Next Queue".into(), ButtonAction::ClearQueue));
+
+        // 4. Views & Modes
+        all.push(("VIEW".into(), "Open EQ & Visualizer Studio".into(), ButtonAction::OpenVisualizer));
+        all.push(("VIEW".into(), "Open Cinema Kinetic Lyrics".into(), ButtonAction::OpenCinema));
+        for mode in visualizer::VizMode::ALL {
+            all.push((
+                "VIZ".into(),
+                format!("Visualizer Mode: {}", mode.label()),
+                ButtonAction::VizMode(mode),
+            ));
+        }
+        for style in cinema::CinemaStyle::ALL {
+            all.push((
+                "CINE".into(),
+                format!("Cinema Camera: {}", style.label()),
+                ButtonAction::CinemaStyle(style),
+            ));
+        }
+
+        // 5. Color Themes
+        for preset in theme::ThemePreset::ALL {
+            let mark = if self.lib.theme_preset == preset { " *" } else { "" };
+            all.push((
+                "THEME".into(),
+                format!("Theme: {}{mark}", preset.label()),
+                ButtonAction::ThemePreset(preset),
+            ));
+        }
+
+        // 6. Visual Effects & Presets
+        for preset in [
+            effects::EffectPreset::Minimal,
+            effects::EffectPreset::Studio,
+            effects::EffectPreset::Cinema,
+            effects::EffectPreset::MonoConsole,
+        ] {
+            all.push((
+                "FX".into(),
+                format!("Visual Preset: {}", preset.label()),
+                ButtonAction::EffectPreset(preset),
+            ));
+        }
+        for id in effects::EffectId::ALL {
+            let state = if self.lib.effects.get(id) { "ON" } else { "OFF" };
+            all.push((
+                "FX".into(),
+                format!("Effect: {} [{state}]", id.name()),
+                ButtonAction::ToggleEffect(id),
+            ));
+        }
+
+        // 7. EQ Presets
+        for (idx, p) in eq::PRESETS.iter().enumerate() {
+            all.push(("EQ".into(), format!("EQ Preset: {}", p.name), ButtonAction::EqPreset(idx)));
+        }
+
+        let query = self.input_buf.trim();
+        if query.is_empty() {
+            return all;
+        }
+        let mut scored: Vec<(i32, (String, String, ButtonAction))> = all
+            .into_iter()
+            .filter_map(|item| {
+                let hay = format!("{} {}", item.0, item.1);
+                qol::fuzzy_score(&hay, query).map(|s| (s, item))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.into_iter().map(|(_, item)| item).collect()
+    }
+
     fn set_viz_mode(&mut self, mode: visualizer::VizMode) {
         self.edit(|lib| {
             lib.viz_mode = mode;
@@ -1770,6 +2217,68 @@ impl App {
             self.focus = Focus::Main;
             self.input_mode = InputMode::Normal;
         }
+    }
+
+    fn open_cinema_view(&mut self) {
+        if matches!(self.view, View::Cinema) {
+            self.view = View::AllTracks;
+            self.focus = Focus::Main;
+            self.input_mode = InputMode::Normal;
+            self.rebuild_track_list();
+        } else {
+            self.view = View::Cinema;
+            self.focus = Focus::Main;
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    fn set_cinema_style(&mut self, style: cinema::CinemaStyle) {
+        self.cinema.style = style;
+        self.cinema.auto_vibe_name = format!("Mode: {}", style.label());
+        self.edit(|lib| lib.cinema_style = style);
+        self.set_notice(format!("Cinema camera: {}", style.label()));
+    }
+
+    fn refresh_effective_theme(&mut self) {
+        self.theme = effects::effective_theme(self.base_theme, self.cover_accent, &self.lib.effects);
+    }
+
+    fn refresh_cover_accent(&mut self, fname: Option<&str>) {
+        let target = fname
+            .map(str::to_string)
+            .or_else(|| self.player.current_file.clone());
+        if self.cover_accent_file == target && (target.is_none() || self.cover_accent.is_some()) {
+            self.refresh_effective_theme();
+            return;
+        }
+        self.cover_accent_file = target.clone();
+        self.cover_accent = target
+            .as_deref()
+            .and_then(|f| self.lib.entries.get(f))
+            .and_then(|e| e.cover.as_deref())
+            .map(|c| self.dir.join(c))
+            .and_then(|p| effects::extract_cover_accent(&p));
+        self.refresh_effective_theme();
+    }
+
+    fn toggle_effect(&mut self, id: effects::EffectId) {
+        let on = self.edit(|lib| lib.effects.toggle(id));
+        if id == effects::EffectId::AlbumTint {
+            self.refresh_cover_accent(None);
+        } else {
+            self.refresh_effective_theme();
+        }
+        self.set_notice(format!(
+            "{}: {}",
+            id.name(),
+            if on { "ON" } else { "OFF" }
+        ));
+    }
+
+    fn apply_effect_preset(&mut self, preset: effects::EffectPreset) {
+        self.edit(|lib| lib.effects.apply_preset(preset));
+        self.refresh_cover_accent(None);
+        self.set_notice(format!("Effects preset: {}", preset.label()));
     }
 
     fn scroll_lyrics(&mut self, delta: isize) {
@@ -1836,18 +2345,39 @@ impl App {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f64();
         self.last_frame = now;
-        if self.theme_checked.elapsed() > Duration::from_secs(2) {
+        if self.lib.theme_preset == theme::ThemePreset::Auto
+            && self.theme_checked.elapsed() > Duration::from_secs(2)
+        {
             self.theme_checked = now;
             let stamp = theme::Theme::stamp();
             if stamp != self.theme_stamp {
                 self.theme_stamp = stamp;
-                self.theme = theme::Theme::load();
+                self.base_theme = theme::Theme::load();
+                self.refresh_effective_theme();
             }
         }
-        if self.pb.active && !self.pb.paused {
+        let is_playing = self.pb.active && !self.pb.paused;
+        if is_playing {
             self.smooth_pos += dt * self.lib.tune.speed;
             if self.pb.dur > 0.0 {
                 self.smooth_pos = self.smooth_pos.min(self.pb.dur);
+            }
+            if let Some(a) = self.ab_loop.should_jump(self.smooth_pos) {
+                self.player.seek_abs(a);
+                self.smooth_pos = a;
+            }
+        }
+        match self.sleep_timer.tick(is_playing, self.player.volume) {
+            qol::SleepAction::None => {}
+            qol::SleepAction::SetFadeVolume(v) => {
+                self.player.set_volume(v);
+            }
+            qol::SleepAction::PauseAndRestore(restore) => {
+                self.player.set_pause(true);
+                if let Some(v) = restore {
+                    self.player.set_volume(v);
+                }
+                self.set_notice("Sleep timer finished — playback paused");
             }
         }
         self.viz.tick(
@@ -1856,16 +2386,45 @@ impl App {
             self.pb.active && !self.pb.paused,
             &self.lib.eq,
         );
+        if matches!(self.view, View::Cinema) {
+            let key = self
+                .lrc_file
+                .as_deref()
+                .or(self.player.current_file.as_deref())
+                .unwrap_or("none");
+            let title = self
+                .current_track_entry()
+                .map(|e| e.title.clone())
+                .unwrap_or_default();
+            if let Some(needed) = self.cinema.ensure_scene(key, &title, &self.lrc_lines) {
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    for (m, v) in needed {
+                        if let Some((_, bg)) = mood::fetch_mood_backdrop(m, v) {
+                            let _ = tx.send(WorkerMsg::MoodBackdropReady(m, v, bg));
+                        }
+                    }
+                });
+            }
+            let lyric_pos = self.lyric_position();
+            self.cinema.tick(
+                dt as f32,
+                lyric_pos,
+                self.viz.bass,
+                self.pb.active && !self.pb.paused,
+                &self.lrc_lines,
+            );
+        }
 
-        if self.last_pb_poll.elapsed() < Duration::from_millis(50) {
+        if self.last_pb_poll.elapsed() < Duration::from_millis(110) {
             return;
         }
         self.last_pb_poll = now;
         self.pb = self.player.poll_state();
-        if !self.pb.active || self.pb.paused || (self.smooth_pos - self.pb.pos).abs() > 0.06 {
+        if !self.pb.active || self.pb.paused || (self.smooth_pos - self.pb.pos).abs() > 0.045 {
             self.smooth_pos = self.pb.pos;
         } else {
-            self.smooth_pos = self.smooth_pos * 0.50 + self.pb.pos * 0.50;
+            self.smooth_pos = self.smooth_pos * 0.25 + self.pb.pos * 0.75;
         }
         if let Some(cur) = self.player.current_file.clone() {
             if self.pb.dur > 1.0 {
@@ -1892,7 +2451,15 @@ impl App {
         let settled = self.seen_active || self.loaded_at.elapsed() > Duration::from_secs(3);
         if self.was_playing_file && self.pb.idle && settled {
             self.was_playing_file = false;
-            self.play_next(true);
+            if self.sleep_timer.mode == qol::SleepMode::EndOfTrack {
+                let restore = self.sleep_timer.cancel();
+                if let Some(v) = restore {
+                    self.player.set_volume(v);
+                }
+                self.set_notice("Sleep timer: stopped at end of track");
+            } else {
+                self.play_next(true);
+            }
         }
     }
 
@@ -2047,18 +2614,41 @@ impl App {
                     self.set_notice(format!("Import failed: {e}"));
                 }
                 WorkerMsg::LyricsAligned(fname, lines) => {
+                    let cur_aligned = self.lrc_lines.iter().any(|l| l.aligned);
+                    let new_aligned = lines.iter().any(|l| l.aligned);
                     if self.lrc_file.as_deref() == Some(fname.as_str())
-                        && !self.lrc_lines.iter().any(|l| l.aligned)
+                        && (!cur_aligned || new_aligned)
                     {
                         self.lrc_lines = lines;
                         self.apply_censor();
                     }
+                }
+                WorkerMsg::SyncSetupDone(Ok(())) => {
+                    self.busy = false;
+                    self.set_notice("Whisper word-level sync installed! Aligning current song...");
+                    if let Some(cur) = self.player.current_file.clone() {
+                        if sync::needs_alignment(&self.dir, &cur) {
+                            self.aligner.request(&cur);
+                        }
+                    }
+                }
+                WorkerMsg::SyncSetupDone(Err(e)) => {
+                    self.busy = false;
+                    self.set_notice(format!("Whisper sync setup failed: {e}"));
                 }
                 WorkerMsg::SpectrumReady(fname, spec) => {
                     if self.player.current_file.as_deref() == Some(fname.as_str())
                         || self.viz.spectrum_file.as_deref() == Some(fname.as_str())
                     {
                         self.viz.spectrum = spec;
+                    }
+                }
+                WorkerMsg::MoodBackdropReady(m, v, bg) => {
+                    self.cinema.mood_backdrops.insert((m, v), bg);
+                }
+                WorkerMsg::CoverBackdropReady(fname, bg) => {
+                    if self.player.current_file.as_deref() == Some(fname.as_str()) {
+                        self.cinema.cover_backdrop = Some(bg);
                     }
                 }
                 WorkerMsg::SpotifyLoginDone(Ok(sess)) => {
@@ -2632,11 +3222,11 @@ impl App {
             ButtonAction::Like => self.toggle_like(),
             ButtonAction::VolDown => {
                 let v = self.player.volume - 5;
-                self.player.set_volume(v);
+                self.set_volume_saved(v);
             }
             ButtonAction::VolUp => {
                 let v = self.player.volume + 5;
-                self.player.set_volume(v);
+                self.set_volume_saved(v);
             }
             ButtonAction::Import => {
                 if !self.busy {
@@ -2722,6 +3312,11 @@ impl App {
             ButtonAction::ClosePopup => {
                 self.genius_popup = None;
                 self.show_downloads_menu = false;
+                self.show_help = false;
+                if matches!(self.input_mode, InputMode::CommandPalette) {
+                    self.input_mode = InputMode::Normal;
+                    self.input_buf.clear();
+                }
             }
             ButtonAction::ToggleLikeArtist => self.toggle_like_current_artist(),
             ButtonAction::ToggleCensor => self.toggle_censor(),
@@ -2731,6 +3326,18 @@ impl App {
             ButtonAction::ToggleTuneLink => self.change_tune(tempo::Tune::toggle_link),
             ButtonAction::ResetTune => self.change_tune(tempo::Tune::reset),
             ButtonAction::OpenVisualizer => self.open_visualizer_view(),
+            ButtonAction::OpenCinema => self.open_cinema_view(),
+            ButtonAction::CinemaStyle(style) => self.set_cinema_style(style),
+            ButtonAction::CycleCinemaStyle => {
+                let next = self.cinema.style.next();
+                self.set_cinema_style(next);
+            }
+            ButtonAction::ToggleCinemaHud => {
+                self.cinema.show_hud = !self.cinema.show_hud;
+            }
+            ButtonAction::ToggleEditBackdrops => {
+                self.toggle_effect(effects::EffectId::EditBackdrops);
+            }
             ButtonAction::VizMode(mode) => self.set_viz_mode(mode),
             ButtonAction::CycleVizMode => {
                 let next = self.lib.viz_mode.next();
@@ -2742,6 +3349,21 @@ impl App {
                 eq.reset();
                 eq.enabled = true;
             }),
+            ButtonAction::SettingsTab(tab) => {
+                self.settings_tab = tab;
+                self.focus = Focus::Main;
+            }
+            ButtonAction::EffectPreset(preset) => self.apply_effect_preset(preset),
+            ButtonAction::SetupWhisperSync => {
+                if !self.busy && !sync::available() {
+                    self.busy = true;
+                    self.set_notice("Installing Whisper forced-alignment venv (faster-whisper)...");
+                    let tx = self.tx.clone();
+                    thread::spawn(move || {
+                        let _ = tx.send(WorkerMsg::SyncSetupDone(sync::setup()));
+                    });
+                }
+            }
             ButtonAction::ArtistImportAll => self.start_artist_import_all(),
             ButtonAction::ArtistTab(tab) => {
                 self.artist_tab = tab;
@@ -2779,6 +3401,136 @@ impl App {
                 }
             }
             ButtonAction::OpenCurrentArtist => self.open_selected_or_playing_artist(),
+            ButtonAction::CycleReverb => {
+                let next = self.lib.dsp.reverb.next();
+                self.change_dsp(|d| d.reverb = next, format!("Reverb: {}", next.label()));
+            }
+            ButtonAction::Toggle8D => {
+                let next = !self.lib.dsp.spatial_8d;
+                self.change_dsp(
+                    |d| d.spatial_8d = next,
+                    format!("8D Spatial Audio: {}", if next { "ON" } else { "OFF" }),
+                );
+            }
+            ButtonAction::CycleStereo => {
+                let next = self.lib.dsp.stereo.next();
+                self.change_dsp(|d| d.stereo = next, format!("Stereo: {}", next.label()));
+            }
+            ButtonAction::CycleToneFilter => {
+                let next = self.lib.dsp.tone.next();
+                self.change_dsp(|d| d.tone = next, format!("Tone Filter: {}", next.label()));
+            }
+            ButtonAction::ToggleVocalCut => {
+                let next = !self.lib.dsp.vocal_cut;
+                self.change_dsp(
+                    |d| d.vocal_cut = next,
+                    format!("Karaoke Vocal Cut: {}", if next { "ON" } else { "OFF" }),
+                );
+            }
+            ButtonAction::ToggleNormalize => {
+                let next = !self.lib.dsp.normalize;
+                self.change_dsp(
+                    |d| d.normalize = next,
+                    format!("Loudness Normalizer: {}", if next { "ON" } else { "OFF" }),
+                );
+            }
+            ButtonAction::DspReset => {
+                self.change_dsp(|d| d.reset(), "Audio DSP effects reset");
+            }
+            ButtonAction::AudioVibe(vibe) => self.apply_audio_vibe(vibe),
+            ButtonAction::ThemePreset(preset) => self.set_theme_preset(preset),
+            ButtonAction::CycleTheme => {
+                let next = self.lib.theme_preset.next();
+                self.set_theme_preset(next);
+            }
+            ButtonAction::ToggleEffect(id) => self.toggle_effect(id),
+            ButtonAction::ToggleMute => self.toggle_mute(),
+            ButtonAction::CycleSort => {
+                let next = self.edit(|lib| {
+                    lib.sort_order = lib.sort_order.next();
+                    lib.sort_order
+                });
+                self.rebuild_track_list();
+                self.set_notice(format!("Library sort: {}", next.label()));
+            }
+            ButtonAction::StartLibraryFilter => {
+                if !matches!(
+                    self.view,
+                    View::AllTracks | View::Liked | View::Queue | View::Playlist(_)
+                ) {
+                    self.view = View::AllTracks;
+                    self.sidebar_state.select(Some(0));
+                }
+                self.focus = Focus::Main;
+                self.input_mode = InputMode::LibraryFilter;
+                self.rebuild_track_list();
+            }
+            ButtonAction::ClearLibraryFilter => {
+                self.library_filter.clear();
+                if matches!(self.input_mode, InputMode::LibraryFilter) {
+                    self.input_mode = InputMode::Normal;
+                }
+                self.rebuild_track_list();
+                self.set_notice("Library filter cleared");
+            }
+            ButtonAction::StepAbLoop => {
+                if self.pb.active {
+                    let msg = self.ab_loop.step(self.smooth_pos);
+                    self.set_notice(msg);
+                } else {
+                    self.set_notice("Play a track first to set an A-B loop");
+                }
+            }
+            ButtonAction::ClearAbLoop => {
+                self.ab_loop.clear();
+                self.set_notice("A-B Loop: cleared");
+            }
+            ButtonAction::CycleSleepTimer => {
+                let (label, restore) = self.sleep_timer.cycle();
+                if let Some(v) = restore {
+                    self.player.set_volume(v);
+                }
+                self.set_notice(label);
+            }
+            ButtonAction::SetSleepMinutes(mins) => {
+                if let Some(v) = self.sleep_timer.saved_volume.take() {
+                    self.player.set_volume(v);
+                }
+                self.sleep_timer.set_minutes(mins);
+                self.set_notice(if mins == 0 {
+                    "Sleep timer: off".into()
+                } else {
+                    format!("Sleep timer: {mins} min")
+                });
+            }
+            ButtonAction::SetSleepEndOfTrack => {
+                if let Some(v) = self.sleep_timer.saved_volume.take() {
+                    self.player.set_volume(v);
+                }
+                self.sleep_timer.set_end_of_track();
+                self.set_notice("Sleep timer: end of track");
+            }
+            ButtonAction::JumpToPlaying => self.jump_to_playing(),
+            ButtonAction::OpenCommandPalette => self.open_command_palette(),
+            ButtonAction::ToggleHelp => {
+                self.show_help = !self.show_help;
+                if self.show_help {
+                    self.show_downloads_menu = false;
+                    self.genius_popup = None;
+                }
+            }
+            ButtonAction::ClearQueue => {
+                let n = self.queue.len();
+                self.queue.clear();
+                if matches!(self.view, View::Queue) {
+                    self.rebuild_track_list();
+                }
+                self.set_notice(if n > 0 {
+                    format!("Cleared {n} queued tracks")
+                } else {
+                    "Up Next queue is already empty".into()
+                });
+            }
         }
     }
 
@@ -2815,7 +3567,7 @@ impl App {
                 }
                 if rect_contains(self.hits.controls_bar, col, row) {
                     let v = self.player.volume + 5;
-                    self.player.set_volume(v);
+                    self.set_volume_saved(v);
                 } else if rect_contains(self.hits.lyrics_area, col, row) {
                     self.scroll_lyrics(-2);
                 } else {
@@ -2833,7 +3585,7 @@ impl App {
                 }
                 if rect_contains(self.hits.controls_bar, col, row) {
                     let v = self.player.volume - 5;
-                    self.player.set_volume(v);
+                    self.set_volume_saved(v);
                 } else if rect_contains(self.hits.lyrics_area, col, row) {
                     self.scroll_lyrics(2);
                 } else {
@@ -2841,6 +3593,37 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                // 0. Floating Help modal or Command Palette captures clicks first
+                if self.show_help {
+                    if !rect_contains(self.hits.popup_rect, col, row) {
+                        self.show_help = false;
+                        return;
+                    }
+                    let buttons = self.hits.buttons.clone();
+                    for (r, act) in buttons {
+                        if matches!(act, ButtonAction::ClosePopup) && rect_contains(r, col, row) {
+                            self.show_help = false;
+                            return;
+                        }
+                    }
+                    return;
+                }
+                if matches!(self.input_mode, InputMode::CommandPalette) {
+                    let buttons = self.hits.buttons.clone();
+                    for (r, act) in buttons {
+                        if rect_contains(r, col, row) {
+                            self.input_mode = InputMode::Normal;
+                            self.input_buf.clear();
+                            self.trigger_button(act);
+                            return;
+                        }
+                    }
+                    if !rect_contains(self.hits.modal, col, row) {
+                        self.input_mode = InputMode::Normal;
+                        self.input_buf.clear();
+                    }
+                    return;
+                }
                 // 1. Floating Genius popup captures clicks first
                 if self.genius_popup.is_some() {
                     let buttons = self.hits.buttons.clone();
@@ -3004,11 +3787,19 @@ impl App {
                     return;
                 }
 
-                // Click Settings Spotify collections / tracks list
+                // Click Settings list (Effects toggles OR Spotify collections / tracks)
                 if matches!(self.view, View::Settings) && rect_contains(self.hits.settings_list, col, row) {
                     let sl = self.hits.settings_list;
                     let rel_y = row.saturating_sub(sl.y + 1) as usize;
                     self.focus = Focus::Main;
+                    if self.settings_tab == SettingsTab::Effects {
+                        let idx = self.effects_state.offset() + rel_y / 2;
+                        if let Some(&id) = effects::EffectId::ALL.get(idx) {
+                            self.effects_state.select(Some(idx));
+                            self.toggle_effect(id);
+                        }
+                        return;
+                    }
                     if self.spotify_open_col.is_some() {
                         let idx = self.spotify_track_state.offset() + rel_y;
                         if idx < self.spotify_tracks.len() {
@@ -3234,7 +4025,12 @@ impl App {
                         }
                     }
                     View::Settings => {
-                        if self.spotify_open_col.is_some() {
+                        if self.settings_tab == SettingsTab::Effects {
+                            let n = effects::EffectId::ALL.len() as isize;
+                            let cur = self.effects_state.selected().unwrap_or(0) as isize;
+                            self.effects_state
+                                .select(Some((cur + delta).rem_euclid(n) as usize));
+                        } else if self.spotify_open_col.is_some() {
                             if !self.spotify_tracks.is_empty() {
                                 let n = self.spotify_tracks.len() as isize;
                                 let cur = self.spotify_track_state.selected().unwrap_or(0) as isize;
@@ -3355,48 +4151,135 @@ fn tune_key(c: char) -> Option<ButtonAction> {
     })
 }
 
+#[cfg(windows)]
+struct HighResTimer;
+
+#[cfg(windows)]
+impl HighResTimer {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
 fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
+    use std::io::Write as _;
+
+    #[cfg(windows)]
+    let _high_res_timer = HighResTimer::acquire();
+
     enable_raw_mode()?;
-    let mut stdout = io::stdout();
+    let mut stdout = io::BufWriter::with_capacity(256 * 1024, io::stdout());
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(env_max_mb);
     app.art = Art::detect(app.theme.bg);
 
-    loop {
+    'tui: loop {
         app.poll_worker();
         app.tick_playback();
 
+        // Atomic synchronized frame write (DEC Mode 2026) into a 256 KB BufWriter:
+        // eliminates ConPTY tearing and cuts per-frame stdout syscalls by ~100x.
+        let _ = terminal.backend_mut().write_all(b"\x1b[?2026h");
         terminal.draw(|f| ui::draw(f, &mut app))?;
         app.art.present(terminal.backend_mut())?;
+        let _ = terminal.backend_mut().write_all(b"\x1b[?2026l");
+        let _ = terminal.backend_mut().flush();
+        let last_draw = Instant::now();
 
-        let poll_ms = if app.pb.active && !app.pb.paused { 16 } else { 45 };
-        if event::poll(Duration::from_millis(poll_ms))? {
+        let frame_budget = if app.pb.active && !app.pb.paused {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(45)
+        };
+
+        // Drain queued input events without triggering 500 fps mouse-move redraw storms.
+        loop {
+            let remaining = frame_budget.saturating_sub(last_draw.elapsed());
+            if remaining.is_zero() || !event::poll(remaining)? {
+                break;
+            }
             match event::read()? {
-                Event::Mouse(me) => app.handle_mouse(me.kind, me.column, me.row),
+                Event::Mouse(me) => {
+                    let is_move = matches!(me.kind, crossterm::event::MouseEventKind::Moved);
+                    app.handle_mouse(me.kind, me.column, me.row);
+                    if !is_move {
+                        break;
+                    }
+                }
+                Event::Resize(_, _) => break,
                 Event::Key(key) => {
                     if key.kind != KeyEventKind::Press {
                         continue;
                     }
                     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                        break 'tui;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('k'))
+                    {
+                        if matches!(app.input_mode, InputMode::CommandPalette) {
+                            app.input_mode = InputMode::Normal;
+                            app.input_buf.clear();
+                        } else {
+                            app.open_command_palette();
+                        }
+                        break;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('f') {
+                        app.trigger_button(ButtonAction::StartLibraryFilter);
+                        break;
+                    }
+                    if key.code == KeyCode::F(1) {
+                        app.trigger_button(ButtonAction::ToggleHelp);
+                        break;
+                    }
+                    if app.show_help {
+                        if matches!(
+                            key.code,
+                            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('H') | KeyCode::Enter
+                        ) {
+                            app.show_help = false;
+                        }
                         break;
                     }
                     // Dismiss Genius popup or Downloads dropdown cleanly on Esc
                     if key.code == KeyCode::Esc {
                         if app.genius_popup.is_some() {
                             app.genius_popup = None;
-                            continue;
+                            break;
                         }
                         if app.show_downloads_menu {
                             app.show_downloads_menu = false;
-                            continue;
+                            break;
                         }
                     }
                     if app.genius_popup.is_some() && matches!(key.code, KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('?')) {
                         app.genius_popup = None;
-                        continue;
+                        break;
                     }
                     match &app.input_mode {
                         InputMode::Search => match key.code {
@@ -3559,13 +4442,117 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                 _ => {}
                             }
                         }
+                        InputMode::LibraryFilter => match key.code {
+                            KeyCode::Esc => {
+                                app.library_filter.clear();
+                                app.input_mode = InputMode::Normal;
+                                app.rebuild_track_list();
+                            }
+                            KeyCode::Enter => {
+                                app.input_mode = InputMode::Normal;
+                                if let Some(fname) = app.selected_track() {
+                                    app.play_filename(&fname, true);
+                                }
+                            }
+                            KeyCode::Down => app.move_cursor(1),
+                            KeyCode::Up => app.move_cursor(-1),
+                            KeyCode::Backspace => {
+                                app.library_filter.pop();
+                                app.rebuild_track_list();
+                            }
+                            KeyCode::Char(c) => {
+                                app.library_filter.push(c);
+                                app.rebuild_track_list();
+                            }
+                            _ => {}
+                        },
+                        InputMode::CommandPalette => match key.code {
+                            KeyCode::Esc => {
+                                app.input_buf.clear();
+                                app.input_mode = InputMode::Normal;
+                            }
+                            KeyCode::Down | KeyCode::Tab => {
+                                let len = app.palette_entries().len();
+                                if len > 0 {
+                                    let cur = app.palette_state.selected().unwrap_or(0);
+                                    app.palette_state.select(Some((cur + 1) % len));
+                                }
+                            }
+                            KeyCode::Up | KeyCode::BackTab => {
+                                let len = app.palette_entries().len();
+                                if len > 0 {
+                                    let cur = app.palette_state.selected().unwrap_or(0);
+                                    app.palette_state.select(Some((cur + len - 1) % len));
+                                }
+                            }
+                            KeyCode::Enter => {
+                                let entries = app.palette_entries();
+                                let sel = app
+                                    .palette_state
+                                    .selected()
+                                    .unwrap_or(0)
+                                    .min(entries.len().saturating_sub(1));
+                                let chosen = entries.get(sel).map(|(_, _, act)| *act);
+                                app.input_buf.clear();
+                                app.input_mode = InputMode::Normal;
+                                if let Some(act) = chosen {
+                                    app.trigger_button(act);
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                app.input_buf.pop();
+                                app.palette_state.select(Some(0));
+                            }
+                            KeyCode::Char(c) => {
+                                app.input_buf.push(c);
+                                app.palette_state.select(Some(0));
+                            }
+                            _ => {}
+                        },
                         InputMode::Normal => match key.code {
-                            KeyCode::Char('q') => break,
+                            KeyCode::Char('q') => break 'tui,
+                            KeyCode::Char(':') => app.open_command_palette(),
+                            KeyCode::Char('F') => app.trigger_button(ButtonAction::StartLibraryFilter),
+                            KeyCode::Char('M') => app.trigger_button(ButtonAction::ToggleMute),
+                            KeyCode::Char('T') => app.trigger_button(ButtonAction::CycleSleepTimer),
+                            KeyCode::Char('g') => app.trigger_button(ButtonAction::StepAbLoop),
+                            KeyCode::Char('G') => app.trigger_button(ButtonAction::ClearAbLoop),
+                            KeyCode::Char('J') => app.trigger_button(ButtonAction::JumpToPlaying),
+                            KeyCode::Char('H') if !matches!(app.view, View::Cinema) => {
+                                app.trigger_button(ButtonAction::ToggleHelp);
+                            }
+                            KeyCode::Char('o') if !matches!(app.view, View::Settings) => {
+                                app.trigger_button(ButtonAction::CycleSort);
+                            }
+                            KeyCode::Char('W') => {
+                                if let Some(fname) = app.selected_track() {
+                                    app.queue.push_front(fname.clone());
+                                    let t = app
+                                        .lib
+                                        .entries
+                                        .get(&fname)
+                                        .map(|e| e.title.clone())
+                                        .unwrap_or(fname);
+                                    if matches!(app.view, View::Queue) {
+                                        app.rebuild_track_list();
+                                    }
+                                    app.set_notice(format!("Play next: {t}"));
+                                }
+                            }
+                            KeyCode::Char('C') if matches!(app.view, View::Queue) => {
+                                app.trigger_button(ButtonAction::ClearQueue);
+                            }
                             KeyCode::Tab => {
                                 app.focus = match app.focus {
                                     Focus::Sidebar => Focus::Main,
                                     Focus::Main => Focus::Sidebar,
                                 };
+                            }
+                            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) && matches!(app.view, View::Queue) => {
+                                app.reorder_queue_selected(1);
+                            }
+                            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) && matches!(app.view, View::Queue) => {
+                                app.reorder_queue_selected(-1);
                             }
                             KeyCode::Down | KeyCode::Char('j') => {
                                 if matches!(app.view, View::Visualizer) && app.focus == Focus::Main {
@@ -3588,6 +4575,8 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             KeyCode::Right => {
                                 if matches!(app.view, View::Visualizer) && app.focus == Focus::Main {
                                     app.eq_band = (app.eq_band + 1) % eq::BANDS;
+                                } else if key.modifiers.contains(KeyModifiers::SHIFT) {
+                                    app.player.seek_rel(15.0);
                                 } else {
                                     app.player.seek_rel(5.0);
                                 }
@@ -3595,6 +4584,8 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             KeyCode::Left => {
                                 if matches!(app.view, View::Visualizer) && app.focus == Focus::Main {
                                     app.eq_band = (app.eq_band + eq::BANDS - 1) % eq::BANDS;
+                                } else if key.modifiers.contains(KeyModifiers::SHIFT) {
+                                    app.player.seek_rel(-15.0);
                                 } else {
                                     app.player.seek_rel(-5.0);
                                 }
@@ -3605,6 +4596,18 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             }
                             KeyCode::Char('V') | KeyCode::Char('E') => {
                                 app.trigger_button(ButtonAction::OpenVisualizer);
+                            }
+                            KeyCode::Char('K') => {
+                                app.trigger_button(ButtonAction::OpenCinema);
+                            }
+                            KeyCode::Char('c') if matches!(app.view, View::Cinema) => {
+                                app.trigger_button(ButtonAction::CycleCinemaStyle);
+                            }
+                            KeyCode::Char('h') if matches!(app.view, View::Cinema) => {
+                                app.trigger_button(ButtonAction::ToggleCinemaHud);
+                            }
+                            KeyCode::Char('i') if matches!(app.view, View::Cinema) => {
+                                app.trigger_button(ButtonAction::ToggleEditBackdrops);
                             }
                             KeyCode::Char('v') if !matches!(app.view, View::Settings) => {
                                 app.trigger_button(ButtonAction::CycleVizMode);
@@ -3622,6 +4625,24 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             }
                             KeyCode::Char('x') if matches!(app.view, View::Visualizer) => {
                                 app.trigger_button(ButtonAction::EqReset);
+                            }
+                            KeyCode::Char('d') if matches!(app.view, View::Visualizer) => {
+                                app.trigger_button(ButtonAction::CycleReverb);
+                            }
+                            KeyCode::Char('8') if matches!(app.view, View::Visualizer) => {
+                                app.trigger_button(ButtonAction::Toggle8D);
+                            }
+                            KeyCode::Char('w') if matches!(app.view, View::Visualizer) => {
+                                app.trigger_button(ButtonAction::CycleStereo);
+                            }
+                            KeyCode::Char('f') if matches!(app.view, View::Visualizer) => {
+                                app.trigger_button(ButtonAction::CycleToneFilter);
+                            }
+                            KeyCode::Char('c') if matches!(app.view, View::Visualizer) => {
+                                app.trigger_button(ButtonAction::ToggleVocalCut);
+                            }
+                            KeyCode::Char('u') if matches!(app.view, View::Visualizer) => {
+                                app.trigger_button(ButtonAction::ToggleNormalize);
                             }
                             KeyCode::Char('n') => app.trigger_button(ButtonAction::Next),
                             KeyCode::Char('b') => app.trigger_button(ButtonAction::Prev),
@@ -3685,11 +4706,20 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             KeyCode::Char('5') if matches!(app.view, View::Search) => {
                                 app.trigger_button(ButtonAction::SearchTab(SearchTab::Singles));
                             }
-                            KeyCode::Char('x') if matches!(app.view, View::Settings) => {
+                            KeyCode::Char('1') if matches!(app.view, View::Settings) => {
+                                app.trigger_button(ButtonAction::SettingsTab(SettingsTab::General));
+                            }
+                            KeyCode::Char('2') if matches!(app.view, View::Settings) => {
+                                app.trigger_button(ButtonAction::SettingsTab(SettingsTab::Effects));
+                            }
+                            KeyCode::Char('x') if matches!(app.view, View::Settings) && app.settings_tab == SettingsTab::General => {
                                 app.trigger_button(ButtonAction::ToggleCensor);
                             }
-                            KeyCode::Char('v') if matches!(app.view, View::Settings) => {
+                            KeyCode::Char('v') if matches!(app.view, View::Settings) && app.settings_tab == SettingsTab::General => {
                                 app.trigger_button(ButtonAction::CensorStyle);
+                            }
+                            KeyCode::Char('v') if matches!(app.view, View::Settings) && app.settings_tab == SettingsTab::Effects => {
+                                app.trigger_button(ButtonAction::CycleVizMode);
                             }
                             KeyCode::Char('p') if matches!(app.view, View::Settings) => {
                                 app.trigger_button(ButtonAction::SpotifyAddUrl);
@@ -3735,13 +4765,23 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                 app.start_spotify_import_all();
                             }
                             KeyCode::Esc | KeyCode::Backspace => {
-                                if matches!(app.view, View::Album) {
+                                if !app.library_filter.is_empty()
+                                    && matches!(
+                                        app.view,
+                                        View::AllTracks | View::Liked | View::Queue | View::Playlist(_)
+                                    )
+                                {
+                                    app.trigger_button(ButtonAction::ClearLibraryFilter);
+                                } else if matches!(app.view, View::Album) {
                                     app.trigger_button(ButtonAction::AlbumBack);
                                 } else if matches!(app.view, View::Settings) && app.spotify_open_col.is_some() {
                                     app.spotify_open_col = None;
                                     app.spotify_tracks.clear();
                                     app.status = "Back to Settings.".into();
-                                } else if matches!(app.view, View::Artist | View::Visualizer | View::Settings) {
+                                } else if matches!(
+                                    app.view,
+                                    View::Artist | View::Visualizer | View::Cinema | View::Settings
+                                ) {
                                     app.trigger_button(ButtonAction::Home);
                                 }
                             }
@@ -3780,7 +4820,13 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                         }
                                     }
                                 } else if matches!(app.view, View::Settings) {
-                                    if app.spotify_open_col.is_some() {
+                                    if app.settings_tab == SettingsTab::Effects {
+                                        if let Some(i) = app.effects_state.selected() {
+                                            if let Some(&id) = effects::EffectId::ALL.get(i) {
+                                                app.toggle_effect(id);
+                                            }
+                                        }
+                                    } else if app.spotify_open_col.is_some() {
                                         if let Some(i) = app.spotify_track_state.selected() {
                                             app.start_spotify_download_track(i, true);
                                         }
@@ -3840,7 +4886,9 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                         app.start_album_download_track(i, false);
                                     }
                                 } else if matches!(app.view, View::Settings) {
-                                    if app.spotify_open_col.is_some() {
+                                    if app.settings_tab == SettingsTab::Effects {
+                                        // No-op on `d` in Effects tab
+                                    } else if app.spotify_open_col.is_some() {
                                         if let Some(i) = app.spotify_track_state.selected() {
                                             app.start_spotify_download_track(i, false);
                                         }
@@ -3897,6 +4945,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             _ => {}
                         },
                     }
+                    break;
                 }
                 _ => {}
             }
@@ -3911,6 +4960,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
         DisableMouseCapture
     )?;
     terminal.show_cursor()?;
+    let _ = terminal.backend_mut().flush();
     Ok(())
 }
 
@@ -3946,19 +4996,21 @@ fn main() {
                 std::process::exit(1);
             }
             let lib = load_and_sync_library(&dir);
-            let mut todo: Vec<&String> = lib
+            let mut todo: Vec<String> = lib
                 .entries
                 .keys()
                 .filter(|f| sync::needs_alignment(&dir, f))
+                .cloned()
                 .collect();
             todo.sort();
-            for (i, file) in todo.iter().enumerate() {
-                match sync::align(&dir, file) {
-                    Ok((n, total)) => println!("[{}/{}] {file}: {n}/{total} lines", i + 1, todo.len()),
-                    Err(e) => println!("[{}/{}] {file}: {e}", i + 1, todo.len()),
-                }
+            if todo.is_empty() {
+                println!("All lyrics are already synced.");
+            } else if let Err(e) = sync::align_batch(&dir, &todo) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            } else {
+                println!("All lyrics are synced.");
             }
-            println!("All lyrics are synced.");
         }
         "repair" => {
             println!("Fixed {} names and covers.", repair::repair_library(&dir));

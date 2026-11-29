@@ -179,7 +179,49 @@ impl Aligner {
     }
 }
 
-/// `itmp setup-sync`: creates the virtualenv with faster-whisper.
+/// Aligns many songs in a single process (loads Whisper onto GPU/CPU ONCE and
+/// prefetches ffmpeg decodes in parallel across 4 threads).
+pub fn align_batch(dir: &Path, filenames: &[String]) -> Result<(), String> {
+    if filenames.is_empty() {
+        return Ok(());
+    }
+    let home = align_home();
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    let script = home.join("align.py");
+    fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
+
+    let jobs: Vec<serde_json::Value> = filenames
+        .iter()
+        .map(|f| {
+            let out = words_path(dir, f);
+            let lrc = out.with_extension("").with_extension("lrc");
+            serde_json::json!({
+                "name": f,
+                "audio": dir.join(f),
+                "lrc": lrc,
+                "out": out,
+            })
+        })
+        .collect();
+    let manifest = home.join(format!("batch-{}.json", std::process::id()));
+    let body = serde_json::to_string(&jobs).map_err(|e| e.to_string())?;
+    fs::write(&manifest, body).map_err(|e| e.to_string())?;
+
+    let mut cmd = Command::new(python());
+    cmd.arg("-I")
+        .arg(&script)
+        .arg("--batch")
+        .arg(&manifest)
+        .stdin(Stdio::null());
+    let status = cmd.status().map_err(|e| e.to_string());
+    let _ = fs::remove_file(&manifest);
+    match status? {
+        s if s.success() => Ok(()),
+        s => Err(format!("batch alignment failed: {s}")),
+    }
+}
+
+/// `itmp setup-sync`: creates the virtualenv with faster-whisper (plus CUDA runtime libs on NVIDIA GPUs).
 pub fn setup() -> Result<(), String> {
     let home = align_home();
     fs::create_dir_all(&home).map_err(|e| e.to_string())?;
@@ -191,6 +233,17 @@ pub fn setup() -> Result<(), String> {
             Err(e) => Err(e.to_string()),
         }
     };
+    let has_nvidia = Command::new("nvidia-smi")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let mut pkgs = vec!["faster-whisper"];
+    if has_nvidia {
+        pkgs.push("nvidia-cublas-cu12");
+        pkgs.push("nvidia-cudnn-cu12");
+    }
     let has_uv = Command::new("uv")
         .arg("--version")
         .stdout(Stdio::null())
@@ -203,12 +256,14 @@ pub fn setup() -> Result<(), String> {
         run(Command::new("uv")
             .args(["pip", "install", "--python"])
             .arg(python())
-            .arg("faster-whisper"))
+            .args(&pkgs))
     } else {
         if !available() {
             let py = if cfg!(windows) { "python" } else { "python3" };
             run(Command::new(py).args(["-m", "venv"]).arg(&venv))?;
         }
-        run(Command::new(python()).args(["-m", "pip", "install", "faster-whisper"]))
+        run(Command::new(python())
+            .args(["-m", "pip", "install"])
+            .args(&pkgs))
     }
 }

@@ -17,23 +17,30 @@ pub struct LrcLine {
     pub time_sec: f64,
     pub text: String,
     pub words: Vec<LrcWord>,
-    /// True when the word times were measured from the audio, not estimated.
+    /// True when the word times were measured from the audio by Whisper forced alignment.
     pub aligned: bool,
+    /// True when the word and adlib times were matched against the song's real audio envelope.
+    pub audio_matched: bool,
 }
 
-/// Compact 15ms (~66.7 Hz) Mid-Side vocal-isolated energy & onset envelope (380-2800 Hz).
-/// Lead vocals sit dead-center (Mid = (L+R)/2) while stereo synths/pads/reverb sit in Side = (L-R)/2.
-/// Subtracting Side from Mid strips dense stereo beats cleanly and isolates the actual voice.
+/// Compact 15ms (~66.7 Hz) dual-channel acoustic vocal & adlib analyzer.
+/// - `vox` / `onset`: Mid-isolated lead vocals (350–3200 Hz) + consonant onset flux.
+/// - `adlib_vox` / `adlib_onset`: Stereo Side vocal band (450–4500 Hz) + vocal pocket bursts,
+///   capturing panned, echoed, and call-and-response adlibs directly from the audio.
 #[derive(Debug, Clone)]
 pub struct AudioEnvelope {
     pub frame_sec: f64,
     pub vox: Vec<f32>,
     pub onset: Vec<f32>,
+    pub adlib_vox: Vec<f32>,
+    pub adlib_onset: Vec<f32>,
 }
 
 impl AudioEnvelope {
     pub fn extract(audio_path: &Path) -> Option<Self> {
-        // Output stereo: ch0 = Mid (L+R)/2, ch1 = Side (L-R)/2, vocal-band filtered 380-2800 Hz
+        // Single fast ffmpeg pass at 16 kHz stereo:
+        // ch0 = Mid (L+R)/2 vocal band (350–3200 Hz)
+        // ch1 = Side (L-R)/2 vocal/adlib band (450–4500 Hz)
         let out = Command::new("ffmpeg")
             .args([
                 "-v",
@@ -41,9 +48,9 @@ impl AudioEnvelope {
                 "-i",
                 audio_path.to_str()?,
                 "-ar",
-                "8000",
+                "16000",
                 "-af",
-                "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0-0.5*c1,highpass=f=380,lowpass=f=2800",
+                "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0-0.5*c1,highpass=f=350,lowpass=f=4200",
                 "-f",
                 "s16le",
                 "-",
@@ -53,12 +60,12 @@ impl AudioEnvelope {
             .output()
             .ok()?;
 
-        if !out.status.success() || out.stdout.len() < 960 {
+        if !out.status.success() || out.stdout.len() < 1920 {
             return None;
         }
 
-        // 120 stereo samples at 8000 Hz = 15ms per frame (4 bytes per stereo sample)
-        const SAMPLES_PER_FRAME: usize = 120;
+        // 240 stereo samples at 16000 Hz = 15ms per frame (4 bytes per stereo sample)
+        const SAMPLES_PER_FRAME: usize = 240;
         const BYTES_PER_FRAME: usize = SAMPLES_PER_FRAME * 4;
         let frame_count = out.stdout.len() / BYTES_PER_FRAME;
         if frame_count < 12 {
@@ -67,6 +74,7 @@ impl AudioEnvelope {
 
         let mut mid_rms = Vec::with_capacity(frame_count);
         let mut side_rms = Vec::with_capacity(frame_count);
+        let mut hf_rms = Vec::with_capacity(frame_count);
         let mut total_side = 0.0f64;
         let mut total_mid = 0.0f64;
 
@@ -74,6 +82,8 @@ impl AudioEnvelope {
             let base = f * BYTES_PER_FRAME;
             let mut m_sq = 0.0f64;
             let mut s_sq = 0.0f64;
+            let mut diff_sq = 0.0f64;
+            let mut prev_m = 0.0f64;
             for s in 0..SAMPLES_PER_FRAME {
                 let idx = base + s * 4;
                 let m = i16::from_le_bytes([out.stdout[idx], out.stdout[idx + 1]]) as f64 / 32768.0;
@@ -81,50 +91,240 @@ impl AudioEnvelope {
                     i16::from_le_bytes([out.stdout[idx + 2], out.stdout[idx + 3]]) as f64 / 32768.0;
                 m_sq += m * m;
                 s_sq += si * si;
+                // First-order difference emphasizes consonant/syllable attacks (2–4 kHz)
+                let dm = m - prev_m;
+                diff_sq += dm * dm;
+                prev_m = m;
             }
             let mr = (m_sq / SAMPLES_PER_FRAME as f64).sqrt() as f32;
             let sr = (s_sq / SAMPLES_PER_FRAME as f64).sqrt() as f32;
+            let hr = (diff_sq / SAMPLES_PER_FRAME as f64).sqrt() as f32;
             total_mid += mr as f64;
             total_side += sr as f64;
             mid_rms.push(mr);
             side_rms.push(sr);
+            hf_rms.push(hr);
         }
 
-        // If track is stereo, subtract 1.05 * side_rms from mid_rms to strip stereo synths/pads!
-        // If track is purely mono (side ~ 0), gracefully fall back to mid_rms.
+        // If track is stereo, subtract side bleed from mid to isolate centered lead vocals,
+        // and keep side vocal energy + excess vocal pockets for panned/reverbed adlibs.
         let use_mid_side = total_mid > 0.0 && (total_side / total_mid) > 0.12;
         let mut raw_vox = Vec::with_capacity(frame_count);
+        let mut raw_adlib = Vec::with_capacity(frame_count);
         for i in 0..frame_count {
             let v = if use_mid_side {
-                (mid_rms[i] - 1.05 * side_rms[i]).max(0.0)
+                (mid_rms[i] - 0.95 * side_rms[i]).max(0.0) + 0.35 * hf_rms[i]
             } else {
-                mid_rms[i]
+                mid_rms[i] + 0.35 * hf_rms[i]
+            };
+            // Adlibs pop in the Side vocal channel (panned/widened/echoed) AND in high-consonant vocal bursts.
+            let a = if use_mid_side {
+                side_rms[i] + 0.45 * hf_rms[i] + 0.25 * (mid_rms[i] - side_rms[i]).max(0.0)
+            } else {
+                mid_rms[i] + 0.50 * hf_rms[i]
             };
             raw_vox.push(v);
+            raw_adlib.push(a);
         }
 
-        // 5-frame smoothing (~75ms) rejects brief snare clicks while preserving vocal syllables
-        let mut vox = Vec::with_capacity(frame_count);
-        for i in 0..frame_count {
-            let a = raw_vox[i.saturating_sub(2)];
-            let b = raw_vox[i.saturating_sub(1)];
-            let c = raw_vox[i];
-            let d = raw_vox[(i + 1).min(frame_count - 1)];
-            let e = raw_vox[(i + 2).min(frame_count - 1)];
-            vox.push(0.10 * a + 0.20 * b + 0.40 * c + 0.20 * d + 0.10 * e);
-        }
+        // Smooth over 5 frames (~75ms) to reject snare clicks while preserving syllable envelopes
+        let smooth = |src: &[f32]| -> Vec<f32> {
+            let n = src.len();
+            let mut dst = Vec::with_capacity(n);
+            for i in 0..n {
+                let a = src[i.saturating_sub(2)];
+                let b = src[i.saturating_sub(1)];
+                let c = src[i];
+                let d = src[(i + 1).min(n - 1)];
+                let e = src[(i + 2).min(n - 1)];
+                dst.push(0.10 * a + 0.20 * b + 0.40 * c + 0.20 * d + 0.10 * e);
+            }
+            dst
+        };
 
-        let mut onset = Vec::with_capacity(frame_count);
-        onset.push(0.0);
-        for i in 1..frame_count {
-            onset.push((vox[i] - vox[i - 1]).max(0.0));
-        }
+        let vox = smooth(&raw_vox);
+        let adlib_vox = smooth(&raw_adlib);
+
+        let compute_onset = |src: &[f32]| -> Vec<f32> {
+            let mut ons = Vec::with_capacity(src.len());
+            ons.push(0.0);
+            for i in 1..src.len() {
+                ons.push((src[i] - src[i - 1]).max(0.0));
+            }
+            ons
+        };
+
+        let onset = compute_onset(&vox);
+        let adlib_onset = compute_onset(&adlib_vox);
 
         Some(Self {
             frame_sec: 0.015,
             vox,
             onset,
+            adlib_vox,
+            adlib_onset,
         })
+    }
+
+    /// Estimates whole-song LRC timestamp shift (e.g. YouTube intro difference vs Spotify master)
+    /// by cross-correlating LRC line starts against real vocal onset & activity rises.
+    pub fn estimate_global_offset(&self, events: &[(f64, String)]) -> f64 {
+        let starts: Vec<(f64, f64)> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, text))| !text.is_empty())
+            .map(|(i, (t, _))| {
+                let prev_gap = if i > 0 { t - events[i - 1].0 } else { 2.0 };
+                (*t, prev_gap)
+            })
+            .collect();
+        if starts.len() < 4 || self.vox.len() < 100 {
+            return 0.0;
+        }
+
+        let score_shift = |shift: f64| -> f64 {
+            let mut total = 0.0f64;
+            let mut count = 0usize;
+            for &(t, prev_gap) in &starts {
+                let at = t + shift;
+                if at < 0.2 || at + 0.6 > self.vox.len() as f64 * self.frame_sec {
+                    continue;
+                }
+                let i_at = self.time_to_idx(at);
+                let i_after = self.time_to_idx(at + 0.45);
+                let i_before = self.time_to_idx((at - 0.35).max(0.0));
+                if i_after <= i_at {
+                    continue;
+                }
+                let after_vox: f64 = self.vox[i_at..=i_after]
+                    .iter()
+                    .map(|&v| v as f64)
+                    .sum::<f64>()
+                    / (i_after - i_at + 1) as f64;
+                let before_vox: f64 = if i_at > i_before {
+                    self.vox[i_before..i_at]
+                        .iter()
+                        .map(|&v| v as f64)
+                        .sum::<f64>()
+                        / (i_at - i_before) as f64
+                } else {
+                    0.0
+                };
+                // Onset spike right around line start [at - 0.06, at + 0.18]
+                let o0 = self.time_to_idx((at - 0.06).max(0.0));
+                let o1 = self.time_to_idx(at + 0.18);
+                let peak_ons = self.onset[o0..=o1]
+                    .iter()
+                    .copied()
+                    .fold(0.0f32, f32::max) as f64;
+                // Lines following a pause are the strongest anchors for global offset
+                let weight = if prev_gap >= 2.2 { 1.8 } else { 1.0 };
+                total += weight * (after_vox - 0.65 * before_vox + 2.2 * peak_ons);
+                count += 1;
+            }
+            if count == 0 {
+                0.0
+            } else {
+                total / count as f64
+            }
+        };
+
+        let zero_score = score_shift(0.0);
+        let mut best_shift = 0.0f64;
+        let mut best_score = zero_score;
+        // Scan -1.20s .. +1.20s in 30ms steps
+        for step in -40i32..=40i32 {
+            let s = step as f64 * 0.03;
+            let sc = score_shift(s);
+            if sc > best_score {
+                best_score = sc;
+                best_shift = s;
+            }
+        }
+        // Only apply a non-zero global shift if it clearly improves alignment over 0.0
+        if best_shift.abs() >= 0.09 && best_score > zero_score * 1.18 + 0.008 {
+            best_shift
+        } else {
+            0.0
+        }
+    }
+
+    /// Locates the strongest real acoustic vocal/adlib burst inside `[search_start, search_end]`.
+    fn detect_adlib_window(
+        &self,
+        search_start: f64,
+        search_end: f64,
+        v_end: f64,
+        nat_dur: f64,
+        is_trailing: bool,
+    ) -> Option<(f64, f64)> {
+        let dur = nat_dur.clamp(0.24, 2.2);
+        let i_lo = self.time_to_idx(search_start);
+        let i_hi = self.time_to_idx(search_end);
+        let win_frames = ((dur / self.frame_sec).round() as usize).max(8);
+        if i_hi <= i_lo + win_frames + 2 {
+            return None;
+        }
+        let (a_floor, a_peak) = slice_floor_peak(&self.adlib_vox[i_lo..=i_hi]);
+        let a_range = (a_peak - a_floor).max(1e-4);
+        let (v_floor, v_peak) = slice_floor_peak(&self.vox[i_lo..=i_hi]);
+        let v_range = (v_peak - v_floor).max(1e-4);
+
+        let v_end_idx = self.time_to_idx(v_end);
+        let mut best_idx = i_lo;
+        let mut best_score = -1.0f64;
+
+        for start in i_lo..=(i_hi - win_frames) {
+            let end = start + win_frames;
+            // Measure Side/adlib vocal activity over the candidate window
+            let mut a_sum = 0.0f64;
+            let mut v_sum = 0.0f64;
+            for k in start..end {
+                a_sum += ((self.adlib_vox[k] - a_floor) / a_range).clamp(0.0, 1.0) as f64;
+                v_sum += ((self.vox[k] - v_floor) / v_range).clamp(0.0, 1.0) as f64;
+            }
+            let a_mean = a_sum / win_frames as f64;
+            let v_mean = v_sum / win_frames as f64;
+
+            // Sharp attack right at the start of the adlib window [start-1 .. start+3]
+            let o0 = start.saturating_sub(1);
+            let o1 = (start + 3).min(i_hi);
+            let attack = self.adlib_onset[o0..=o1]
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max) as f64
+                / a_range as f64;
+
+            // If this is a trailing adlib after the main vocal ends, reward vocal pockets
+            // right around/after v_end where call-and-response adlibs naturally hit.
+            let pocket_bonus = if is_trailing && start + 4 >= v_end_idx {
+                0.35 * v_mean
+            } else {
+                0.0
+            };
+            let score = 0.58 * a_mean + 0.22 * attack.min(1.5) + pocket_bonus + 0.15 * v_mean;
+            if score > best_score {
+                best_score = score;
+                best_idx = start;
+            }
+        }
+
+        if best_score < 0.16 {
+            return None;
+        }
+
+        // Trim leading silence inside the winning window so highlight snaps onto the first syllable
+        let thresh = a_floor + 0.22 * a_range;
+        let mut snapped = best_idx;
+        for k in best_idx..(best_idx + (win_frames / 3).max(1)).min(i_hi) {
+            if self.adlib_vox[k] >= thresh {
+                snapped = k.saturating_sub(1);
+                break;
+            }
+        }
+        let a_s = snapped as f64 * self.frame_sec;
+        let a_e = (a_s + dur).min(search_end).max(a_s + 0.22);
+        Some((a_s, a_e))
     }
 
     fn time_to_idx(&self, t: f64) -> usize {
@@ -135,12 +335,7 @@ impl AudioEnvelope {
     }
 
     fn local_floor_and_peak(&self, i0: usize, i1: usize) -> (f32, f32) {
-        let slice = &self.vox[i0..=i1];
-        let mut sorted: Vec<f32> = slice.to_vec();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let floor = sorted[sorted.len() / 5];
-        let peak = sorted[(sorted.len() * 92) / 100].max(floor + 1e-4);
-        (floor, peak)
+        slice_floor_peak(&self.vox[i0..=i1])
     }
 
     /// Detects the true vocal start, main vocal end, and trailing adlib end inside `[t_start, t_end]`.
@@ -283,8 +478,78 @@ impl AudioEnvelope {
         };
         let audio_t = ((*i0 as f64) + pos) * self.frame_sec;
         let audio_clamped = audio_t.clamp(start_t, end_t);
-        0.35 * lin + 0.65 * audio_clamped
+        // Trust real vocal activity strongly (82%) while keeping 18% monotonicity regularization
+        0.18 * lin + 0.82 * audio_clamped
     }
+
+    /// Snaps a predicted word start onto the strongest local vocal onset peak within ±90ms.
+    fn snap_to_onset(&self, t: f64, lo: f64, hi: f64, use_adlib: bool) -> f64 {
+        let i0 = self.time_to_idx((t - 0.09).max(lo));
+        let i1 = self.time_to_idx((t + 0.09).min(hi));
+        if i1 <= i0 + 1 {
+            return t;
+        }
+        let ons = if use_adlib { &self.adlib_onset } else { &self.onset };
+        let mut best_i = i0;
+        let mut best_v = 0.0f32;
+        let mut sum_v = 0.0f32;
+        for i in i0..=i1 {
+            sum_v += ons[i];
+            if ons[i] > best_v {
+                best_v = ons[i];
+                best_i = i;
+            }
+        }
+        let mean_v = sum_v / (i1 - i0 + 1) as f32;
+        if best_v > mean_v * 1.45 && best_v > 0.002 {
+            (best_i as f64 * self.frame_sec).clamp(lo, hi)
+        } else {
+            t
+        }
+    }
+
+    fn build_adlib_cdf(&self, start_t: f64, end_t: f64) -> Option<(usize, Vec<f64>)> {
+        let i0 = self.time_to_idx(start_t);
+        let i1 = self.time_to_idx(end_t);
+        if i1 <= i0 + 3 {
+            return None;
+        }
+        let n = i1 - i0 + 1;
+        let (floor, peak) = slice_floor_peak(&self.adlib_vox[i0..=i1]);
+        let range = (peak - floor).max(1e-4);
+        let mut max_ons = 1e-4f32;
+        for i in i0..=i1 {
+            max_ons = max_ons.max(self.adlib_onset[i]);
+        }
+        let mut cdf = Vec::with_capacity(n + 1);
+        cdf.push(0.0);
+        let mut acc = 0.0f64;
+        for i in i0..=i1 {
+            let excess = ((self.adlib_vox[i] - floor) / range).clamp(0.0, 1.0) as f64;
+            let no = (self.adlib_onset[i] / max_ons) as f64;
+            let act = 0.10 + 0.62 * excess.powf(1.2) + 0.28 * no;
+            acc += act;
+            cdf.push(acc);
+        }
+        if acc <= 1e-6 {
+            return None;
+        }
+        for v in &mut cdf {
+            *v /= acc;
+        }
+        Some((i0, cdf))
+    }
+}
+
+fn slice_floor_peak(slice: &[f32]) -> (f32, f32) {
+    if slice.is_empty() {
+        return (0.0, 1e-4);
+    }
+    let mut sorted: Vec<f32> = slice.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let floor = sorted[sorted.len() / 5];
+    let peak = sorted[(sorted.len() * 92) / 100].max(floor + 1e-4);
+    (floor, peak)
 }
 
 #[derive(Debug, Clone)]
@@ -401,6 +666,7 @@ fn assign_sequence_timings(
     start_t: f64,
     end_t: f64,
     env: Option<&AudioEnvelope>,
+    use_adlib_channel: bool,
 ) -> Vec<(f64, f64)> {
     let n = words.len();
     if n == 0 {
@@ -416,7 +682,13 @@ fn assign_sequence_timings(
     }
     let total: f64 = (weights.iter().sum::<f64>() + pauses.iter().sum::<f64>()).max(1e-4);
 
-    let cdf_opt = env.and_then(|e| e.build_cdf(start_t, start_t + span));
+    let cdf_opt = env.and_then(|e| {
+        if use_adlib_channel {
+            e.build_adlib_cdf(start_t, start_t + span)
+        } else {
+            e.build_cdf(start_t, start_t + span)
+        }
+    });
 
     let mut out = Vec::with_capacity(n);
     let mut acc = 0.0f64;
@@ -427,7 +699,10 @@ fn assign_sequence_timings(
         acc += weights[i] + pauses[i];
 
         let mut ws = match env {
-            Some(e) => e.warp_time(start_t, start_t + span, cdf_opt.as_ref(), u0),
+            Some(e) => {
+                let raw = e.warp_time(start_t, start_t + span, cdf_opt.as_ref(), u0);
+                e.snap_to_onset(raw, prev_end, start_t + span - 0.07, use_adlib_channel)
+            }
             None => start_t + u0 * span,
         };
         let mut we = match env {
@@ -591,7 +866,7 @@ fn build_word_timings(
         }
     };
 
-    let main_timings = assign_sequence_timings(&main_texts, v_start, v_end, env);
+    let main_timings = assign_sequence_timings(&main_texts, v_start, v_end, env, false);
     for (&slot, &(ws, we)) in main_word_slots.iter().zip(main_timings.iter()) {
         out[slot].start = ws;
         out[slot].end = we;
@@ -611,36 +886,60 @@ fn build_word_timings(
             .sum();
         let nat_adlib_dur = ((adlib_syls as f64) * 0.20 + adlib_pauses * 0.16 + 0.14).clamp(0.30, 2.2);
 
-        let (a_start, a_end) = if g.is_trailing {
-            let overlap_words = if adlib_texts.len() >= 3 { 3 } else { 2 };
-            let overlap_idx = total_main.saturating_sub(overlap_words);
-            let overlap_t = main_timings
-                .get(overlap_idx)
-                .map(|&(s, _)| s)
-                .unwrap_or(v_start);
-            let min_start = (v_start + (v_end - v_start) * 0.45).min(v_end - 0.15);
-            let a_s = overlap_t.max(min_start).max(v_start);
-            let target_end =
-                (a_s + nat_adlib_dur).max(vocal_tail_end.min(a_s + nat_adlib_dur * 1.30));
-            let a_e = target_end.min(t_start + span - 0.03).max(a_s + 0.26);
-            (a_s, a_e)
-        } else if let Some(anchor) = g.anchor_main_idx {
-            let anchor_end = main_timings
-                .get(anchor)
-                .map(|&(_, e)| e)
-                .unwrap_or(v_start);
-            let a_s = (anchor_end - 0.06).max(v_start);
-            let a_e = (a_s + nat_adlib_dur)
-                .min(t_start + span - 0.03)
-                .max(a_s + 0.26);
-            (a_s, a_e)
-        } else {
-            let a_s = v_start;
-            let a_e = (a_s + nat_adlib_dur).min(v_end).max(a_s + 0.26);
-            (a_s, a_e)
+        let fallback = || {
+            if g.is_trailing {
+                let overlap_words = if adlib_texts.len() >= 3 { 3 } else { 2 };
+                let overlap_idx = total_main.saturating_sub(overlap_words);
+                let overlap_t = main_timings
+                    .get(overlap_idx)
+                    .map(|&(s, _)| s)
+                    .unwrap_or(v_start);
+                let min_start = (v_start + (v_end - v_start) * 0.45).min(v_end - 0.15);
+                let a_s = overlap_t.max(min_start).max(v_start);
+                let target_end =
+                    (a_s + nat_adlib_dur).max(vocal_tail_end.min(a_s + nat_adlib_dur * 1.30));
+                let a_e = target_end.min(t_start + span - 0.03).max(a_s + 0.26);
+                (a_s, a_e)
+            } else if let Some(anchor) = g.anchor_main_idx {
+                let anchor_end = main_timings
+                    .get(anchor)
+                    .map(|&(_, e)| e)
+                    .unwrap_or(v_start);
+                let a_s = (anchor_end - 0.06).max(v_start);
+                let a_e = (a_s + nat_adlib_dur)
+                    .min(t_start + span - 0.03)
+                    .max(a_s + 0.26);
+                (a_s, a_e)
+            } else {
+                let a_s = v_start;
+                let a_e = (a_s + nat_adlib_dur).min(v_end).max(a_s + 0.26);
+                (a_s, a_e)
+            }
         };
 
-        let a_timings = assign_sequence_timings(&adlib_texts, a_start, a_end, env);
+        // Match adlib timing against the REAL stereo/side vocal channel & post-main audio pocket!
+        let (a_start, a_end) = if let Some(e) = env {
+            let (s_lo, s_hi) = if g.is_trailing {
+                let lo = (v_start + (v_end - v_start) * 0.35).max(v_start);
+                let hi = (t_end - 0.03).min(t_start + span + 0.45);
+                (lo, hi)
+            } else if let Some(anchor) = g.anchor_main_idx {
+                let anchor_start = main_timings.get(anchor).map(|&(s, _)| s).unwrap_or(v_start);
+                let anchor_end = main_timings.get(anchor).map(|&(_, e)| e).unwrap_or(v_end);
+                (
+                    (anchor_start - 0.10).max(t_start),
+                    (anchor_end + nat_adlib_dur + 0.65).min(t_end - 0.03),
+                )
+            } else {
+                (t_start, (t_start + span).min(t_end - 0.03))
+            };
+            e.detect_adlib_window(s_lo, s_hi, v_end, nat_adlib_dur, g.is_trailing)
+                .unwrap_or_else(fallback)
+        } else {
+            fallback()
+        };
+
+        let a_timings = assign_sequence_timings(&adlib_texts, a_start, a_end, env, true);
         for (&slot, &(ws, we)) in g.word_indices.iter().zip(a_timings.iter()) {
             out[slot].start = ws;
             out[slot].end = we;
@@ -688,14 +987,23 @@ pub fn load_lrc(dir: &Path, filename: &str, env: Option<&AudioEnvelope>) -> Vec<
     }
     raw_events.sort_by(|a, b| a.0.total_cmp(&b.0));
 
+    // Auto-correct whole-song LRC drift against the actual audio envelope when no Whisper file exists yet.
+    let words_file = crate::sync::words_path(dir, filename);
+    let global_shift = if !words_file.is_file() {
+        env.map(|e| e.estimate_global_offset(&raw_events)).unwrap_or(0.0)
+    } else {
+        0.0
+    };
+
     let mut out = Vec::with_capacity(raw_events.len());
     for i in 0..raw_events.len() {
-        let (t_start, ref text) = raw_events[i];
+        let (raw_start, ref text) = raw_events[i];
         if text.is_empty() {
             continue;
         }
+        let t_start = (raw_start + global_shift).max(0.0);
         let t_end = if i + 1 < raw_events.len() {
-            raw_events[i + 1].0
+            (raw_events[i + 1].0 + global_shift).max(t_start + 0.25)
         } else {
             t_start + 3.5
         };
@@ -714,10 +1022,364 @@ pub fn load_lrc(dir: &Path, filename: &str, env: Option<&AudioEnvelope>) -> Vec<
             text: clean_text,
             words,
             aligned: false,
+            audio_matched: env.is_some(),
         });
     }
-    apply_alignment(&mut out, &crate::sync::words_path(dir, filename));
+    apply_alignment(&mut out, &words_file);
+    if let Some(e) = env {
+        trim_leading_word_silence(&mut out, e);
+        apply_vocal_drags(&mut out, e);
+    }
     out
+}
+
+/// Trims leading silent/instrumental pauses that Whisper DTW or LRC estimation often
+/// absorbs into `word.start`, so words wait until the voice actually starts speaking.
+pub fn trim_leading_word_silence(lines: &mut [LrcLine], env: &AudioEnvelope) {
+    if lines.is_empty() || env.vox.is_empty() {
+        return;
+    }
+    let line_starts: Vec<f64> = lines.iter().map(|l| l.time_sec).collect();
+
+    for (li, line) in lines.iter_mut().enumerate() {
+        if line.words.is_empty() {
+            continue;
+        }
+        let next_line_t = line_starts
+            .get(li + 1)
+            .copied()
+            .unwrap_or_else(|| line.words.last().map(|w| w.end + 1.5).unwrap_or(line.time_sec + 3.5));
+        let line_lo = env.time_to_idx((line.time_sec - 0.8).max(0.0));
+        let line_hi = env.time_to_idx((next_line_t + 0.5).max(line.time_sec + 0.8));
+        if line_hi <= line_lo + 4 {
+            continue;
+        }
+        let (main_floor, main_peak) = slice_floor_peak(&env.vox[line_lo..=line_hi]);
+        let main_range = (main_peak - main_floor).max(1e-4);
+        let (adlib_floor, adlib_peak) = slice_floor_peak(&env.adlib_vox[line_lo..=line_hi]);
+        let adlib_range = (adlib_peak - adlib_floor).max(1e-4);
+
+        for w in &mut line.words {
+            let dur = w.end - w.start;
+            // Tight short words (< 220ms) are already crisp; only trim words with room for leading pause
+            if dur < 0.22 {
+                continue;
+            }
+            let (sig, floor, range) = if w.is_adlib {
+                (&env.adlib_vox, adlib_floor, adlib_range)
+            } else {
+                (&env.vox, main_floor, main_range)
+            };
+
+            let i_start = env.time_to_idx(w.start);
+            let i_end = env.time_to_idx(w.end);
+            if i_end <= i_start + 4 {
+                continue;
+            }
+
+            // Measure the word's own real vocal peak inside [w.start .. w.end]
+            let mut word_peak = 0.0f32;
+            for k in i_start..=i_end {
+                if sig[k] > word_peak {
+                    word_peak = sig[k];
+                }
+            }
+            // Don't touch very quiet / unvoiced / whispered words
+            if word_peak < floor + 0.20 * range {
+                continue;
+            }
+
+            // Voice onset threshold: 30% of this word's own loudness above the local beat floor
+            let voice_thresh = floor + (word_peak - floor) * 0.30;
+            // Only trim if the very start of the word is genuinely silent (beat-only)
+            if sig[i_start] >= voice_thresh {
+                continue;
+            }
+
+            // Always preserve enough duration at the end for the actual spoken syllables
+            let syl = count_syllables(&w.text);
+            let min_spoken = (0.11 + 0.055 * syl as f64).min(dur * 0.65);
+            let max_start = (w.end - min_spoken).max(w.start);
+            let i_max = env.time_to_idx(max_start).min(i_end);
+            if i_max <= i_start + 2 {
+                continue;
+            }
+
+            // Find the first frame where the voice actually enters
+            let mut found = None;
+            for k in (i_start + 1)..=i_max {
+                if sig[k] >= voice_thresh {
+                    found = Some(k);
+                    break;
+                }
+            }
+            if let Some(first_voiced) = found {
+                // Only adjust if there was at least 45ms (3 frames) of genuine leading silence
+                if first_voiced >= i_start + 3 {
+                    // Back up 1 frame (15ms) so we catch the crisp initial consonant attack
+                    let snapped_idx = first_voiced.saturating_sub(1);
+                    let new_start = (snapped_idx as f64 * env.frame_sec).clamp(w.start, max_start);
+                    w.start = new_start;
+                }
+            }
+        }
+
+        // Keep line.time_sec anchored cleanly right at its first main word
+        if let Some(first_main_s) = line
+            .words
+            .iter()
+            .filter(|w| !w.is_adlib)
+            .map(|w| w.start)
+            .min_by(|a, b| a.total_cmp(b))
+        {
+            if first_main_s > line.time_sec + 0.08 {
+                line.time_sec = (first_main_s - 0.04).max(line.time_sec);
+            }
+        }
+    }
+}
+
+/// Stretches a purposefully held/dragged word by inserting `extra` copies of its held vowel
+/// while preserving casing, capitalization, punctuation, and adlib parentheses.
+/// Examples: `"space"` -> `"spaceeeeeeee"`, `"Space!"` -> `"Spaceeeeeeee!"`,
+/// `"yeah"` -> `"yeaaaaah"`, `"night"` -> `"niiiiight"`, `"dream"` -> `"dreeeeeam"`.
+pub fn stretch_word_text(word: &str, extra: usize) -> String {
+    if extra == 0 {
+        return word.to_string();
+    }
+    let chars: Vec<char> = word.chars().collect();
+    let Some(first_alpha) = chars.iter().position(|c| c.is_alphabetic()) else {
+        return word.to_string();
+    };
+    let Some(last_alpha) = chars.iter().rposition(|c| c.is_alphabetic()) else {
+        return word.to_string();
+    };
+    let core = &chars[first_alpha..=last_alpha];
+    let alpha_count = core.iter().filter(|c| c.is_alphabetic()).count();
+    if alpha_count < 2 {
+        return word.to_string();
+    }
+    // Skip words that are already stretched (3+ identical consecutive letters)
+    let mut run = 1usize;
+    for i in 1..core.len() {
+        if core[i].to_ascii_lowercase() == core[i - 1].to_ascii_lowercase() {
+            run += 1;
+            if run >= 3 {
+                return word.to_string();
+            }
+        } else {
+            run = 1;
+        }
+    }
+
+    let is_vowel = |c: char| {
+        matches!(
+            c.to_ascii_lowercase(),
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'á' | 'é' | 'í' | 'ó' | 'ú' | 'ë'
+        )
+    };
+    let all_caps = core
+        .iter()
+        .filter(|c| c.is_alphabetic())
+        .all(|c| c.is_uppercase());
+
+    // Pick the natural sustain target inside `core`:
+    // 1) Trailing vowel ("space" -> 'e', "go" -> 'o', "stay" -> 'y', "me" -> 'e')
+    // 2) Vowel right before trailing 'h' ("yeah" -> 'a', "oh" -> 'o')
+    // 3) Start of the last vowel cluster ("night" -> 'i', "dream" -> 'e', "down" -> 'o')
+    // 4) Fallback: last alphabetic letter ("hmm" -> 'm')
+    let core_len = core.len();
+    let target_rel = if is_vowel(core[core_len - 1]) {
+        core_len - 1
+    } else if core_len >= 2
+        && core[core_len - 1].eq_ignore_ascii_case(&'h')
+        && is_vowel(core[core_len - 2])
+    {
+        core_len - 2
+    } else if let Some(mut v_idx) = core.iter().rposition(|&c| is_vowel(c)) {
+        // Walk back to the primary vowel of a digraph (e.g. "ea" in "dream", "ou" in "loud")
+        if v_idx > 0 && is_vowel(core[v_idx - 1]) {
+            let pair = (
+                core[v_idx - 1].to_ascii_lowercase(),
+                core[v_idx].to_ascii_lowercase(),
+            );
+            if matches!(pair, ('e', 'a') | ('a', 'i') | ('o', 'u') | ('o', 'a') | ('e', 'e') | ('o', 'o')) {
+                v_idx -= 1;
+            }
+        }
+        v_idx
+    } else {
+        core_len - 1
+    };
+
+    let insert_at = first_alpha + target_rel;
+    let base_ch = chars[insert_at];
+    let repeat_ch = if all_caps {
+        base_ch.to_ascii_uppercase()
+    } else {
+        base_ch.to_ascii_lowercase()
+    };
+
+    let mut out = String::with_capacity(word.len() + extra);
+    for (i, &c) in chars.iter().enumerate() {
+        out.push(c);
+        if i == insert_at {
+            for _ in 0..extra {
+                out.push(repeat_ch);
+            }
+        }
+    }
+    out
+}
+
+/// Analyzes real vocal sustain in `env` and stretches only words that are genuinely
+/// dragged/held for a long time (high threshold so normal short words are never touched).
+pub fn apply_vocal_drags(lines: &mut [LrcLine], env: &AudioEnvelope) {
+    if lines.is_empty() || env.vox.is_empty() {
+        return;
+    }
+    let line_starts: Vec<f64> = lines.iter().map(|l| l.time_sec).collect();
+
+    for (li, line) in lines.iter_mut().enumerate() {
+        if line.words.is_empty() {
+            continue;
+        }
+        let next_line_t = line_starts
+            .get(li + 1)
+            .copied()
+            .unwrap_or_else(|| line.words.last().map(|w| w.end + 2.5).unwrap_or(line.time_sec + 4.0));
+        let line_lo = env.time_to_idx((line.time_sec - 1.0).max(0.0));
+        let line_hi = env.time_to_idx((next_line_t + 0.8).max(line.time_sec + 1.0));
+        if line_hi <= line_lo + 4 {
+            continue;
+        }
+        let (main_floor, main_peak) = slice_floor_peak(&env.vox[line_lo..=line_hi]);
+        let main_range = (main_peak - main_floor).max(1e-4);
+        let (adlib_floor, adlib_peak) = slice_floor_peak(&env.adlib_vox[line_lo..=line_hi]);
+        let adlib_range = (adlib_peak - adlib_floor).max(1e-4);
+
+        let mut any_stretched = false;
+        let n_words = line.words.len();
+
+        for wi in 0..n_words {
+            let is_adlib = line.words[wi].is_adlib;
+            let w_start = line.words[wi].start;
+            let w_end = line.words[wi].end;
+
+            // Find upper boundary before the next word on the same vocal track
+            let next_word_start = ((wi + 1)..n_words)
+                .find(|&j| line.words[j].is_adlib == is_adlib)
+                .map(|j| line.words[j].start)
+                .unwrap_or(next_line_t);
+            let window_end = (next_word_start - 0.06).min(w_start + 4.2).max(w_end);
+
+            // Fast reject: cannot possibly pass the high drag threshold
+            if window_end - w_start < 1.02 {
+                continue;
+            }
+            // Skip single-letter function words ("I", "a")
+            let alpha_len = line.words[wi]
+                .text
+                .chars()
+                .filter(|c| c.is_alphabetic())
+                .count();
+            if alpha_len < 2 {
+                continue;
+            }
+
+            let (sig, ons, floor, range) = if is_adlib {
+                (&env.adlib_vox, &env.adlib_onset, adlib_floor, adlib_range)
+            } else {
+                (&env.vox, &env.onset, main_floor, main_range)
+            };
+
+            let i_start = env.time_to_idx(w_start);
+            let i_win_end = env.time_to_idx(window_end);
+            let i_peak_hi = env
+                .time_to_idx(w_end.max(w_start + 0.30).min(window_end))
+                .min(i_win_end);
+            if i_win_end <= i_start + 12 || i_peak_hi < i_start {
+                continue;
+            }
+
+            // Locate the word's main vocal energy peak
+            let mut peak_idx = i_start;
+            let mut word_peak = 0.0f32;
+            for k in i_start..=i_peak_hi {
+                if sig[k] > word_peak {
+                    word_peak = sig[k];
+                    peak_idx = k;
+                }
+            }
+            // Must be clearly voiced (not quiet background or silence)
+            if word_peak < floor + 0.32 * range {
+                continue;
+            }
+
+            // Measure contiguous sustained vocal hold from the peak forward
+            let sustain_thresh = floor + (word_peak - floor) * 0.42;
+            let onset_break = (word_peak - floor) * 0.55;
+            let mut held_idx = peak_idx;
+            let mut gap_run = 0usize;
+            for k in (peak_idx + 1)..=i_win_end {
+                // Stop if a sharp brand-new syllable/consonant onset occurs after the initial attack
+                if k > peak_idx + 6 && ons[k] > onset_break && sig[k] > sig[k.saturating_sub(2)] * 1.45 {
+                    break;
+                }
+                if sig[k] >= sustain_thresh {
+                    held_idx = k;
+                    gap_run = 0;
+                } else {
+                    gap_run += 1;
+                    // Allow at most 2 frames (30ms) of vibrato dip; any longer gap ends the hold
+                    if gap_run > 2 {
+                        break;
+                    }
+                }
+            }
+
+            // Verify high continuous vocal coverage across the whole held span (no silent middle)
+            let span_frames = (held_idx - i_start + 1).max(1);
+            let active_frames = (i_start..=held_idx)
+                .filter(|&k| sig[k] >= sustain_thresh)
+                .count();
+            if (active_frames as f64 / span_frames as f64) < 0.80 {
+                continue;
+            }
+
+            let held_end = ((held_idx as f64 + 1.0) * env.frame_sec).min(window_end);
+            let voiced_dur = held_end - w_start;
+            let post_peak_hold = held_end - (peak_idx as f64 * env.frame_sec);
+
+            // High threshold so normal words are NEVER dragged:
+            // 1-syllable word ("space"): requires >= 1.10s continuous voiced hold
+            // 2-syllable word: >= 1.34s; 3-syllable word: >= 1.58s
+            let syl = count_syllables(&line.words[wi].text);
+            let normal_max = 0.38 + (syl as f64) * 0.24;
+            let excess = voiced_dur - normal_max;
+
+            if voiced_dur < 1.02 || excess < 0.48 || post_peak_hold < 0.46 {
+                continue;
+            }
+
+            let extra = (((excess - 0.34) / 0.13).round() as usize).clamp(2, 12);
+            let stretched = stretch_word_text(&line.words[wi].text, extra);
+            if stretched != line.words[wi].text {
+                line.words[wi].text = stretched;
+                line.words[wi].end = line.words[wi].end.max(held_end);
+                any_stretched = true;
+            }
+        }
+
+        if any_stretched {
+            line.text = line
+                .words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+    }
 }
 
 /// Replaces estimated word times with the measured ones from `<stem>.words.json`.
@@ -798,6 +1460,43 @@ mod tests {
     }
 
     #[test]
+    fn acoustic_adlib_matcher_locks_onto_real_side_burst() {
+        // 5 seconds of silence at 15ms/frame, with a strong Side/adlib vocal burst at 2.40s..2.85s
+        let frames = 340;
+        let mut vox = vec![0.01f32; frames];
+        let mut adlib_vox = vec![0.01f32; frames];
+        // Main vocal energy at 0.3s..1.8s
+        for i in 20..120 {
+            vox[i] = 0.6;
+        }
+        // Adlib burst specifically at 2.40s..2.85s (frames 160..190)
+        for i in 160..190 {
+            adlib_vox[i] = 0.85;
+        }
+        let onset = |src: &[f32]| -> Vec<f32> {
+            let mut o = vec![0.0; src.len()];
+            for i in 1..src.len() {
+                o[i] = (src[i] - src[i - 1]).max(0.0);
+            }
+            o
+        };
+        let env = AudioEnvelope {
+            frame_sec: 0.015,
+            onset: onset(&vox),
+            adlib_onset: onset(&adlib_vox),
+            vox,
+            adlib_vox,
+        };
+        let words = build_word_timings("You ruin everything you touch (Yeah, yeah)", 0.2, 3.4, Some(&env));
+        let first_adlib = words.iter().find(|w| w.is_adlib).unwrap();
+        assert!(
+            (first_adlib.start - 2.40).abs() < 0.22,
+            "expected adlib to snap near 2.40s acoustic burst, got {:.2}s",
+            first_adlib.start
+        );
+    }
+
+    #[test]
     fn short_line_does_not_crawl_across_long_beat_gap() {
         let words = build_word_timings("Pull up, who that is? (Errt, errt)", 41.22, 44.73, None);
         let main_end = words.iter().filter(|w| !w.is_adlib).last().unwrap().end;
@@ -805,6 +1504,114 @@ mod tests {
             main_end - 41.22 < 2.5,
             "short line stretched too slow: dur={:.2}s",
             main_end - 41.22
+        );
+    }
+
+    #[test]
+    fn stretch_word_targets_natural_vowels_and_preserves_style() {
+        assert_eq!(stretch_word_text("space", 6), "spaceeeeeee");
+        assert_eq!(stretch_word_text("Space!", 4), "Spaceeeee!");
+        assert_eq!(stretch_word_text("SPACE", 3), "SPACEEEE");
+        assert_eq!(stretch_word_text("yeah", 4), "yeaaaaah");
+        assert_eq!(stretch_word_text("night", 4), "niiiiight");
+        assert_eq!(stretch_word_text("dream", 4), "dreeeeeam");
+        assert_eq!(stretch_word_text("(go)", 4), "(gooooo)");
+        // Never double-stretch or stretch 1-letter words
+        assert_eq!(stretch_word_text("I", 5), "I");
+        assert_eq!(stretch_word_text("yeeeah", 5), "yeeeah");
+    }
+
+    #[test]
+    fn vocal_drag_only_stretches_long_sustained_words_not_short_or_silent() {
+        let frames = 400; // 6.0s at 15ms/frame
+        let mut vox = vec![0.02f32; frames];
+        // Short word "lost" at 0.30s..0.60s (frames 20..40) followed by silence until 1.80s
+        for i in 20..40 {
+            vox[i] = 0.80;
+        }
+        // Normal word "in" at 1.80s..2.05s (frames 120..137)
+        for i in 120..137 {
+            vox[i] = 0.78;
+        }
+        // Purposefully dragged word "space" continuously held from 2.10s..3.90s (1.80s = frames 140..260)
+        for i in 140..260 {
+            vox[i] = 0.85;
+        }
+        let mut onset = vec![0.0f32; frames];
+        for i in 1..frames {
+            onset[i] = (vox[i] - vox[i - 1]).max(0.0);
+        }
+        let env = AudioEnvelope {
+            frame_sec: 0.015,
+            adlib_vox: vec![0.01; frames],
+            adlib_onset: vec![0.0; frames],
+            vox,
+            onset,
+        };
+
+        let mut lines = vec![LrcLine {
+            time_sec: 0.30,
+            text: "lost in space".into(),
+            words: vec![
+                LrcWord { text: "lost".into(), start: 0.30, end: 0.60, is_adlib: false },
+                LrcWord { text: "in".into(), start: 1.80, end: 2.05, is_adlib: false },
+                LrcWord { text: "space".into(), start: 2.10, end: 2.85, is_adlib: false },
+            ],
+            aligned: true,
+            audio_matched: true,
+        }];
+
+        apply_vocal_drags(&mut lines, &env);
+
+        // Short word followed by a 1.2s silent gap MUST NOT be dragged!
+        assert_eq!(lines[0].words[0].text, "lost");
+        assert_eq!(lines[0].words[1].text, "in");
+        // Continuously held "space" (1.80s voiced) MUST be stretched ("spaceeeeeeeee...")!
+        assert!(
+            lines[0].words[2].text.starts_with("spaceeeee"),
+            "expected dragged 'space', got {:?}",
+            lines[0].words[2].text
+        );
+        assert!(
+            lines[0].words[2].end >= 3.75,
+            "expected word end extended across vocal hold, got {:.2}s",
+            lines[0].words[2].end
+        );
+    }
+
+    #[test]
+    fn leading_word_silence_is_trimmed_so_words_wait_until_voice_starts() {
+        let frames = 220; // 3.3s at 15ms/frame
+        let mut vox = vec![0.02f32; frames];
+        // Whisper assigned "down" to [0.50s .. 1.90s], but audio is pure silence until 1.35s!
+        // Actual voice speaks "down" at 1.35s..1.85s (frames 90..124).
+        for i in 90..124 {
+            vox[i] = 0.85;
+        }
+        let env = AudioEnvelope {
+            frame_sec: 0.015,
+            onset: vec![0.0; frames],
+            adlib_vox: vec![0.01; frames],
+            adlib_onset: vec![0.0; frames],
+            vox,
+        };
+        let mut lines = vec![LrcLine {
+            time_sec: 0.45,
+            text: "down".into(),
+            words: vec![LrcWord {
+                text: "down".into(),
+                start: 0.50,
+                end: 1.90,
+                is_adlib: false,
+            }],
+            aligned: true,
+            audio_matched: true,
+        }];
+        trim_leading_word_silence(&mut lines, &env);
+        assert!(
+            lines[0].words[0].start >= 1.28 && lines[0].words[0].start <= 1.38,
+            "expected leading 0.85s pause trimmed so word waits until ~1.35s, got {:.3}s",
+            lines[0].words[0].start
         );
     }
 }

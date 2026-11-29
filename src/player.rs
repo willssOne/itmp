@@ -2,6 +2,7 @@
 use crate::cache::runtime_dir;
 use crate::{
     censor::{filter_graph, Style},
+    dsp::AudioDsp,
     eq::Equalizer,
     tempo::Tune,
 };
@@ -17,8 +18,12 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
@@ -195,7 +200,7 @@ mod win_ipc {
                         "pipe read timed out",
                     ));
                 }
-                thread::sleep(Duration::from_millis(2));
+                thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -229,9 +234,13 @@ pub struct MpvPlayer {
     pub current_file: Option<String>,
     tune: Tune,
     eq: Equalizer,
+    dsp: AudioDsp,
     /// Time ranges covered by the censor filter, and how they should sound.
     censored: Vec<(f64, f64)>,
     style: Style,
+    /// Latest playback snapshot updated asynchronously off the render thread.
+    cached_pb: Arc<Mutex<Option<(PlaybackState, Instant)>>>,
+    poller_running: Arc<AtomicBool>,
 }
 
 impl MpvPlayer {
@@ -250,9 +259,34 @@ impl MpvPlayer {
             current_file: None,
             tune: Tune::default(),
             eq: Equalizer::default(),
+            dsp: AudioDsp::default(),
             censored: Vec::new(),
             style: Style::default(),
+            cached_pb: Arc::new(Mutex::new(None)),
+            poller_running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn ensure_poller_started(&self) {
+        if self
+            .poller_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let sock = self.sock_path.clone();
+        let slot = Arc::clone(&self.cached_pb);
+        let flag = Arc::clone(&self.poller_running);
+        thread::spawn(move || {
+            while flag.load(Ordering::Relaxed) {
+                let pb = poll_state_over_ipc(&sock);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some((pb, Instant::now()));
+                }
+                thread::sleep(Duration::from_millis(85));
+            }
+        });
     }
 
     fn ipc_ready(&self) -> bool {
@@ -342,6 +376,7 @@ impl MpvPlayer {
                 win_ipc::PipeStream::connect(&self.sock_path, Duration::from_millis(20)).is_ok();
             if ready {
                 self.child = Some(child);
+                self.ensure_poller_started();
                 return Ok(());
             }
             if child.try_wait().ok().flatten().is_some() {
@@ -382,6 +417,9 @@ impl MpvPlayer {
 
     pub fn play_file(&mut self, full_path: &Path, filename: &str) -> Result<(), String> {
         self.ensure_started()?;
+        if let Ok(mut guard) = self.cached_pb.lock() {
+            *guard = None;
+        }
         let path_str = full_path.to_str().ok_or("invalid path")?;
         if !self.apply_audio_filters() && !self.censored.is_empty() {
             // Never play unfiltered when the censor filter was asked for.
@@ -414,7 +452,26 @@ impl MpvPlayer {
         !self.ipc_ready() || self.apply_audio_filters()
     }
 
-    /// Applies both censor and equalizer filters inside mpv without overriding each other.
+    /// Updates the real-time DSP audio effects rack, live if something is playing.
+    pub fn set_dsp(&mut self, dsp: AudioDsp) -> bool {
+        if dsp == self.dsp {
+            return true;
+        }
+        self.dsp = dsp;
+        !self.ipc_ready() || self.apply_audio_filters()
+    }
+
+    /// Updates both EQ and DSP in a single mpv filter-chain reload.
+    pub fn set_eq_and_dsp(&mut self, eq: Equalizer, dsp: AudioDsp) -> bool {
+        if eq == self.eq && dsp == self.dsp {
+            return true;
+        }
+        self.eq = eq;
+        self.dsp = dsp;
+        !self.ipc_ready() || self.apply_audio_filters()
+    }
+
+    /// Applies censor, equalizer, and DSP filters inside mpv without overriding each other.
     fn apply_audio_filters(&self) -> bool {
         // Rebuilding the filter chain can take a moment mid-song.
         let mut chain: Vec<Value> = Vec::new();
@@ -422,6 +479,9 @@ impl MpvPlayer {
             chain.push(json!({ "name": "lavfi", "params": { "graph": graph } }));
         }
         if let Some(graph) = self.eq.filter_graph() {
+            chain.push(json!({ "name": "lavfi", "params": { "graph": graph } }));
+        }
+        if let Some(graph) = self.dsp.filter_graph() {
             chain.push(json!({ "name": "lavfi", "params": { "graph": graph } }));
         }
         let filters = if chain.is_empty() {
@@ -467,6 +527,12 @@ impl MpvPlayer {
         }
     }
 
+    pub fn set_pause(&self, paused: bool) {
+        if self.ipc_ready() {
+            let _ = self.send_cmd(json!(["set_property", "pause", paused]));
+        }
+    }
+
     pub fn seek_rel(&self, delta_sec: f64) {
         if self.ipc_ready() {
             let _ = self.send_cmd(json!(["seek", delta_sec, "relative"]));
@@ -494,86 +560,29 @@ impl MpvPlayer {
         }
     }
 
+    /// Returns the latest playback state in O(1) without blocking the UI thread.
     pub fn poll_state(&self) -> PlaybackState {
         if self.child.is_none() || !self.ipc_ready() {
             return PlaybackState::default();
         }
-        // Batch all 4 property queries over ONE IPC connection for low-jitter sync
-        let Some(mut stream) =
-            self.connect_ipc(Duration::from_millis(80), Duration::from_millis(80))
-        else {
-            return PlaybackState::default();
-        };
-
-        let batch = concat!(
-            "{\"command\":[\"get_property\",\"idle-active\"],\"request_id\":1}\n",
-            "{\"command\":[\"get_property\",\"pause\"],\"request_id\":2}\n",
-            "{\"command\":[\"get_property\",\"playback-time\"],\"request_id\":3}\n",
-            "{\"command\":[\"get_property\",\"duration\"],\"request_id\":4}\n"
-        );
-        if stream.write_all(batch.as_bytes()).is_err() {
-            return PlaybackState::default();
-        }
-
-        let mut reader = BufReader::new(stream);
-        let mut buf = String::new();
-        let mut idle = true;
-        let mut paused = true;
-        let mut pos = 0.0f64;
-        let mut dur = 0.0f64;
-        let mut seen = 0u8;
-
-        for _ in 0..24 {
-            if seen == 0b1111 {
-                break;
-            }
-            buf.clear();
-            match reader.read_line(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(&buf) {
-                let ok = v.get("error").and_then(|e| e.as_str()) == Some("success");
-                match v.get("request_id").and_then(|r| r.as_i64()) {
-                    Some(1) => {
-                        seen |= 0b0001;
-                        if ok {
-                            idle = v.get("data").and_then(|d| d.as_bool()).unwrap_or(true);
-                        }
+        if let Ok(guard) = self.cached_pb.lock() {
+            if let Some((ref pb, ts)) = *guard {
+                let mut out = pb.clone();
+                // Extrapolate elapsed time since background IPC sample for low-jitter sync
+                if out.active && !out.paused {
+                    out.pos += ts.elapsed().as_secs_f64() * self.tune.speed;
+                    if out.dur > 0.0 {
+                        out.pos = out.pos.min(out.dur);
                     }
-                    Some(2) => {
-                        seen |= 0b0010;
-                        if ok {
-                            paused = v.get("data").and_then(|d| d.as_bool()).unwrap_or(true);
-                        }
-                    }
-                    Some(3) => {
-                        seen |= 0b0100;
-                        if ok {
-                            pos = v.get("data").and_then(|d| d.as_f64()).unwrap_or(0.0);
-                        }
-                    }
-                    Some(4) => {
-                        seen |= 0b1000;
-                        if ok {
-                            dur = v.get("data").and_then(|d| d.as_f64()).unwrap_or(0.0);
-                        }
-                    }
-                    _ => {}
                 }
+                return out;
             }
         }
-
-        PlaybackState {
-            active: !idle,
-            paused,
-            pos,
-            dur,
-            idle,
-        }
+        PlaybackState::default()
     }
 
     pub fn stop(&mut self) {
+        self.poller_running.store(false, Ordering::SeqCst);
         if self.ipc_ready() {
             let _ = self.send_cmd(json!(["quit"]));
         }
@@ -590,6 +599,94 @@ impl MpvPlayer {
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+fn poll_state_over_ipc(sock_path: &Path) -> PlaybackState {
+    #[cfg(unix)]
+    let Some(mut stream) = UnixStream::connect(sock_path).ok().map(|s| {
+        let _ = s.set_read_timeout(Some(Duration::from_millis(80)));
+        let _ = s.set_write_timeout(Some(Duration::from_millis(80)));
+        s
+    }) else {
+        return PlaybackState::default();
+    };
+    #[cfg(windows)]
+    let Some(mut stream) = win_ipc::PipeStream::connect(sock_path, Duration::from_millis(80))
+        .ok()
+        .map(|mut s| {
+            s.set_read_timeout(Duration::from_millis(80));
+            s
+        })
+    else {
+        return PlaybackState::default();
+    };
+
+    let batch = concat!(
+        "{\"command\":[\"get_property\",\"idle-active\"],\"request_id\":1}\n",
+        "{\"command\":[\"get_property\",\"pause\"],\"request_id\":2}\n",
+        "{\"command\":[\"get_property\",\"playback-time\"],\"request_id\":3}\n",
+        "{\"command\":[\"get_property\",\"duration\"],\"request_id\":4}\n"
+    );
+    if stream.write_all(batch.as_bytes()).is_err() {
+        return PlaybackState::default();
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut buf = String::new();
+    let mut idle = true;
+    let mut paused = true;
+    let mut pos = 0.0f64;
+    let mut dur = 0.0f64;
+    let mut seen = 0u8;
+
+    for _ in 0..24 {
+        if seen == 0b1111 {
+            break;
+        }
+        buf.clear();
+        match reader.read_line(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&buf) {
+            let ok = v.get("error").and_then(|e| e.as_str()) == Some("success");
+            match v.get("request_id").and_then(|r| r.as_i64()) {
+                Some(1) => {
+                    seen |= 0b0001;
+                    if ok {
+                        idle = v.get("data").and_then(|d| d.as_bool()).unwrap_or(true);
+                    }
+                }
+                Some(2) => {
+                    seen |= 0b0010;
+                    if ok {
+                        paused = v.get("data").and_then(|d| d.as_bool()).unwrap_or(true);
+                    }
+                }
+                Some(3) => {
+                    seen |= 0b0100;
+                    if ok {
+                        pos = v.get("data").and_then(|d| d.as_f64()).unwrap_or(0.0);
+                    }
+                }
+                Some(4) => {
+                    seen |= 0b1000;
+                    if ok {
+                        dur = v.get("data").and_then(|d| d.as_f64()).unwrap_or(0.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    PlaybackState {
+        active: !idle,
+        paused,
+        pos,
+        dur,
+        idle,
     }
 }
 

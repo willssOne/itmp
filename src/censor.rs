@@ -263,6 +263,7 @@ mod tests {
             text: String::new(),
             words: vec![word("oh", 10.0), word("shit", 11.0), word("yeah", 12.0)],
             aligned: true,
+            audio_matched: true,
         };
         let c = Censor::default();
         let measured = c.audio_ranges(std::slice::from_ref(&line), 0.0);
