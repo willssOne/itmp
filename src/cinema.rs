@@ -314,6 +314,11 @@ pub struct CinemaState {
     pub active_model_name: Option<String>,
     /// Hyper moments: build-up progress (0..1), beat cut-out amount (0..1), switch flash
     riser_p: f32,
+    /// Model placement: (line, target center x/y px offset from screen center, half-size px)
+    prop_fit: Option<(usize, [f32; 3])>,
+    /// Smoothed placement actually drawn
+    prop_fit_smooth: [f32; 3],
+    view_half_min: f32,
     cutout_amt: f32,
     switch_t: f32,
     last_pos: f64,
@@ -422,6 +427,9 @@ impl Default for CinemaState {
             invert_t: 0.0,
             active_model_name: None,
             riser_p: 0.0,
+            prop_fit: None,
+            prop_fit_smooth: [0.0, 0.0, 0.0],
+            view_half_min: 100.0,
             cutout_amt: 0.0,
             switch_t: 0.0,
             last_pos: 0.0,
@@ -1550,12 +1558,12 @@ impl CinemaState {
                 }
             }
             let line_zoom = if main_indices.len() <= 2 {
-                1.08
+                1.0
             } else if main_indices.len() <= 5 {
-                1.02
+                0.96
             } else {
-                0.98
-            };
+                0.92
+            } * (0.84 + ((h0 >> 40) & 0xFF) as f32 / 255.0 * 0.22);
             let entrance = match ((h0 >> 16).wrapping_add(song_dna)) % 5 {
                 0 => WordEntrance::SlideSlam,
                 1 => WordEntrance::DropBounce,
@@ -2165,9 +2173,8 @@ impl CinemaState {
             if let Some(trig_t) = self.lines[active_li].prop_trigger_t {
                 if pos >= trig_t && self.last_triggered_prop_li != Some(active_li) {
                     self.last_triggered_prop_li = Some(active_li);
-                    let side = self.lines[active_li].prop_side;
                     let (cr, cd, cf) = basis_from_euler(self.cam_yaw, self.cam_pitch, self.cam_roll);
-                    let (p_pos, _) = self.prop_slot(self.cam_pos, cr, cd, cf, side, 0.0, 0.0);
+                    let (p_pos, _) = self.prop_slot(self.cam_pos, cr, cd, cf, 0.0, 0.0);
                     self.beat_flash = self.beat_flash.max(0.18);
                     for _ in 0..12 {
                         if self.particles.len() >= MAX_GPU_PARTS {
@@ -2255,6 +2262,8 @@ impl CinemaState {
                 CinemaStyle::Whip90 => 0.03,
                 CinemaStyle::Drift => 0.015,
             };
+            // Slow procedural breathing: drifts in AND out (±7%), never parked zoomed-in
+            tgt_zoom *= 1.0 + (self.orbit_phase * 0.45 + cam_li as f32 * 1.7).sin() * 0.07;
         }
         let pan_tau = match self.live_style {
             CinemaStyle::Hyper => 0.10,
@@ -2276,7 +2285,7 @@ impl CinemaState {
         }
         self.smooth_zoom += (tgt_zoom - self.smooth_zoom) * (1.0 - (-dt / 0.16).exp());
         // Build-ups creep the camera in (up to +30%) until the drop lands
-        let (word_pan_x, word_pan_y, t_zoom) = (self.pan_x, self.pan_y, self.smooth_zoom * (1.0 + self.riser_p * self.riser_p * 0.3));
+        let (word_pan_x, word_pan_y, t_zoom) = (self.pan_x, self.pan_y, self.smooth_zoom * (1.0 + self.riser_p * self.riser_p * 0.2));
 
         // Follow the active word smoothly along the line's 2D plane + subtle 3D orbital parallax
         let (lr, ld, lf) = basis_from_euler(wl.yaw, wl.pitch, wl.roll);
@@ -2545,17 +2554,26 @@ impl CinemaState {
 
     /// Screen-anchored side slot for the 3D model: a fixed spot on the left/right of the
     /// frame (it never chases the lyric). Returns (world center, world size).
-    fn prop_slot(&self, cam_pos: [f32; 3], right: [f32; 3], down: [f32; 3], fwd: [f32; 3], side: f32, slide: f32, bob: f32) -> ([f32; 3], f32) {
+    /// World position + size for the 3D model at its fitted on-screen spot (screen-anchored,
+    /// so it never chases the lyric). `slide` pushes it out toward the nearest screen edge.
+    fn prop_slot(&self, cam_pos: [f32; 3], right: [f32; 3], down: [f32; 3], fwd: [f32; 3], slide: f32, bob: f32) -> ([f32; 3], f32) {
         const D: f32 = 60.0;
         let fov = self.view_fov.max(0.3);
-        let half_w = self.view_sx_lim * D / fov;
-        let half_h = self.view_sy_lim * D / fov;
-        let x = side * (0.71 + slide * 0.45) * half_w;
-        let y = (-0.04 + bob) * half_h;
-        let c = v_add(cam_pos, v_add(v_scale(fwd, D), v_add(v_scale(right, x), v_scale(down, y))));
-        // Size by screen height, but never wider than the side slot
-        let size = (0.30 * half_h).min(0.20 * half_w);
-        (c, size)
+        let px_to_world = D / (fov * self.view_half_min.max(1.0));
+        let [mut x, mut y, half] = self.prop_fit_smooth;
+        // Slide in from whichever edge is closest
+        if x.abs() >= y.abs() * 1.6 {
+            x += x.signum() * slide * self.view_half_min * 1.2;
+        } else {
+            y += if y == 0.0 { 1.0 } else { y.signum() } * slide * self.view_half_min * 1.2;
+        }
+        y += bob * self.view_half_min;
+        let c = v_add(
+            cam_pos,
+            v_add(v_scale(fwd, D), v_add(v_scale(right, x * px_to_world), v_scale(down, y * px_to_world))),
+        );
+        // Model meshes span about ±1 (±1.4 when spinning): keep them inside the free box
+        (c, half.max(6.0) * px_to_world * 0.72)
     }
 
     /// Hyper plan for the line on screen: (section label, director's note)
@@ -2676,17 +2694,19 @@ impl CinemaState {
         let sy_lim = (ph * 0.5 / half_min).max(0.8);
         let stage_d = 68.0f32;
         // Leave room for the off-center framing spot and letterbox bars
-        let mut avail_x = (0.93 - wl_fit.frame_x.abs()).min(0.74);
+        // Looser framing: the active word fills ~55% of the frame instead of ~75%,
+        // leaving room for the zoom-ins (beats, build-ups, punches) to actually read as zooms
+        let mut avail_x = (0.90 - wl_fit.frame_x.abs()).min(0.56);
         if wl_fit.prop.is_some() || wl_fit.custom_model.is_some() {
-            // Keep the lyric clear of the model's side slot (which starts ~0.52 across)
-            avail_x = avail_x.min(0.50 - wl_fit.prop_side * wl_fit.frame_x).max(0.30);
+            avail_x = avail_x.min(0.52 - wl_fit.prop_side * wl_fit.frame_x).max(0.30);
         }
-        let avail_y = (0.90 - wl_fit.frame_y.abs() - self.letterbox * 0.22).clamp(0.35, 0.70);
+        let avail_y = (0.88 - wl_fit.frame_y.abs() - self.letterbox * 0.22).clamp(0.32, 0.52);
         let fit_x = (sx_lim * avail_x * stage_d) / eff_hw;
         let fit_y = (sy_lim * avail_y * stage_d) / eff_hh;
         self.view_sx_lim = sx_lim;
         self.view_sy_lim = sy_lim;
-        let target_fit = fit_x.min(fit_y).clamp(0.62, 2.05);
+        let target_fit = fit_x.min(fit_y).clamp(0.58, 1.55);
+        self.view_half_min = half_min;
         let now = std::time::Instant::now();
         let rdt = self
             .last_render
@@ -2701,7 +2721,7 @@ impl CinemaState {
             let tau = if target_fit < self.fit_fov { 0.07 } else { 0.18 };
             self.fit_fov += (target_fit - self.fit_fov) * (1.0 - (-rdt / tau).exp());
         }
-        let fov_scale = (self.fit_fov * self.cam_zoom).clamp(0.58, 2.35);
+        let fov_scale = (self.fit_fov * self.cam_zoom).clamp(0.52, 1.85);
         self.view_fov = fov_scale;
 
         let motion = (self.vel_yaw.abs() * 0.42
@@ -2808,11 +2828,82 @@ impl CinemaState {
             };
 
             if show_prop {
+                // ── Find where the model FITS: the biggest empty box on screen that doesn't
+                // touch this line's lyrics (all of them, sung or not) or the letterbox bars.
+                let (tl_r, tl_d, _) = {
+                    let cl = &self.lines[active_li];
+                    basis_from_euler(cl.yaw, cl.pitch, cl.roll)
+                };
+                let line_center = self.lines[active_li].center;
+                let (mut bx0, mut bx1, mut by0, mut by1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                for w in self.words.iter().filter(|w| w.line_idx == active_li && w.px_w > 0.0) {
+                    let wc = v_add(line_center, v_add(v_scale(tl_r, w.local_x), v_scale(tl_d, w.local_y)));
+                    let (hw, hh) = (w.px_w * 0.5 * w.scale + 3.0, 3.5 * w.scale + 3.0);
+                    for (sx_c, sy_c) in [(-hw, -hh), (hw, -hh), (-hw, hh), (hw, hh)] {
+                        let c = v_add(wc, v_add(v_scale(tl_r, sx_c), v_scale(tl_d, sy_c)));
+                        if let Some((x, y, _)) = project_3d(c, cam_pos, cam_right, cam_down, cam_fwd, fov_scale, cx, cy, half_min) {
+                            bx0 = bx0.min(x - cx);
+                            bx1 = bx1.max(x - cx);
+                            by0 = by0.min(y - cy);
+                            by1 = by1.max(y - cy);
+                        }
+                    }
+                }
+                let have_text = bx0 < bx1;
+                let margin = 6.0;
+                let bar = self.letterbox * ph * 0.11;
+                let (hw_s, hh_s) = (pw * 0.5 - 3.0, ph * 0.5 - 3.0 - bar);
+                let max_half = (ph * 0.5 * 0.40).min(pw * 0.5 * 0.30);
+                let fit_at = |x: f32, y: f32| -> f32 {
+                    let edge = (hw_s - x.abs()).min(hh_s - y.abs());
+                    let text = if have_text {
+                        let (rx, ry) = ((bx0 + bx1) * 0.5, (by0 + by1) * 0.5);
+                        let (rw, rh) = ((bx1 - bx0) * 0.5 + margin, (by1 - by0) * 0.5 + margin);
+                        ((x - rx).abs() - rw).max((y - ry).abs() - rh)
+                    } else {
+                        f32::MAX
+                    };
+                    edge.min(text).min(max_half)
+                };
+                let mut best = ([0.0f32, 0.0], f32::MIN, f32::MIN);
+                let prev = self.prop_fit.filter(|p| p.0 == true_li).map(|p| p.1);
+                for gx in -8..=8 {
+                    for gy in -6..=6 {
+                        let (x, y) = (gx as f32 / 8.0 * hw_s * 0.92, gy as f32 / 6.0 * hh_s * 0.9);
+                        let s = fit_at(x, y);
+                        // Prefer big boxes, a little toward the model's planned side, and
+                        // staying put if we already had a spot
+                        let mut score = s + x * wl.prop_side * 0.02;
+                        if let Some(p) = prev {
+                            score -= ((x - p[0]).hypot(y - p[1])) * 0.05;
+                        }
+                        if score > best.2 {
+                            best = ([x, y], s, score);
+                        }
+                    }
+                }
+                let target = match prev {
+                    // Keep the current spot while it still fits reasonably well
+                    Some(p) if fit_at(p[0], p[1]) >= best.1 * 0.75 && fit_at(p[0], p[1]) > 10.0 => {
+                        [p[0], p[1], fit_at(p[0], p[1]).max(10.0)]
+                    }
+                    _ => [best.0[0], best.0[1], best.1.max(10.0)],
+                };
+                let fresh = self.prop_fit.map(|p| p.0) != Some(true_li);
+                self.prop_fit = Some((true_li, target));
+                if fresh {
+                    self.prop_fit_smooth = target;
+                } else {
+                    for k in 0..3 {
+                        self.prop_fit_smooth[k] += (target[k] - self.prop_fit_smooth[k]) * 0.12;
+                    }
+                }
+
                 let slide = (1.0 - pop_scale.min(1.0)).max(0.0);
-                let bob = (phase * 1.3).sin() * 0.03;
+                let bob = (phase * 1.3).sin() * 0.015;
                 let (prop_center, size) =
-                    self.prop_slot(cam_pos, cam_right, cam_down, cam_fwd, wl.prop_side, slide, bob);
-                let prop_scale = size * pop_scale.max(0.35) * (1.0 + bass * 0.10);
+                    self.prop_slot(cam_pos, cam_right, cam_down, cam_fwd, slide, bob);
+                let prop_scale = size * pop_scale.max(0.35) * (1.0 + bass * 0.06);
                 let (sy, cy_s) = self.prop_spin.sin_cos();
                 let (sx, cx_s) = (0.26 + (self.prop_spin * 0.5).sin() * 0.18).sin_cos();
 
