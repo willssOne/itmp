@@ -1,0 +1,337 @@
+//! Optional AI spatial 5.1 surround (Dolby Digital AC-3) encoder.
+//!
+//! Runs `scripts/surround51.py` (Meta HTDemucs 6-stem neural source separation +
+//! per-stem spatial 5.1 localization + FFmpeg 640 kbps 48 kHz AC-3 encoding) in its
+//! own virtualenv, one song at a time, and caches `<stem>.51.ac3` beside the track.
+
+use crate::cache::home_dir;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::{
+    collections::VecDeque,
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Condvar, Mutex},
+    thread,
+};
+
+const SCRIPT: &str = include_str!("../scripts/surround51.py");
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodeInfo {
+    pub device: String,
+    pub elapsed_sec: f64,
+    pub bitrate: String,
+}
+
+fn surround_home() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("itmp-surround");
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join("itmp-surround");
+        }
+    }
+    home_dir().join(".local/share").join("itmp-surround")
+}
+
+fn python() -> PathBuf {
+    #[cfg(windows)]
+    {
+        surround_home().join("venv").join("Scripts").join("python.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        surround_home().join("venv/bin/python")
+    }
+}
+
+fn ready_marker() -> PathBuf {
+    surround_home().join(".ready")
+}
+
+pub fn available() -> bool {
+    python().is_file() && ready_marker().is_file()
+}
+
+pub fn ac3_path(dir: &Path, filename: &str) -> PathBuf {
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    dir.join(format!("{stem}.51.ac3"))
+}
+
+pub fn has_ac3(dir: &Path, filename: &str) -> bool {
+    ac3_path(dir, filename).is_file()
+}
+
+pub fn needs_encode(dir: &Path, filename: &str) -> bool {
+    !has_ac3(dir, filename)
+}
+
+/// Encodes any local audio file to a 6-channel 48 kHz Dolby Digital 5.1 AC-3 file.
+pub fn encode_file(input: &Path, output: &Path) -> Result<EncodeInfo, String> {
+    if !available() {
+        return Err("AI 5.1 Surround is not installed (run `itmp setup-surround`)".into());
+    }
+    if !input.is_file() {
+        return Err(format!("input audio file not found: {}", input.display()));
+    }
+    let home = surround_home();
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    let script = home.join("surround51.py");
+    fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
+
+    let mut cmd = Command::new(python());
+    cmd.arg("-I")
+        .arg(&script)
+        .arg(input)
+        .arg(output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            #[cfg(target_os = "linux")]
+            prctl(1, 9, 0, 0, 0);
+            extern "C" {
+                fn nice(inc: i32) -> i32;
+            }
+            nice(10);
+            Ok(())
+        });
+    }
+    #[cfg(windows)]
+    {
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+    }
+
+    let run = cmd.output().map_err(|e| e.to_string())?;
+    if !run.status.success() {
+        let err = String::from_utf8_lossy(&run.stderr);
+        let line = err
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("AI 5.1 surround encoding failed");
+        return Err(line.to_string());
+    }
+    if !output.is_file() {
+        return Err("AI 5.1 encoder did not produce an AC-3 file".into());
+    }
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let parsed: Option<serde_json::Value> = stdout
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str(l).ok());
+    Ok(EncodeInfo {
+        device: parsed
+            .as_ref()
+            .and_then(|v| v["device"].as_str())
+            .unwrap_or("cpu")
+            .to_string(),
+        elapsed_sec: parsed
+            .as_ref()
+            .and_then(|v| v["elapsed_sec"].as_f64())
+            .unwrap_or(0.0),
+        bitrate: parsed
+            .as_ref()
+            .and_then(|v| v["bitrate"].as_str())
+            .unwrap_or("640k")
+            .to_string(),
+    })
+}
+
+/// Encodes one library track into `<stem>.51.ac3`.
+pub fn encode_track(dir: &Path, filename: &str) -> Result<EncodeInfo, String> {
+    encode_file(&dir.join(filename), &ac3_path(dir, filename))
+}
+
+/// Encodes many library tracks in a single Python process (loads HTDemucs onto GPU once).
+pub fn encode_batch(dir: &Path, filenames: &[String]) -> Result<(), String> {
+    if filenames.is_empty() {
+        return Ok(());
+    }
+    if !available() {
+        return Err("Run `itmp setup-surround` first.".into());
+    }
+    let home = surround_home();
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    let script = home.join("surround51.py");
+    fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
+
+    let jobs: Vec<serde_json::Value> = filenames
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "name": f,
+                "audio": dir.join(f),
+                "out": ac3_path(dir, f),
+            })
+        })
+        .collect();
+    let manifest = home.join(format!("batch-{}.json", std::process::id()));
+    let body = serde_json::to_string(&jobs).map_err(|e| e.to_string())?;
+    fs::write(&manifest, body).map_err(|e| e.to_string())?;
+
+    let status = Command::new(python())
+        .arg("-I")
+        .arg(&script)
+        .arg("--batch")
+        .arg(&manifest)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| e.to_string());
+    let _ = fs::remove_file(&manifest);
+    match status? {
+        s if s.success() => Ok(()),
+        s => Err(format!("batch 5.1 surround encoding failed: {s}")),
+    }
+}
+
+type Queue = Arc<(Mutex<VecDeque<String>>, Condvar)>;
+
+pub struct SurroundEncoder {
+    queue: Queue,
+}
+
+impl SurroundEncoder {
+    pub fn start(
+        dir: PathBuf,
+        done: impl Fn(String, Result<EncodeInfo, String>) + Send + 'static,
+    ) -> Self {
+        let queue: Queue = Arc::default();
+        let jobs = queue.clone();
+        thread::spawn(move || loop {
+            let next = {
+                let (lock, wake) = &*jobs;
+                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while q.is_empty() {
+                    q = wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+                q.front().cloned()
+            };
+            let Some(name) = next else { continue };
+            if available() && needs_encode(&dir, &name) {
+                let result = encode_track(&dir, &name);
+                done(name.clone(), result);
+            }
+            let (lock, _) = &*jobs;
+            lock.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|f| f != &name);
+        });
+        Self { queue }
+    }
+
+    /// Prioritizes a track right behind the currently running job (if any).
+    pub fn request(&self, filename: &str) {
+        let (lock, wake) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if q.front().map(String::as_str) != Some(filename) {
+            q.retain(|f| f != filename);
+            let at = q.len().min(1);
+            q.insert(at, filename.to_string());
+        }
+        wake.notify_one();
+    }
+
+    /// Queues a track behind everything already waiting.
+    pub fn request_later(&self, filename: &str) {
+        let (lock, wake) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.iter().any(|f| f == filename) {
+            q.push_back(filename.to_string());
+        }
+        wake.notify_one();
+    }
+
+    pub fn is_pending(&self, filename: &str) -> bool {
+        let (lock, _) = &*self.queue;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|f| f == filename)
+    }
+}
+
+/// `itmp setup-surround`: installs the isolated AI 5.1 surround venv (HTDemucs + SciPy + PyTorch CUDA)
+/// and pre-downloads the 6-stem Transformer weights so encoding works immediately.
+pub fn setup() -> Result<(), String> {
+    let home = surround_home();
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    let venv = home.join("venv");
+    let run = |cmd: &mut Command| -> Result<(), String> {
+        match cmd.status() {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(format!("command failed: {s}")),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+
+    let has_uv = Command::new("uv")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .status()
+        .is_ok();
+
+    if has_uv {
+        if !python().is_file() {
+            run(Command::new("uv").args(["venv", "--python", "3.12"]).arg(&venv))?;
+        }
+        // PyPI torch on x86_64 Linux ships with CUDA 12 support automatically; install demucs without
+        // letting torchaudio/lameenc pin conflicts break Python 3.12.
+        run(Command::new("uv")
+            .args(["pip", "install", "--python"])
+            .arg(python())
+            .args(["torch", "torchaudio", "scipy", "numpy", "demucs"]))?;
+    } else {
+        if !python().is_file() {
+            let py = if cfg!(windows) { "python" } else { "python3" };
+            run(Command::new(py).args(["-m", "venv"]).arg(&venv))?;
+        }
+        run(Command::new(python())
+            .args(["-m", "pip", "install", "torch", "torchaudio", "scipy", "numpy", "demucs"]))?;
+    }
+
+    let script = home.join("surround51.py");
+    fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
+    run(Command::new(python()).arg("-I").arg(&script).arg("--warmup"))?;
+
+    fs::write(ready_marker(), "htdemucs_6s\n").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_ac3_path_replaces_audio_extension() {
+        let dir = Path::new("/tmp/music");
+        assert_eq!(
+            ac3_path(dir, "Daft-Punk-Get-Lucky-4D7u5KF7SP8.webm"),
+            PathBuf::from("/tmp/music/Daft-Punk-Get-Lucky-4D7u5KF7SP8.51.ac3")
+        );
+        assert_eq!(
+            ac3_path(dir, "01-Cmon.m4a"),
+            PathBuf::from("/tmp/music/01-Cmon.51.ac3")
+        );
+    }
+}

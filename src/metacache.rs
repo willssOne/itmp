@@ -21,6 +21,8 @@ use std::{
 
 const SEARCH_TTL_SECS: u64 = 24 * 60 * 60;
 const MAX_CACHED_SEARCHES: usize = 30;
+/// Bumped whenever the search backend changes so stale video-based entries refresh automatically.
+const SEARCH_CACHE_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cached<T> {
@@ -31,6 +33,8 @@ pub struct Cached<T> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CachedSearch {
     pub fetched_at: u64,
+    #[serde(default)]
+    pub version: u8,
     #[serde(default)]
     pub songs: Vec<SearchResult>,
     #[serde(default)]
@@ -275,6 +279,9 @@ impl MetaCache {
     pub fn get_search(&self, query: &str) -> Option<&CachedSearch> {
         let key = search_key(query);
         let entry = self.searches.get(&key)?;
+        if entry.version < SEARCH_CACHE_VERSION {
+            return None;
+        }
         if now_ts().saturating_sub(entry.fetched_at) > SEARCH_TTL_SECS {
             return None;
         }
@@ -291,6 +298,7 @@ impl MetaCache {
         }
         let entry = self.searches.entry(key).or_default();
         entry.fetched_at = now_ts();
+        entry.version = SEARCH_CACHE_VERSION;
         entry.songs = songs;
         self.trim_searches();
         self.save(dir);
@@ -303,6 +311,7 @@ impl MetaCache {
         }
         let entry = self.searches.entry(key).or_default();
         entry.fetched_at = now_ts();
+        entry.version = SEARCH_CACHE_VERSION;
         entry.albums = albums;
         self.trim_searches();
         self.save(dir);

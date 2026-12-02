@@ -883,7 +883,11 @@ fn search_view(f: &mut Frame, app: &mut App, area: Rect) {
                 let saved = app.saved_ids.contains(&r.id) || app.is_saved(&title, &artist, r.seconds());
                 let mut row = Row::new(&t, title);
                 row.thumb = app.thumbs.get(&format!("yt:{}", r.id)).cloned();
-                row.artist = r.uploader.clone();
+                row.artist = if artist.is_empty() { r.uploader.clone() } else { artist };
+                row.album = r.album.clone();
+                if let Some(src) = r.source_label() {
+                    row.meta = src.into();
+                }
                 row.right = (r.duration.clone(), fg(t.dim));
                 if saved {
                     row.badge = ("* saved".into(), fg(t.accent));
@@ -1131,7 +1135,7 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(7),
-                Constraint::Length(4),
+                Constraint::Length(5),
                 Constraint::Length(3),
                 Constraint::Min(6),
             ])
@@ -1183,12 +1187,20 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
                 Some(ButtonAction::SetupWhisperSync),
             ));
         }
+        if !crate::surround::available() {
+            storage_btns.push((
+                " Setup AI 5.1 AC3 ".into(),
+                pill(&t, false, t.gold),
+                Some(ButtonAction::SetupSurround51),
+            ));
+        }
         button_row(f, &mut app.hits.buttons, by, storage_btns);
 
         // Content filter and picture quality
         f.render_widget(panel_fx(app, "Filter & display", false), rows[1]);
         let body = inner(rows[1]);
         let on = app.lib.censor;
+        let sur_on = app.lib.surround_51;
         button_row(
             f,
             &mut app.hits.buttons,
@@ -1204,10 +1216,22 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
                     pill(&t, false, t.accent),
                     Some(ButtonAction::CensorStyle),
                 ),
+            ],
+        );
+        button_row(
+            f,
+            &mut app.hits.buttons,
+            Rect::new(body.x + 1, body.y + 1, body.width.saturating_sub(2), 1),
+            vec![
                 (
-                    if app.lib.hyper_auto_off { " Auto Hyper-Analyze: OFF " } else { " Auto Hyper-Analyze: ON " }.into(),
+                    if app.lib.hyper_auto_off { " Auto Hyper: OFF " } else { " Auto Hyper: ON " }.into(),
                     pill(&t, !app.lib.hyper_auto_off, t.gold),
                     Some(ButtonAction::ToggleHyperAuto),
+                ),
+                (
+                    if sur_on { " AI 5.1 AC3: ON " } else { " AI 5.1 AC3: OFF " }.into(),
+                    pill(&t, sur_on, t.accent),
+                    Some(ButtonAction::ToggleSurround51),
                 ),
             ],
         );
@@ -1221,7 +1245,7 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
         let images = format!(" Images: {}{hyper_state}", app.art.describe());
         f.render_widget(
             Paragraph::new(Span::styled(fit(&images, body.width as usize), fg(t.dim))),
-            Rect::new(body.x, body.y + 1, body.width, 1),
+            Rect::new(body.x, body.y + 2, body.width, 1),
         );
 
         // Spotify
@@ -1314,7 +1338,7 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
             "Browse & QoL",
             &[
                 (":  ^P", "Command Palette (search all)"),
-                ("/  s", "search YouTube / Spotify"),
+                ("/  s", "search songs / Spotify"),
                 ("F  ^F", "filter library live"),
                 ("o  J", "cycle sort / jump to playing"),
                 ("H  F1", "keybinds cheat sheet"),
@@ -2206,12 +2230,17 @@ fn visualizer_view(f: &mut Frame, app: &mut App, area: Rect) {
                 Rect::new(d_in.x + 1, d_in.y, d_in.width.saturating_sub(2), 1),
                 vec![
                     (
+                        " 5.1 AC3 ".into(),
+                        pill(&t, app.lib.surround_51, t.accent),
+                        Some(ButtonAction::ToggleSurround51),
+                    ),
+                    (
                         format!(" d Reverb: {} ", dsp.reverb.label()),
                         pill(&t, dsp.reverb != crate::dsp::ReverbMode::Off, t.accent),
                         Some(ButtonAction::CycleReverb),
                     ),
                     (
-                        " 8 8D Spatial ".into(),
+                        " 8 8D ".into(),
                         pill(&t, dsp.spatial_8d, t.gold),
                         Some(ButtonAction::Toggle8D),
                     ),
@@ -2236,7 +2265,7 @@ fn visualizer_view(f: &mut Frame, app: &mut App, area: Rect) {
                         Some(ButtonAction::ToggleNormalize),
                     ),
                     (
-                        " Reset FX ".into(),
+                        " Reset ".into(),
                         pill(&t, false, t.dim),
                         Some(ButtonAction::DspReset),
                     ),
@@ -3081,6 +3110,27 @@ fn tune_row(f: &mut Frame, app: &mut App, area: Rect) {
         ),
         (" ".into(), fg(t.dim), None),
         (
+            {
+                let cur_pending = app
+                    .player
+                    .current_file
+                    .as_deref()
+                    .is_some_and(|f| app.surround_encoder.is_pending(f));
+                if app.lib.surround_51 && app.player.playing_surround {
+                    " 5.1 AC3 ".into()
+                } else if app.lib.surround_51 && cur_pending {
+                    " 5.1… ".into()
+                } else if app.lib.surround_51 {
+                    " 5.1 ON ".into()
+                } else {
+                    " 5.1 ".into()
+                }
+            },
+            pill(&t, app.lib.surround_51, t.accent),
+            Some(ButtonAction::ToggleSurround51),
+        ),
+        (" ".into(), fg(t.dim), None),
+        (
             if app.ab_loop.is_active() {
                 " A-B ● ".into()
             } else if app.ab_loop.a.is_some() {
@@ -3494,7 +3544,7 @@ fn help_popup(f: &mut Frame, app: &mut App) {
                 ("J", "Jump to playing track"),
                 ("W  Q", "Play next / append queue"),
                 ("Shift+↑/↓ C", "Reorder / clear queue"),
-                ("/  s", "Search YouTube / Spotify"),
+                ("/  s", "Search songs / Spotify"),
             ],
         ),
     ];

@@ -179,24 +179,34 @@ impl AudioDsp {
     }
 
     /// Compiles enabled DSP effects into an FFmpeg `lavfi` filter graph.
+    #[cfg(test)]
     pub fn filter_graph(&self) -> Option<String> {
+        self.filter_graph_for_channels(false)
+    }
+
+    /// Compiles enabled DSP effects into an FFmpeg `lavfi` filter graph.
+    /// When `surround_51` is true, stereo-only filters (`stereotools`, `extrastereo`,
+    /// `pan=stereo`, `apulsator`) are skipped so 6 discrete 5.1 channels stay intact.
+    pub fn filter_graph_for_channels(&self, surround_51: bool) -> Option<String> {
         if !self.is_active() {
             return None;
         }
         let mut parts: Vec<&'static str> = Vec::with_capacity(6);
-        if self.vocal_cut {
+        if self.vocal_cut && !surround_51 {
             parts.push("stereotools=mlev=0.05");
         }
         if let Some(f) = self.tone.filter() {
             parts.push(f);
         }
-        if let Some(f) = self.stereo.filter() {
-            parts.push(f);
+        if !surround_51 {
+            if let Some(f) = self.stereo.filter() {
+                parts.push(f);
+            }
         }
         if let Some(f) = self.reverb.filter() {
             parts.push(f);
         }
-        if self.spatial_8d {
+        if self.spatial_8d && !surround_51 {
             parts.push("apulsator=mode=sine:hz=0.14:amount=0.85");
         }
         if self.normalize {

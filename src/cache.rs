@@ -7,7 +7,7 @@ use std::{
 };
 
 pub const DEFAULT_MAX_MB: u64 = 500;
-pub const AUDIO_EXTS: &[&str] = &["webm", "opus", "m4a", "mp3", "ogg", "flac"];
+pub const AUDIO_EXTS: &[&str] = &["webm", "opus", "m4a", "mp3", "ogg", "flac", "wav", "alac", "aac"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackEntry {
@@ -95,6 +95,9 @@ pub struct Library {
     /// Auto Hyper-Analyze is ON unless this is set
     #[serde(default)]
     pub hyper_auto_off: bool,
+    /// Optional AI spatial 5.1 surround (Dolby Digital AC-3) encoder & playback.
+    #[serde(default)]
+    pub surround_51: bool,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -330,6 +333,7 @@ pub fn remove_track_files(dir: &Path, filename: &str) {
     if let Some(stem) = Path::new(filename).file_stem().and_then(|s| s.to_str()) {
         let _ = fs::remove_file(dir.join(format!("{stem}.lrc")));
         let _ = fs::remove_file(dir.join(format!("{stem}.words.json")));
+        let _ = fs::remove_file(dir.join(format!("{stem}.51.ac3")));
         for ext in ["jpg", "jpeg", "png", "webp"] {
             let _ = fs::remove_file(dir.join(format!("{stem}.{ext}")));
         }

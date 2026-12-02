@@ -20,6 +20,7 @@ mod props3d;
 mod qol;
 mod repair;
 mod spotify;
+mod surround;
 mod sync;
 mod tempo;
 mod theme;
@@ -38,7 +39,7 @@ use cache::{
 use art::{cached_remote_image, fetch_remote_image_to_temp, Art};
 use downloader::{
     download_and_cache_track, expand_local_path, fetch_spotify_metadata, import_local_music,
-    parse_spotify_export_file, search_youtube, SearchResult, SpotifyTrackSpec,
+    parse_spotify_export_file, search_songs, SearchResult, SpotifyTrackSpec,
 };
 use genius::{fetch_song_annotations, match_lyric_annotation, GeniusSongAnnotations};
 use lyrics::{load_lrc, AudioEnvelope, LrcLine};
@@ -180,6 +181,8 @@ enum WorkerMsg {
     LyricsFetched(String, bool),
     LyricsAligned(String, Vec<LrcLine>),
     SyncSetupDone(Result<(), String>),
+    SurroundDone(String, Result<surround::EncodeInfo, String>),
+    SurroundSetupDone(Result<(), String>),
     SpectrumReady(String, Option<visualizer::AudioSpectrum>),
     /// (file, result, started by hand?)
     HyperDone(String, Result<hyper::HyperPlan, String>, bool),
@@ -207,7 +210,7 @@ enum WorkerMsg {
 #[derive(Debug, Clone, Default)]
 struct Job {
     id: u64,
-    /// A watch URL, or `ytsearch1:...` to let the downloader pick the best upload.
+    /// A direct audio URL, or `audiosearch:` to let the downloader pick the best official audio track.
     source: String,
     title: String,
     artist: String,
@@ -222,7 +225,7 @@ struct Job {
 impl Job {
     fn from_spec(tr: &SpotifyTrackSpec, cover: Option<&str>) -> Self {
         Job {
-            source: "ytsearch1:".into(),
+            source: "audiosearch:".into(),
             title: tr.title.clone(),
             artist: tr.artist.clone(),
             album: tr.album.clone(),
@@ -235,11 +238,13 @@ impl Job {
     fn from_upload(item: &SearchResult) -> Self {
         let (title, artist) = item.song_name();
         Job {
-            source: format!("https://www.youtube.com/watch?v={}", item.id),
+            source: item.source_url(),
             title,
             artist,
-            // The search thumbnail is tiny; the download supplies a large one.
-            cover: None,
+            album: item.album.clone(),
+            // Use catalog square cover art when available; otherwise let the download supply full-res art.
+            cover: (!item.thumbnail.is_empty() && item.official_audio)
+                .then(|| item.thumbnail.clone()),
             duration_sec: item.seconds(),
             ..Job::default()
         }
@@ -318,6 +323,8 @@ enum ButtonAction {
     SettingsTab(SettingsTab),
     EffectPreset(effects::EffectPreset),
     SetupWhisperSync,
+    ToggleSurround51,
+    SetupSurround51,
     ArtistImportAll,
     ArtistTab(ArtistTab),
     SearchTab(SearchTab),
@@ -415,6 +422,7 @@ struct App {
     play_when_ready: Option<u64>,
 
     aligner: sync::Aligner,
+    surround_encoder: surround::SurroundEncoder,
     /// Title key -> (artist, seconds) of everything downloaded, for "saved" marks.
     saved: HashMap<String, Vec<(String, u64)>>,
     saved_ids: HashSet<String>,
@@ -542,6 +550,12 @@ impl App {
                 let _ = tx.send(WorkerMsg::Synced(file, res));
             })
         };
+        let surround_encoder = {
+            let tx = tx.clone();
+            surround::SurroundEncoder::start(dir.clone(), move |file, res| {
+                let _ = tx.send(WorkerMsg::SurroundDone(file, res));
+            })
+        };
         {
             let dir = dir.clone();
             let tx = tx.clone();
@@ -578,6 +592,7 @@ impl App {
             next_job_id: 0,
             play_when_ready: None,
             aligner,
+            surround_encoder,
             saved: HashMap::new(),
             saved_ids: HashSet::new(),
             focus: Focus::Main,
@@ -1188,7 +1203,14 @@ impl App {
                 let _ = tx.send(WorkerMsg::SpectrumReady(spec_name, spec));
             });
         }
-        match self.player.play_file(&full, fname) {
+        let play_path = self.playback_path(fname);
+        let encoding_51 = if self.lib.surround_51 && surround::available() && surround::needs_encode(&self.dir, fname) {
+            self.surround_encoder.request(fname);
+            true
+        } else {
+            false
+        };
+        match self.player.play_file(&play_path, fname) {
             Ok(()) => {
                 self.ab_loop.clear();
                 self.was_playing_file = true;
@@ -1216,7 +1238,14 @@ impl App {
                     } else {
                         ""
                     };
-                    self.set_notice(format!("Playing: {label}{unfiltered}"));
+                    let surround_note = if self.player.playing_surround {
+                        "  [5.1 AC-3]"
+                    } else if encoding_51 {
+                        "  [AI 5.1 encoding...]"
+                    } else {
+                        ""
+                    };
+                    self.set_notice(format!("Playing: {label}{surround_note}{unfiltered}"));
                 }
                 if rebuild_up {
                     self.rebuild_upcoming(Some(fname));
@@ -1880,11 +1909,73 @@ impl App {
     }
 
     /// Time the next song's words in the background before it starts.
+    fn playback_path(&self, fname: &str) -> PathBuf {
+        if self.lib.surround_51 && surround::has_ac3(&self.dir, fname) {
+            surround::ac3_path(&self.dir, fname)
+        } else {
+            self.dir.join(fname)
+        }
+    }
+
+    fn toggle_surround_51(&mut self) {
+        if !self.lib.surround_51 && !surround::available() {
+            self.start_surround_setup();
+            return;
+        }
+        let on = self.edit(|lib| {
+            lib.surround_51 = !lib.surround_51;
+            lib.surround_51
+        });
+        if let Some(cur) = self.player.current_file.clone() {
+            if on {
+                if surround::has_ac3(&self.dir, &cur) {
+                    let target = surround::ac3_path(&self.dir, &cur);
+                    let pos = self.smooth_pos.max(self.pb.pos);
+                    if self.player.swap_file_preserve_pos(&target, &cur, pos, self.pb.paused).is_ok() {
+                        self.set_notice("AI 5.1 Surround ON — playing Dolby Digital 5.1 AC-3");
+                    }
+                } else {
+                    self.surround_encoder.request(&cur);
+                    self.set_notice("AI 5.1 Surround ON — separating stems & encoding 5.1 AC-3...");
+                }
+                self.prepare_next();
+            } else {
+                if self.player.playing_surround {
+                    let target = self.dir.join(&cur);
+                    let pos = self.smooth_pos.max(self.pb.pos);
+                    let _ = self.player.swap_file_preserve_pos(&target, &cur, pos, self.pb.paused);
+                }
+                self.set_notice("AI 5.1 Surround OFF — restored stereo playback");
+            }
+        } else {
+            self.set_notice(if on {
+                "AI 5.1 Surround ON — tracks will play in Dolby Digital 5.1 AC-3"
+            } else {
+                "AI 5.1 Surround OFF"
+            });
+        }
+    }
+
+    fn start_surround_setup(&mut self) {
+        if self.busy || surround::available() {
+            return;
+        }
+        self.busy = true;
+        self.set_notice("Installing AI 5.1 Surround (HTDemucs 6-stem + PyTorch CUDA)...");
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(WorkerMsg::SurroundSetupDone(surround::setup()));
+        });
+    }
+
     fn prepare_next(&mut self) {
         let next = self.queue.front().or_else(|| self.upcoming.front());
         if let Some(file) = next {
             if sync::available() && sync::needs_alignment(&self.dir, file) {
                 self.aligner.request_later(file);
+            }
+            if self.lib.surround_51 && surround::available() && surround::needs_encode(&self.dir, file) {
+                self.surround_encoder.request_later(file);
             }
         }
     }
@@ -2070,6 +2161,14 @@ impl App {
             "DSP".into(),
             format!("Reverb: cycle (now {})", self.lib.dsp.reverb.label()),
             ButtonAction::CycleReverb,
+        ));
+        all.push((
+            "DSP".into(),
+            format!(
+                "AI 5.1 Surround (Dolby Digital AC-3): toggle (now {})",
+                if self.lib.surround_51 { "ON" } else { "OFF" }
+            ),
+            ButtonAction::ToggleSurround51,
         ));
         all.push((
             "DSP".into(),
@@ -2584,6 +2683,7 @@ impl App {
                     } else {
                         let jobs: Vec<(String, String)> = list
                             .iter()
+                            .filter(|r| !r.thumbnail.is_empty())
                             .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone()))
                             .collect();
                         self.search_results = list;
@@ -2738,6 +2838,42 @@ impl App {
                 WorkerMsg::SyncSetupDone(Err(e)) => {
                     self.busy = false;
                     self.set_notice(format!("Whisper sync setup failed: {e}"));
+                }
+                WorkerMsg::SurroundDone(fname, Ok(info)) => {
+                    if self.lib.surround_51
+                        && self.player.current_file.as_deref() == Some(fname.as_str())
+                        && !self.player.playing_surround
+                        && surround::has_ac3(&self.dir, &fname)
+                    {
+                        let ac3 = surround::ac3_path(&self.dir, &fname);
+                        let pos = self.smooth_pos.max(self.pb.pos);
+                        if self.player.swap_file_preserve_pos(&ac3, &fname, pos, self.pb.paused).is_ok() {
+                            self.set_notice(format!(
+                                "AI 5.1 AC-3 ready ({}, {:.1}s) — switched to Dolby Digital 5.1",
+                                info.device, info.elapsed_sec
+                            ));
+                        }
+                    }
+                }
+                WorkerMsg::SurroundDone(fname, Err(e)) => {
+                    if self.player.current_file.as_deref() == Some(fname.as_str()) {
+                        self.set_notice(format!("AI 5.1 encode failed: {e}"));
+                    }
+                }
+                WorkerMsg::SurroundSetupDone(Ok(())) => {
+                    self.busy = false;
+                    self.edit(|lib| lib.surround_51 = true);
+                    self.set_notice("AI 5.1 Surround installed and ON!");
+                    if let Some(cur) = self.player.current_file.clone() {
+                        if surround::needs_encode(&self.dir, &cur) {
+                            self.surround_encoder.request(&cur);
+                        }
+                    }
+                    self.prepare_next();
+                }
+                WorkerMsg::SurroundSetupDone(Err(e)) => {
+                    self.busy = false;
+                    self.set_notice(format!("AI 5.1 setup failed: {e}"));
                 }
                 WorkerMsg::HyperDone(fname, res, manual) => {
                     self.hyper_running = None;
@@ -3140,7 +3276,7 @@ impl App {
         self.status = "Logged out of Spotify OAuth (saved public links kept).".into();
     }
 
-    fn start_youtube_search(&mut self) {
+    fn start_search(&mut self) {
         let q = self.input_buf.trim().to_string();
         self.input_buf.clear();
         if q.is_empty() {
@@ -3176,6 +3312,7 @@ impl App {
                 let mut jobs: Vec<(String, String)> = cached
                     .songs
                     .iter()
+                    .filter(|r| !r.thumbnail.is_empty())
                     .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone()))
                     .collect();
                 jobs.extend(cached.albums.iter().filter_map(|a| {
@@ -3219,7 +3356,7 @@ impl App {
         let tx_yt = self.tx.clone();
         let q_yt = q.clone();
         thread::spawn(move || {
-            let res = search_youtube(&q_yt);
+            let res = search_songs(&q_yt);
             let _ = tx_yt.send(WorkerMsg::SearchDone(req_id, q_yt, res));
         });
         let tx_al = self.tx.clone();
@@ -3291,7 +3428,7 @@ impl App {
 
         self.set_notice(format!("Looking up '{input}'..."));
         thread::spawn(move || {
-            let msg = match search_youtube(&input) {
+            let msg = match search_songs(&input) {
                 Ok(list) if !list.is_empty() => {
                     let take = if input.starts_with("http") { list.len() } else { 1 };
                     let jobs = list.iter().take(take).map(Job::from_upload).collect();
@@ -3315,13 +3452,13 @@ impl App {
             }
             ButtonAction::SearchBtn => {
                 if matches!(self.input_mode, InputMode::Search) && !self.input_buf.trim().is_empty() {
-                    self.start_youtube_search();
+                    self.start_search();
                 } else if !self.busy {
                     self.input_buf.clear();
                     self.view = View::Search;
                     self.focus = Focus::Main;
                     self.input_mode = InputMode::Search;
-                    self.status = "Type song name, artist, or Spotify/YouTube URL -> press Enter or click [ Search ]".into();
+                    self.status = "Type song name, artist, or Spotify / music URL -> press Enter or click [ Search ]".into();
                 }
             }
             ButtonAction::Settings => self.open_settings_view(),
@@ -3500,6 +3637,8 @@ impl App {
                     });
                 }
             }
+            ButtonAction::ToggleSurround51 => self.toggle_surround_51(),
+            ButtonAction::SetupSurround51 => self.start_surround_setup(),
             ButtonAction::ArtistImportAll => self.start_artist_import_all(),
             ButtonAction::ArtistTab(tab) => {
                 self.artist_tab = tab;
@@ -4436,7 +4575,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                     app.rebuild_track_list();
                                 }
                             }
-                            KeyCode::Enter => app.start_youtube_search(),
+                            KeyCode::Enter => app.start_search(),
                             KeyCode::Backspace => {
                                 app.input_buf.pop();
                             }
@@ -5194,6 +5333,63 @@ fn main() {
             }
             println!("Lyric sync is ready. The speech model downloads on first use (~460 MB).");
         }
+        "setup-surround" => {
+            println!("Installing AI 5.1 Surround encoder (Meta HTDemucs 6-stem + PyTorch + AC-3)...");
+            if let Err(e) = surround::setup() {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            println!("AI 5.1 Surround (Dolby Digital AC-3) is ready!");
+        }
+        "surround" => {
+            if !surround::available() {
+                eprintln!("Run `itmp setup-surround` first.");
+                std::process::exit(1);
+            }
+            if let Some(first) = args.get(1) {
+                let p = expand_local_path(first);
+                if p.is_file() {
+                    let out = args
+                        .get(2)
+                        .map(|s| expand_local_path(s))
+                        .unwrap_or_else(|| {
+                            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
+                            p.with_file_name(format!("{stem}.51.ac3"))
+                        });
+                    println!("Encoding '{}' -> '{}' (AI 5.1 Dolby Digital AC-3)...", p.display(), out.display());
+                    match surround::encode_file(&p, &out) {
+                        Ok(info) => println!(
+                            "Done! {} ({}, {:.1}s, {})",
+                            out.display(),
+                            info.device,
+                            info.elapsed_sec,
+                            info.bitrate
+                        ),
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                    return;
+                }
+            }
+            let lib = load_and_sync_library(&dir);
+            let mut todo: Vec<String> = lib
+                .entries
+                .keys()
+                .filter(|f| surround::needs_encode(&dir, f))
+                .cloned()
+                .collect();
+            todo.sort();
+            if todo.is_empty() {
+                println!("All cached songs already have 5.1 AC-3 surround mixes.");
+            } else if let Err(e) = surround::encode_batch(&dir, &todo) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            } else {
+                println!("Encoded {} song(s) to Dolby Digital 5.1 AC-3.", todo.len());
+            }
+        }
         "sync" => {
             if !sync::available() {
                 eprintln!("Run `itmp setup-sync` first.");
@@ -5222,7 +5418,7 @@ fn main() {
         "import" => {
             let raw = args[1..].join(" ");
             if raw.is_empty() {
-                eprintln!("Usage: itmp import <spotify-url | youtube-url | local-file-or-folder | export.csv>");
+                eprintln!("Usage: itmp import <spotify-url | music-url | local-file-or-folder | export.csv>");
                 std::process::exit(1);
             }
             if expand_local_path(&raw).exists() {
@@ -5241,10 +5437,9 @@ fn main() {
                             tr.artist,
                             tr.title
                         );
-                        let q = format!("ytsearch1:{} {} audio", tr.artist, tr.title);
                         match download_and_cache_track(
                             &dir,
-                            &q,
+                            "audiosearch:",
                             &tr.title,
                             &tr.artist,
                             &tr.album,
@@ -5288,10 +5483,9 @@ fn main() {
                                 tr.artist,
                                 tr.title
                             );
-                            let q = format!("ytsearch1:{} {} audio", tr.artist, tr.title);
                             match download_and_cache_track(
                                 &dir,
-                                &q,
+                                "audiosearch:",
                                 &tr.title,
                                 &tr.artist,
                                 &tr.album,
@@ -5311,20 +5505,22 @@ fn main() {
                     }
                 }
             } else {
-                match search_youtube(&raw) {
+                match search_songs(&raw) {
                     Ok(list) if !list.is_empty() => {
                         let take = if raw.starts_with("http") { list.len() } else { 1 };
                         for item in list.iter().take(take) {
                             let (title, artist) = item.song_name();
-                            let url = format!("https://www.youtube.com/watch?v={}", item.id);
+                            let url = item.source_url();
+                            let cover = (!item.thumbnail.is_empty() && item.official_audio)
+                                .then_some(item.thumbnail.as_str());
                             match download_and_cache_track(
                                 &dir,
                                 &url,
                                 &title,
                                 &artist,
-                                "",
-                                Some(&item.thumbnail),
-                                0,
+                                &item.album,
+                                cover,
+                                item.seconds(),
                                 None,
                                 max_bytes,
                             ) {
@@ -5350,19 +5546,21 @@ fn main() {
                 eprintln!("Usage: itmp add <song name or URL>");
                 std::process::exit(1);
             }
-            match search_youtube(&query) {
+            match search_songs(&query) {
                 Ok(list) if !list.is_empty() => {
                     let first = &list[0];
                     let (title, artist) = first.song_name();
-                    let url = format!("https://www.youtube.com/watch?v={}", first.id);
+                    let url = first.source_url();
+                    let cover = (!first.thumbnail.is_empty() && first.official_audio)
+                        .then_some(first.thumbnail.as_str());
                     match download_and_cache_track(
                         &dir,
                         &url,
                         &title,
                         &artist,
-                        "",
-                        Some(&first.thumbnail),
-                        0,
+                        &first.album,
+                        cover,
+                        first.seconds(),
                         None,
                         max_bytes,
                     ) {
@@ -5458,12 +5656,14 @@ fn main() {
             println!("  itmp                             Launch music player TUI");
             println!("  itmp spotify login <client-id>   Log in to Spotify (OAuth PKCE, Redirect URI {SPOTIFY_REDIRECT_URI})");
             println!("  itmp spotify status|logout       Check or clear Spotify login");
-            println!("  itmp import <spotify|yt|path>    Import from Spotify URL/CSV/JSON, YouTube, or local files/folder");
+            println!("  itmp import <spotify|url|path>   Import from Spotify URL/CSV/JSON, music URL, or local files/folder");
             println!("  itmp add <query|url>             Download track + cover art + synced lyrics");
             println!("  itmp list                        List cached tracks, covers, lyrics & playlists");
             println!("  itmp repair                      Restore lost or mangled song names");
             println!("  itmp setup-sync                  Install word-level lyric sync (local Whisper)");
             println!("  itmp sync                        Sync lyrics for every downloaded song now");
+            println!("  itmp setup-surround              Install AI 5.1 spatial surround AC-3 encoder (HTDemucs)");
+            println!("  itmp surround [file [out.ac3]]   Encode a file or all cached songs to Dolby Digital 5.1 AC-3");
             println!("  itmp prune                       Prune least-recently-used tracks to <=500 MB");
         }
     }

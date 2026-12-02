@@ -232,6 +232,8 @@ pub struct MpvPlayer {
     job: Option<win_ipc::KillOnCloseJob>,
     pub volume: i32,
     pub current_file: Option<String>,
+    /// True when the active stream loaded into mpv is a discrete 5.1 AC-3 file.
+    pub playing_surround: bool,
     tune: Tune,
     eq: Equalizer,
     dsp: AudioDsp,
@@ -257,6 +259,7 @@ impl MpvPlayer {
             job: win_ipc::KillOnCloseJob::new(),
             volume: 65,
             current_file: None,
+            playing_surround: false,
             tune: Tune::default(),
             eq: Equalizer::default(),
             dsp: AudioDsp::default(),
@@ -338,7 +341,7 @@ impl MpvPlayer {
             "--idle=yes",
             #[cfg(target_os = "linux")]
             "--ao=pipewire",
-            "--audio-channels=stereo",
+            "--audio-channels=auto-safe",
             &format!("--volume={}", self.volume),
             &format!("--input-ipc-server={}", self.sock_path.display()),
         ])
@@ -421,14 +424,47 @@ impl MpvPlayer {
             *guard = None;
         }
         let path_str = full_path.to_str().ok_or("invalid path")?;
+        self.playing_surround = full_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ac3"));
         if !self.apply_audio_filters() && !self.censored.is_empty() {
             // Never play unfiltered when the censor filter was asked for.
             return Err("mpv rejected the audio filter".into());
         }
         self.apply_tune();
+        self.send_cmd(json!(["set_property", "start", "none"]));
         self.send_cmd(json!(["loadfile", path_str, "replace"]));
         self.send_cmd(json!(["set_property", "volume", self.volume]));
         self.send_cmd(json!(["set_property", "pause", false]));
+        self.current_file = Some(filename.to_string());
+        Ok(())
+    }
+
+    /// Seamlessly hot-swaps between stereo and 5.1 AC-3 at the current playback position.
+    pub fn swap_file_preserve_pos(
+        &mut self,
+        full_path: &Path,
+        filename: &str,
+        pos_sec: f64,
+        paused: bool,
+    ) -> Result<(), String> {
+        self.ensure_started()?;
+        let path_str = full_path.to_str().ok_or("invalid path")?;
+        self.playing_surround = full_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ac3"));
+        if !self.apply_audio_filters() && !self.censored.is_empty() {
+            return Err("mpv rejected the audio filter".into());
+        }
+        self.apply_tune();
+        let start = format!("{:.3}", pos_sec.max(0.0));
+        self.send_cmd(json!(["set_property", "start", start]));
+        self.send_cmd(json!(["loadfile", path_str, "replace"]));
+        self.send_cmd(json!(["set_property", "start", "none"]));
+        self.send_cmd(json!(["set_property", "volume", self.volume]));
+        self.send_cmd(json!(["set_property", "pause", paused]));
         self.current_file = Some(filename.to_string());
         Ok(())
     }
@@ -481,7 +517,7 @@ impl MpvPlayer {
         if let Some(graph) = self.eq.filter_graph() {
             chain.push(json!({ "name": "lavfi", "params": { "graph": graph } }));
         }
-        if let Some(graph) = self.dsp.filter_graph() {
+        if let Some(graph) = self.dsp.filter_graph_for_channels(self.playing_surround) {
             chain.push(json!({ "name": "lavfi", "params": { "graph": graph } }));
         }
         let filters = if chain.is_empty() {
