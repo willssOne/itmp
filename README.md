@@ -99,6 +99,7 @@ itmp
 | `,` | Open Settings (Cache gauge/limit + Spotify playlist linking & OAuth) |
 | `i` | Import Spotify URL, YouTube URL, CSV/JSON export, or local files/folder |
 | `L` | Toggle live synced lyrics pane |
+| `I` | Open Listening Stats & History (minutes, top artists, tracks, albums, streaks) |
 | `V` / `E` | Open / toggle Visualizer & 10-band Equalizer view |
 | `v` | Cycle visualizer style (`Bars` / `Mirror` / `Wave` / `Pulse`) |
 | `R` | Force-refresh cached Artist, Album, Search, or Spotify page |
@@ -119,7 +120,12 @@ itmp import <spotify|yt|path|csv>    # Import Spotify URL, YouTube, CSV/JSON, or
 itmp spotify login <client-id>       # OAuth 2.0 PKCE login (Redirect URI: http://127.0.0.1:8888/callback)
 itmp spotify status                  # Check Spotify login status
 itmp spotify logout                  # Remove saved Spotify tokens
+itmp lastfm login <key> <secret>     # Connect Last.fm for automatic scrobbling
+itmp lastfm status|logout            # Check or disconnect Last.fm
+itmp listenbrainz login <token>      # Connect ListenBrainz (1-paste token)
+itmp listenbrainz status|logout      # Check or disconnect ListenBrainz
 itmp list                            # List cached tracks, lyrics, covers & playlists
+itmp stats [today|7d|30d|all]        # Show listening minutes, top artists, tracks & history
 itmp prune                           # Prune cache to <= ITMP_CACHE_MB
 ```
 

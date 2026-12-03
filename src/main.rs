@@ -19,7 +19,9 @@ mod player;
 mod props3d;
 mod qol;
 mod repair;
+mod scrobble;
 mod spotify;
+mod stats;
 mod surround;
 mod sync;
 mod tempo;
@@ -80,6 +82,81 @@ use std::{
 enum Focus {
     Sidebar,
     Main,
+    QueuePane,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueTab {
+    Queue,
+    RecentlyPlayed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlayContextSource {
+    AllTracks,
+    Liked,
+    Playlist(String),
+    Album {
+        id: Option<u64>,
+        title: String,
+        artist: String,
+    },
+    Artist {
+        name: String,
+        spotify_id: Option<String>,
+    },
+    SpotifyCollection(String),
+    Search(String),
+}
+
+impl PlayContextSource {
+    fn label(&self) -> String {
+        match self {
+            PlayContextSource::AllTracks => "All Tracks".to_string(),
+            PlayContextSource::Liked => "Liked Songs".to_string(),
+            PlayContextSource::Playlist(name) => name.clone(),
+            PlayContextSource::Album { title, .. } => title.clone(),
+            PlayContextSource::Artist { name, .. } => name.clone(),
+            PlayContextSource::SpotifyCollection(name) => name.clone(),
+            PlayContextSource::Search(q) => {
+                if q.trim().is_empty() {
+                    "Search".to_string()
+                } else {
+                    format!("Search: {}", q.trim())
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecentQueueEntry {
+    file: Option<String>,
+    title: String,
+    artist: String,
+    album: String,
+    duration_sec: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueueRowTarget {
+    NowPlaying(String),
+    Manual(usize),
+    Upcoming(usize),
+    Recent(RecentQueueEntry),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueSectionKind {
+    Manual,
+    Upcoming,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QueueDrag {
+    section: QueueSectionKind,
+    index: usize,
+    moved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +164,7 @@ enum View {
     AllTracks,
     Liked,
     Queue,
+    Stats,
     Playlist(usize),
     Search,
     Artist,
@@ -94,6 +172,15 @@ enum View {
     Visualizer,
     Cinema,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatsTab {
+    Overview,
+    Artists,
+    Tracks,
+    Albums,
+    History,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +212,7 @@ enum SidebarEntry {
     AllTracks,
     Liked,
     Queue,
+    Stats,
     Header,
     Artist(usize),
     Playlist(usize),
@@ -161,6 +249,8 @@ enum InputMode {
     Import,
     SpotifyClientId,
     SpotifyAddUrl,
+    LastFmCreds,
+    ListenBrainzToken,
     NewPlaylist,
     AddToPlaylist(String),
     SearchResults,
@@ -204,6 +294,9 @@ enum WorkerMsg {
         Result<(AlbumDetail, Option<PathBuf>), String>,
     ),
     GeniusLoaded(String, String, Result<GeniusSongAnnotations, String>), // (song_key, lyric_line, res)
+    LastFmLoginDone(Result<scrobble::LastFmConfig, String>),
+    ListenBrainzLoginDone(Result<scrobble::ListenBrainzConfig, String>),
+    ScrobbleDone(scrobble::ScrobbleResult),
 }
 
 /// One song waiting to be downloaded.
@@ -291,6 +384,13 @@ enum ButtonAction {
     ToggleLyrics,
     LyricsReturn,
     OpenQueue,
+    ToggleQueuePane,
+    CloseQueuePane,
+    QueueTab(QueueTab),
+    OpenPlayContext,
+    RemoveManualQueue(usize),
+    RemoveUpcoming(usize),
+    PlayQueueRow(usize),
     CacheDec,
     CacheInc,
     PruneCache,
@@ -360,6 +460,24 @@ enum ButtonAction {
     OpenCommandPalette,
     ToggleHelp,
     ClearQueue,
+    // Listening Stats
+    OpenStats,
+    StatsTab(StatsTab),
+    StatsRange(stats::StatsRange),
+    CycleStatsRange,
+    ToggleStatsSort,
+    // Scrobbling (Last.fm & ListenBrainz)
+    LastFmLoginPrompt,
+    LastFmCreateKey,
+    LastFmOpenProfile,
+    LastFmToggle,
+    LastFmLogout,
+    ListenBrainzLoginPrompt,
+    ListenBrainzGetToken,
+    ListenBrainzOpenProfile,
+    ListenBrainzToggle,
+    ListenBrainzLogout,
+    FlushScrobbles,
 }
 
 #[derive(Debug, Clone)]
@@ -378,6 +496,8 @@ struct HitAreas {
     dl_btn: Rect,
     sidebar: Rect,
     track_list: Rect,
+    queue_area: Rect,
+    queue_rows: Vec<(Rect, usize, QueueRowTarget)>,
     settings_list: Rect,
     lyrics_area: Rect,
     progress_bar: Rect,
@@ -433,9 +553,16 @@ struct App {
     track_list: Vec<String>,
     track_state: ListState,
     show_lyrics_pane: bool,
+    show_queue_pane: bool,
+    queue_tab: QueueTab,
+    queue_selected: Option<usize>,
+    queue_scroll: usize,
+    queue_scroll_to_sel: bool,
+    queue_drag: Option<QueueDrag>,
 
     queue: VecDeque<String>,
     play_context: Vec<String>,
+    play_context_source: PlayContextSource,
     upcoming: VecDeque<String>,
     history: Vec<String>,
     shuffle: bool,
@@ -519,6 +646,20 @@ struct App {
     show_help: bool,
     palette_state: ListState,
 
+    // Listening stats & real-time session tracker
+    stats: stats::ListeningStats,
+    active_session: Option<stats::ActiveSession>,
+    session_seq: u64,
+    stats_tab: StatsTab,
+    stats_range: stats::StatsRange,
+    stats_sort: stats::StatsSort,
+    stats_list_state: ListState,
+    stats_summary: Option<stats::StatsSummary>,
+    stats_summary_at: Instant,
+    stats_summary_dirty: bool,
+    scrobble: scrobble::ScrobbleConfig,
+    last_scrobble_note: String,
+
     status: String,
     status_at: Instant,
     busy: bool,
@@ -569,6 +710,15 @@ impl App {
         let mut palette_state = ListState::default();
         palette_state.select(Some(0));
         let meta_cache = metacache::MetaCache::load(&dir);
+        let stats = stats::ListeningStats::load_or_seed(&dir, &lib);
+        let scrobble = scrobble::load_config();
+        if scrobble.any_active() && scrobble.total_pending() > 0 {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let res = scrobble::submit_and_flush(None);
+                let _ = tx.send(WorkerMsg::ScrobbleDone(res));
+            });
+        }
         let mut app = Self {
             dir,
             max_bytes: max_mb * 1_048_576,
@@ -601,8 +751,15 @@ impl App {
             track_list: Vec::new(),
             track_state: ListState::default(),
             show_lyrics_pane: true,
+            show_queue_pane: false,
+            queue_tab: QueueTab::Queue,
+            queue_selected: None,
+            queue_scroll: 0,
+            queue_scroll_to_sel: false,
+            queue_drag: None,
             queue: VecDeque::new(),
             play_context: Vec::new(),
+            play_context_source: PlayContextSource::AllTracks,
             upcoming: VecDeque::new(),
             history: Vec::new(),
             shuffle: false,
@@ -667,6 +824,18 @@ impl App {
             muted_volume: None,
             show_help: false,
             palette_state,
+            stats,
+            active_session: None,
+            session_seq: 0,
+            stats_tab: StatsTab::Overview,
+            stats_range: stats::StatsRange::AllTime,
+            stats_sort: stats::StatsSort::Minutes,
+            stats_list_state: ListState::default(),
+            stats_summary: None,
+            stats_summary_at: now - Duration::from_secs(10),
+            stats_summary_dirty: true,
+            scrobble,
+            last_scrobble_note: String::new(),
             status: String::new(),
             status_at: now - Duration::from_secs(10),
             busy: false,
@@ -865,6 +1034,13 @@ impl App {
                 format!("Queue ({})", self.queue.len() + self.upcoming.len()),
                 SidebarEntry::Queue,
             ),
+            (
+                format!(
+                    "Stats ({})",
+                    stats::fmt_listen_duration(self.stats.live_total_secs(self.active_session.as_ref()))
+                ),
+                SidebarEntry::Stats,
+            ),
         ];
 
         rows.push(("ARTISTS".to_string(), SidebarEntry::Header));
@@ -906,8 +1082,13 @@ impl App {
             }
             SidebarEntry::Queue => {
                 self.view = View::Queue;
+                self.show_queue_pane = false;
                 self.input_mode = InputMode::Normal;
                 self.rebuild_track_list();
+                self.clamp_queue_selection();
+            }
+            SidebarEntry::Stats => {
+                self.open_stats_view();
             }
             SidebarEntry::Artist(aidx) => {
                 if let Some(ar) = self.lib.liked_artists.get(*aidx).cloned() {
@@ -994,6 +1175,7 @@ impl App {
                 .map(|p| p.tracks.clone())
                 .unwrap_or_default(),
             View::Search
+            | View::Stats
             | View::Artist
             | View::Album
             | View::Visualizer
@@ -1095,41 +1277,342 @@ impl App {
         }
     }
 
-    fn play_from_queue_index(&mut self, idx: usize) {
-        if idx < self.queue.len() {
-            if let Some(fname) = self.queue.remove(idx) {
-                self.play_filename_internal(&fname, true, false);
-                self.rebuild_track_list();
+    fn queue_is_focused(&self) -> bool {
+        self.focus == Focus::QueuePane
+            || (self.focus == Focus::Main && matches!(self.view, View::Queue))
+    }
+
+    fn recent_queue_entries(&self) -> Vec<RecentQueueEntry> {
+        let mut out: Vec<RecentQueueEntry> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let current = self.player.current_file.as_deref();
+
+        // 1. Live session history (most recent first)
+        for fname in self.history.iter().rev() {
+            if Some(fname.as_str()) == current {
+                continue;
             }
-        } else {
-            let u_idx = idx - self.queue.len();
-            if u_idx < self.upcoming.len() {
-                let mut picked = None;
-                for _ in 0..=u_idx {
-                    picked = self.upcoming.pop_front();
+            if let Some(e) = self.lib.entries.get(fname) {
+                let key = names::title_key(&e.title, &e.artist);
+                if seen.insert(key) {
+                    out.push(RecentQueueEntry {
+                        file: Some(fname.clone()),
+                        title: e.title.clone(),
+                        artist: e.artist.clone(),
+                        album: e.album.clone(),
+                        duration_sec: e.duration_sec,
+                    });
                 }
-                if let Some(fname) = picked {
-                    self.play_filename_internal(&fname, true, false);
-                    if self.upcoming.is_empty() && self.repeat == RepeatMode::All {
-                        self.rebuild_upcoming(Some(&fname));
+            }
+        }
+
+        // 2. Persistent listening history events (most recent first)
+        for ev in self.stats.events.iter().rev() {
+            if out.len() >= 50 {
+                break;
+            }
+            let file = ev
+                .filename
+                .as_ref()
+                .filter(|f| self.lib.entries.contains_key(*f))
+                .cloned()
+                .or_else(|| {
+                    cache::find_cached_track(&self.lib, &ev.title, &ev.artist, ev.duration_sec, None)
+                });
+            if file.as_deref() == current {
+                continue;
+            }
+            let key = names::title_key(&ev.title, &ev.artist);
+            if seen.insert(key) {
+                let (title, artist, album, duration_sec) = file
+                    .as_ref()
+                    .and_then(|f| self.lib.entries.get(f))
+                    .map(|e| (e.title.clone(), e.artist.clone(), e.album.clone(), e.duration_sec))
+                    .unwrap_or_else(|| {
+                        (ev.title.clone(), ev.artist.clone(), ev.album.clone(), ev.duration_sec)
+                    });
+                out.push(RecentQueueEntry {
+                    file,
+                    title,
+                    artist,
+                    album,
+                    duration_sec,
+                });
+            }
+        }
+
+        // 3. Fallback to recently used library tracks if no play events yet
+        if out.is_empty() {
+            let mut entries: Vec<&TrackEntry> = self
+                .lib
+                .entries
+                .values()
+                .filter(|e| e.last_used > 0 && Some(e.filename.as_str()) != current)
+                .collect();
+            entries.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+            for e in entries.into_iter().take(30) {
+                let key = names::title_key(&e.title, &e.artist);
+                if seen.insert(key) {
+                    out.push(RecentQueueEntry {
+                        file: Some(e.filename.clone()),
+                        title: e.title.clone(),
+                        artist: e.artist.clone(),
+                        album: e.album.clone(),
+                        duration_sec: e.duration_sec,
+                    });
+                }
+            }
+        }
+
+        out
+    }
+
+    fn queue_selectable_targets(&self) -> Vec<QueueRowTarget> {
+        match self.queue_tab {
+            QueueTab::Queue => {
+                let mut out = Vec::new();
+                if let Some(cur) = self
+                    .player
+                    .current_file
+                    .as_ref()
+                    .filter(|f| self.lib.entries.contains_key(*f))
+                {
+                    out.push(QueueRowTarget::NowPlaying(cur.clone()));
+                }
+                for (i, f) in self.queue.iter().enumerate() {
+                    if self.lib.entries.contains_key(f) {
+                        out.push(QueueRowTarget::Manual(i));
                     }
+                }
+                for (i, f) in self.upcoming.iter().enumerate() {
+                    if self.lib.entries.contains_key(f) {
+                        out.push(QueueRowTarget::Upcoming(i));
+                    }
+                }
+                out
+            }
+            QueueTab::RecentlyPlayed => self
+                .recent_queue_entries()
+                .into_iter()
+                .map(QueueRowTarget::Recent)
+                .collect(),
+        }
+    }
+
+    fn clamp_queue_selection(&mut self) {
+        let len = self.queue_selectable_targets().len();
+        if len == 0 {
+            self.queue_selected = None;
+            self.queue_scroll = 0;
+        } else if let Some(sel) = self.queue_selected {
+            self.queue_selected = Some(sel.min(len - 1));
+        }
+    }
+
+    fn move_queue_cursor(&mut self, delta: isize) {
+        let len = self.queue_selectable_targets().len();
+        if len == 0 {
+            self.queue_selected = None;
+            return;
+        }
+        let next = match self.queue_selected {
+            Some(cur) => (cur as isize + delta).clamp(0, len.saturating_sub(1) as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+        };
+        self.queue_selected = Some(next);
+        self.queue_scroll_to_sel = true;
+    }
+
+    fn activate_queue_target(&mut self, target: QueueRowTarget) {
+        match target {
+            QueueRowTarget::NowPlaying(_) => {
+                self.toggle_play_or_start();
+            }
+            QueueRowTarget::Manual(idx) => {
+                if idx < self.queue.len() {
+                    let mut picked = None;
+                    for _ in 0..=idx {
+                        picked = self.queue.pop_front();
+                    }
+                    if let Some(fname) = picked {
+                        self.play_filename_internal(&fname, true, false);
+                        self.rebuild_track_list();
+                        self.clamp_queue_selection();
+                    }
+                }
+            }
+            QueueRowTarget::Upcoming(u_idx) => {
+                if u_idx < self.upcoming.len() {
+                    let mut picked = None;
+                    for _ in 0..=u_idx {
+                        picked = self.upcoming.pop_front();
+                    }
+                    if let Some(fname) = picked {
+                        self.play_filename_internal(&fname, true, false);
+                        if self.upcoming.is_empty() && self.repeat == RepeatMode::All {
+                            self.rebuild_upcoming(Some(&fname));
+                        }
+                        self.rebuild_track_list();
+                        self.clamp_queue_selection();
+                    }
+                }
+            }
+            QueueRowTarget::Recent(entry) => {
+                if let Some(fname) = entry.file.filter(|f| self.lib.entries.contains_key(f)) {
+                    self.play_filename_internal(&fname, true, false);
                     self.rebuild_track_list();
+                } else {
+                    let spec = SpotifyTrackSpec {
+                        title: entry.title,
+                        artist: entry.artist,
+                        album: entry.album,
+                        duration_sec: entry.duration_sec,
+                        cover_url: None,
+                    };
+                    let mut job = Job::from_spec(&spec, None);
+                    job.play = true;
+                    self.request_track(job);
                 }
             }
         }
     }
 
-    fn selected_track(&self) -> Option<String> {
-        if !matches!(
-            self.view,
-            View::AllTracks | View::Liked | View::Queue | View::Playlist(_)
-        ) {
-            return None;
+    fn remove_queue_target(&mut self, target: &QueueRowTarget) {
+        match target {
+            QueueRowTarget::Manual(idx) => {
+                if *idx < self.queue.len() {
+                    self.queue.remove(*idx);
+                    self.rebuild_track_list();
+                    self.clamp_queue_selection();
+                    self.set_notice("Removed from queue");
+                }
+            }
+            QueueRowTarget::Upcoming(u_idx) => {
+                if *u_idx < self.upcoming.len() {
+                    self.upcoming.remove(*u_idx);
+                    self.rebuild_track_list();
+                    self.clamp_queue_selection();
+                    self.set_notice("Removed from Next from");
+                }
+            }
+            _ => {}
         }
-        self.track_state
-            .selected()
-            .and_then(|i| self.track_list.get(i))
-            .cloned()
+    }
+
+    fn open_play_context_source(&mut self) {
+        let src = self.play_context_source.clone();
+        match src {
+            PlayContextSource::AllTracks => {
+                self.view = View::AllTracks;
+                self.sidebar_state.select(Some(0));
+                self.focus = Focus::Main;
+                self.input_mode = InputMode::Normal;
+                self.rebuild_track_list();
+            }
+            PlayContextSource::Liked => {
+                self.view = View::Liked;
+                self.sidebar_state.select(Some(1));
+                self.focus = Focus::Main;
+                self.input_mode = InputMode::Normal;
+                self.rebuild_track_list();
+            }
+            PlayContextSource::Playlist(name) => {
+                if let Some(idx) = self.lib.playlists.iter().position(|p| p.name == name) {
+                    self.view = View::Playlist(idx);
+                    self.focus = Focus::Main;
+                    self.input_mode = InputMode::Normal;
+                    self.rebuild_track_list();
+                } else {
+                    self.view = View::AllTracks;
+                    self.focus = Focus::Main;
+                    self.rebuild_track_list();
+                }
+            }
+            PlayContextSource::Album { id, title, artist } => {
+                if let Some(id) = id {
+                    self.open_album_by_id(id, &title);
+                } else {
+                    self.open_album_by_name(&artist, &title);
+                }
+            }
+            PlayContextSource::Artist { name, spotify_id } => {
+                self.open_artist_profile(&name, spotify_id.as_deref());
+            }
+            PlayContextSource::SpotifyCollection(name) => {
+                if let Some(idx) = self.lib.playlists.iter().position(|p| p.name == name) {
+                    self.view = View::Playlist(idx);
+                    self.focus = Focus::Main;
+                    self.input_mode = InputMode::Normal;
+                    self.rebuild_track_list();
+                } else {
+                    self.open_settings_view();
+                }
+            }
+            PlayContextSource::Search(_) => {
+                self.view = View::Search;
+                self.focus = Focus::Main;
+            }
+        }
+    }
+
+    fn context_tracks_for_specs(&self, tracks: &[SpotifyTrackSpec]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for tr in tracks {
+            if let Some(fname) = cache::find_cached_track(&self.lib, &tr.title, &tr.artist, tr.duration_sec, None) {
+                if seen.insert(fname.clone()) {
+                    out.push(fname);
+                }
+            }
+        }
+        out
+    }
+
+    fn selected_track(&self) -> Option<String> {
+        if self.queue_is_focused() {
+            let targets = self.queue_selectable_targets();
+            let sel = self.queue_selected?;
+            return match targets.get(sel)? {
+                QueueRowTarget::NowPlaying(f) => Some(f.clone()),
+                QueueRowTarget::Manual(i) => self.queue.get(*i).cloned(),
+                QueueRowTarget::Upcoming(i) => self.upcoming.get(*i).cloned(),
+                QueueRowTarget::Recent(r) => r.file.clone(),
+            };
+        }
+        match &self.view {
+            View::AllTracks | View::Liked | View::Queue | View::Playlist(_) => self
+                .track_state
+                .selected()
+                .and_then(|i| self.track_list.get(i))
+                .cloned(),
+            View::Album => {
+                let det = self.album_detail.as_ref()?;
+                let tr = det.tracks.get(self.album_track_state.selected()?)?;
+                cache::find_cached_track(&self.lib, &tr.title, &tr.artist, tr.duration_sec, None)
+            }
+            View::Artist if self.artist_tab == ArtistTab::TopTracks => {
+                let prof = self.artist_profile.as_ref()?;
+                let tr = prof.top_tracks.get(self.artist_track_state.selected()?)?;
+                cache::find_cached_track(&self.lib, &tr.title, &tr.artist, tr.duration_sec, None)
+            }
+            View::Search if self.search_tab == SearchTab::Songs => {
+                let sr = self.search_results.get(self.search_state.selected()?)?;
+                cache::find_cached_track(
+                    &self.lib,
+                    &sr.title,
+                    &sr.uploader,
+                    0,
+                    Some(&sr.id),
+                )
+            }
+            _ => None,
+        }
     }
 
     fn cover_path_for(&self, fname: &str) -> Option<PathBuf> {
@@ -1142,22 +1625,105 @@ impl App {
     }
 
     fn play_filename(&mut self, fname: &str, record_history: bool) {
-        if !matches!(
-            self.view,
-            View::Queue
-                | View::Search
-                | View::Artist
-                | View::Album
-                | View::Visualizer
-                | View::Cinema
-                | View::Settings
-        ) && !self.track_list.is_empty()
-        {
-            self.play_context = self.track_list.clone();
-        } else if self.play_context.is_empty() {
+        match &self.view {
+            View::AllTracks if !self.track_list.is_empty() => {
+                self.play_context = self.track_list.clone();
+                self.play_context_source = PlayContextSource::AllTracks;
+            }
+            View::Liked if !self.track_list.is_empty() => {
+                self.play_context = self.track_list.clone();
+                self.play_context_source = PlayContextSource::Liked;
+            }
+            View::Playlist(idx) if !self.track_list.is_empty() => {
+                self.play_context = self.track_list.clone();
+                let name = self
+                    .lib
+                    .playlists
+                    .get(*idx)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Playlist".into());
+                self.play_context_source = PlayContextSource::Playlist(name);
+            }
+            View::Album => {
+                if let Some(det) = self.album_detail.clone() {
+                    let saved = self.context_tracks_for_specs(&det.tracks);
+                    if !saved.is_empty() {
+                        self.play_context = saved;
+                        self.play_context_source = PlayContextSource::Album {
+                            id: Some(det.id),
+                            title: det.title,
+                            artist: det.artist,
+                        };
+                    }
+                }
+            }
+            View::Artist => {
+                if let Some(prof) = self.artist_profile.clone() {
+                    let mut saved = self.context_tracks_for_specs(&prof.top_tracks);
+                    let mut seen: HashSet<String> = saved.iter().cloned().collect();
+                    let mut extra: Vec<String> = self
+                        .lib
+                        .entries
+                        .values()
+                        .filter(|e| names::same_artist(&e.artist, &prof.name))
+                        .map(|e| e.filename.clone())
+                        .collect();
+                    extra.sort();
+                    for f in extra {
+                        if seen.insert(f.clone()) {
+                            saved.push(f);
+                        }
+                    }
+                    if !saved.is_empty() {
+                        self.play_context = saved;
+                        self.play_context_source = PlayContextSource::Artist {
+                            name: prof.name,
+                            spotify_id: prof.spotify_id,
+                        };
+                    }
+                }
+            }
+            View::Settings => {
+                if let Some(col) = self.spotify_open_col.clone() {
+                    let saved = self.context_tracks_for_specs(&self.spotify_tracks);
+                    if !saved.is_empty() {
+                        self.play_context = saved;
+                        self.play_context_source = match col.kind {
+                            SpotifyCollectionKind::LikedSongs => PlayContextSource::Liked,
+                            _ => PlayContextSource::SpotifyCollection(col.name),
+                        };
+                    }
+                }
+            }
+            View::Search => {
+                let mut saved = Vec::new();
+                let mut seen = HashSet::new();
+                for sr in &self.search_results {
+                    if let Some(f) = cache::find_cached_track(
+                        &self.lib,
+                        &sr.title,
+                        &sr.uploader,
+                        0,
+                        Some(&sr.id),
+                    ) {
+                        if seen.insert(f.clone()) {
+                            saved.push(f);
+                        }
+                    }
+                }
+                if saved.len() > 1 {
+                    self.play_context = saved;
+                    self.play_context_source =
+                        PlayContextSource::Search(self.last_search_query.clone());
+                }
+            }
+            _ => {}
+        }
+        if self.play_context.is_empty() {
             let mut k: Vec<String> = self.lib.entries.keys().cloned().collect();
             k.sort();
             self.play_context = k;
+            self.play_context_source = PlayContextSource::AllTracks;
         }
         self.play_when_ready = None;
         self.play_filename_internal(fname, record_history, true);
@@ -1247,6 +1813,7 @@ impl App {
                     };
                     self.set_notice(format!("Playing: {label}{surround_note}{unfiltered}"));
                 }
+                self.start_listening_session(fname);
                 if rebuild_up {
                     self.rebuild_upcoming(Some(fname));
                 }
@@ -1750,6 +2317,21 @@ impl App {
     }
 
     fn open_selected_or_playing_artist(&mut self) {
+        if matches!(self.view, View::Stats) {
+            if let (Some(idx), Some(sum)) = (self.stats_list_state.selected(), self.stats_summary.as_ref()) {
+                let name = match self.stats_tab {
+                    StatsTab::Artists => sum.top_artists.get(idx).map(|a| a.name.clone()),
+                    StatsTab::Tracks => sum.top_tracks.get(idx).map(|t| t.artist.clone()),
+                    StatsTab::Albums => sum.top_albums.get(idx).map(|a| a.artist.clone()),
+                    StatsTab::History => sum.recent_events.get(idx).map(|e| e.artist.clone()),
+                    StatsTab::Overview => None,
+                };
+                if let Some(a) = name.filter(|s| !s.trim().is_empty()) {
+                    self.open_artist_profile(&a, None);
+                    return;
+                }
+            }
+        }
         if matches!(self.view, View::Album) {
             if let Some(det) = self.album_detail.clone() {
                 if !det.artist.trim().is_empty() {
@@ -2106,32 +2688,40 @@ impl App {
     }
 
     fn reorder_queue_selected(&mut self, delta: isize) {
-        if !matches!(self.view, View::Queue) {
+        if !self.queue_is_focused() || self.queue_tab != QueueTab::Queue {
             return;
         }
-        let Some(sel) = self.track_state.selected() else {
+        let targets = self.queue_selectable_targets();
+        let Some(sel) = self.queue_selected else {
             return;
         };
-        let qlen = self.queue.len();
-        if sel < qlen {
-            let target = (sel as isize + delta).clamp(0, qlen.saturating_sub(1) as isize) as usize;
-            if target != sel {
-                self.queue.swap(sel, target);
-                self.rebuild_track_list();
-                self.track_state.select(Some(target));
-            }
-        } else {
-            let u_idx = sel - qlen;
-            let ulen = self.upcoming.len();
-            if u_idx < ulen {
-                let target =
-                    (u_idx as isize + delta).clamp(0, ulen.saturating_sub(1) as isize) as usize;
-                if target != u_idx {
-                    self.upcoming.swap(u_idx, target);
+        let Some(target) = targets.get(sel).cloned() else {
+            return;
+        };
+        match target {
+            QueueRowTarget::Manual(idx) => {
+                let qlen = self.queue.len();
+                let dst = (idx as isize + delta).clamp(0, qlen.saturating_sub(1) as isize) as usize;
+                if dst != idx {
+                    self.queue.swap(idx, dst);
                     self.rebuild_track_list();
-                    self.track_state.select(Some(qlen + target));
+                    let offset = sel.saturating_sub(idx);
+                    self.queue_selected = Some(offset + dst);
+                    self.queue_scroll_to_sel = true;
                 }
             }
+            QueueRowTarget::Upcoming(u_idx) => {
+                let ulen = self.upcoming.len();
+                let dst = (u_idx as isize + delta).clamp(0, ulen.saturating_sub(1) as isize) as usize;
+                if dst != u_idx {
+                    self.upcoming.swap(u_idx, dst);
+                    self.rebuild_track_list();
+                    let offset = sel.saturating_sub(u_idx);
+                    self.queue_selected = Some(offset + dst);
+                    self.queue_scroll_to_sel = true;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2251,9 +2841,59 @@ impl App {
             ButtonAction::ToggleMute,
         ));
         all.push(("QOL".into(), "Keybinds & Shortcuts Cheat Sheet".into(), ButtonAction::ToggleHelp));
-        all.push(("QOL".into(), "Clear Up Next Queue".into(), ButtonAction::ClearQueue));
+        all.push(("QOL".into(), "Toggle Spotify Queue Panel".into(), ButtonAction::ToggleQueuePane));
+        all.push(("QOL".into(), "Open Full Queue View".into(), ButtonAction::OpenQueue));
+        all.push(("QOL".into(), "Clear Queue (Next in queue)".into(), ButtonAction::ClearQueue));
 
         // 4. Views & Modes
+        all.push(("STATS".into(), "Open Listening Stats & Wrapped Overview".into(), ButtonAction::OpenStats));
+        all.push(("STATS".into(), "Stats: Top Artists".into(), ButtonAction::StatsTab(StatsTab::Artists)));
+        all.push(("STATS".into(), "Stats: Top Tracks".into(), ButtonAction::StatsTab(StatsTab::Tracks)));
+        all.push(("STATS".into(), "Stats: Top Albums".into(), ButtonAction::StatsTab(StatsTab::Albums)));
+        all.push(("STATS".into(), "Stats: Recent Listening History".into(), ButtonAction::StatsTab(StatsTab::History)));
+        all.push(("STATS".into(), "Stats: Range -> Today".into(), ButtonAction::StatsRange(stats::StatsRange::Today)));
+        all.push(("STATS".into(), "Stats: Range -> 7 Days".into(), ButtonAction::StatsRange(stats::StatsRange::Days7)));
+        all.push(("STATS".into(), "Stats: Range -> 30 Days".into(), ButtonAction::StatsRange(stats::StatsRange::Days30)));
+        all.push(("STATS".into(), "Stats: Range -> All Time".into(), ButtonAction::StatsRange(stats::StatsRange::AllTime)));
+        if self.scrobble.lastfm.is_connected() {
+            all.push((
+                "SCROB".into(),
+                format!(
+                    "Last.fm Scrobbling ({}): toggle (now {})",
+                    self.scrobble.lastfm.username,
+                    if self.scrobble.lastfm.enabled { "ON" } else { "OFF" }
+                ),
+                ButtonAction::LastFmToggle,
+            ));
+            all.push(("SCROB".into(), "Open Last.fm Profile in Browser".into(), ButtonAction::LastFmOpenProfile));
+            all.push(("SCROB".into(), "Disconnect Last.fm".into(), ButtonAction::LastFmLogout));
+        } else {
+            all.push(("SCROB".into(), "Connect Last.fm Account (Scrobble & Wrapped)".into(), ButtonAction::LastFmLoginPrompt));
+            all.push(("SCROB".into(), "Get Free Last.fm API Key (Browser)".into(), ButtonAction::LastFmCreateKey));
+        }
+        if self.scrobble.listenbrainz.is_connected() {
+            all.push((
+                "SCROB".into(),
+                format!(
+                    "ListenBrainz Scrobbling ({}): toggle (now {})",
+                    self.scrobble.listenbrainz.username,
+                    if self.scrobble.listenbrainz.enabled { "ON" } else { "OFF" }
+                ),
+                ButtonAction::ListenBrainzToggle,
+            ));
+            all.push(("SCROB".into(), "Open ListenBrainz Profile in Browser".into(), ButtonAction::ListenBrainzOpenProfile));
+            all.push(("SCROB".into(), "Disconnect ListenBrainz".into(), ButtonAction::ListenBrainzLogout));
+        } else {
+            all.push(("SCROB".into(), "Connect ListenBrainz (1-Paste Token)".into(), ButtonAction::ListenBrainzLoginPrompt));
+            all.push(("SCROB".into(), "Get ListenBrainz User Token (Browser)".into(), ButtonAction::ListenBrainzGetToken));
+        }
+        if self.scrobble.total_pending() > 0 {
+            all.push((
+                "SCROB".into(),
+                format!("Retry {} Pending Offline Scrobbles", self.scrobble.total_pending()),
+                ButtonAction::FlushScrobbles,
+            ));
+        }
         all.push(("VIEW".into(), "Open EQ & Visualizer Studio".into(), ButtonAction::OpenVisualizer));
         all.push(("VIEW".into(), "Open Cinema Kinetic Lyrics".into(), ButtonAction::OpenCinema));
         for mode in visualizer::VizMode::ALL {
@@ -2529,7 +3169,15 @@ impl App {
             return;
         }
         if let Some(prev) = self.history.pop() {
-            self.play_filename(&prev, false);
+            if let Some(cur) = self.player.current_file.clone() {
+                if cur != prev {
+                    self.upcoming.push_front(cur);
+                }
+            }
+            self.play_filename_internal(&prev, false, false);
+            if matches!(self.view, View::Queue) {
+                self.rebuild_track_list();
+            }
         }
     }
 
@@ -2558,6 +3206,32 @@ impl App {
                 self.player.seek_abs(a);
                 self.smooth_pos = a;
             }
+            if self.active_session.is_none() {
+                if let Some(cur) = self.player.current_file.clone() {
+                    self.start_listening_session(&cur);
+                }
+            }
+            if let Some(sess) = self.active_session.as_mut() {
+                if sess.duration_sec == 0 && self.pb.dur > 1.0 {
+                    sess.duration_sec = self.pb.dur as u64;
+                }
+                sess.add_seconds(dt);
+                if sess.needs_periodic_flush() {
+                    self.flush_listening_session(false);
+                }
+            }
+        } else if self.pb.active && self.pb.paused {
+            let should_flush = self
+                .active_session
+                .as_ref()
+                .map(|s| s.pending_secs() >= 5.0 || (s.play_counted && !s.play_flushed))
+                .unwrap_or(false);
+            if should_flush {
+                self.flush_listening_session(false);
+            }
+        }
+        if matches!(self.view, View::Stats) {
+            self.refresh_stats_summary(false);
         }
         match self.sleep_timer.tick(is_playing, self.player.volume) {
             qol::SleepAction::None => {}
@@ -2650,6 +3324,7 @@ impl App {
         let settled = self.seen_active || self.loaded_at.elapsed() > Duration::from_secs(3);
         if self.was_playing_file && self.pb.idle && settled {
             self.was_playing_file = false;
+            self.flush_listening_session(true);
             if self.sleep_timer.mode == qol::SleepMode::EndOfTrack {
                 let restore = self.sleep_timer.cancel();
                 if let Some(v) = restore {
@@ -3025,6 +3700,278 @@ impl App {
                         p.lyric_line = lyric_line;
                         p.explanation = e;
                     }
+                }
+                WorkerMsg::LastFmLoginDone(Ok(lfm)) => {
+                    self.busy = false;
+                    let user = lfm.username.clone();
+                    self.scrobble.lastfm = lfm;
+                    let _ = scrobble::save_config(&self.scrobble);
+                    self.last_scrobble_note = format!("Last.fm connected as {user}");
+                    self.set_notice(format!("Connected Last.fm as '{user}' — plays will now scrobble automatically!"));
+                }
+                WorkerMsg::LastFmLoginDone(Err(e)) => {
+                    self.busy = false;
+                    self.set_notice(format!("Last.fm login failed: {e}"));
+                }
+                WorkerMsg::ListenBrainzLoginDone(Ok(lb)) => {
+                    self.busy = false;
+                    let user = lb.username.clone();
+                    self.scrobble.listenbrainz = lb;
+                    let _ = scrobble::save_config(&self.scrobble);
+                    self.last_scrobble_note = format!("ListenBrainz connected as {user}");
+                    self.set_notice(format!("Connected ListenBrainz as '{user}' — listens will now submit automatically!"));
+                }
+                WorkerMsg::ListenBrainzLoginDone(Err(e)) => {
+                    self.busy = false;
+                    self.set_notice(format!("ListenBrainz login failed: {e}"));
+                }
+                WorkerMsg::ScrobbleDone(res) => {
+                    self.scrobble = res.updated_config;
+                    if res.sent_lastfm > 0 || res.sent_lb > 0 {
+                        let mut parts = Vec::new();
+                        if res.sent_lastfm > 0 {
+                            parts.push(format!("Last.fm (+{})", res.sent_lastfm));
+                        }
+                        if res.sent_lb > 0 {
+                            parts.push(format!("ListenBrainz (+{})", res.sent_lb));
+                        }
+                        self.last_scrobble_note = format!("Scrobbled: {}", parts.join(" · "));
+                    } else if let Some(err) = res.errors.first() {
+                        self.last_scrobble_note = format!("Queued offline ({err})");
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_listening_session(&mut self, fname: &str) {
+        self.flush_listening_session(true);
+        if let Some(entry) = self.lib.entries.get(fname).cloned() {
+            self.session_seq = self.session_seq.wrapping_add(1);
+            self.active_session = Some(stats::ActiveSession::from_entry(
+                &entry,
+                now_ts(),
+                self.session_seq,
+            ));
+            self.stats_summary_dirty = true;
+            if self.scrobble.any_active() {
+                let title = entry.title.clone();
+                let artist = entry.artist.clone();
+                let album = entry.album.clone();
+                let dur = entry.duration_sec;
+                thread::spawn(move || {
+                    scrobble::send_now_playing(&title, &artist, &album, dur);
+                });
+            }
+        }
+    }
+
+    fn flush_listening_session(&mut self, finish: bool) {
+        let Some(mut sess) = self.active_session.take() else {
+            return;
+        };
+        let pending = sess.pending_secs();
+        let add_play = sess.play_counted && !sess.play_flushed;
+        let should_commit = (pending >= 1.0 && (sess.total_listened_secs >= stats::MIN_HISTORY_SECS || !finish))
+            || add_play
+            || (finish && pending >= 1.0);
+        if should_commit {
+            let delta = stats::SessionDelta {
+                event_id: sess.id,
+                started_at: sess.started_at,
+                event_ts: now_ts(),
+                filename: sess.filename.clone(),
+                title: sess.title.clone(),
+                artist: sess.artist.clone(),
+                album: sess.album.clone(),
+                duration_sec: sess.duration_sec,
+                delta_secs: pending,
+                total_session_secs: sess.total_listened_secs,
+                add_play,
+                counted_play: sess.play_counted,
+            };
+            self.stats.commit_delta(&self.dir, &delta);
+            if add_play && self.scrobble.any_active() {
+                let item = scrobble::PendingScrobble {
+                    title: sess.title.clone(),
+                    artist: sess.artist.clone(),
+                    album: sess.album.clone(),
+                    duration_sec: sess.duration_sec,
+                    started_at: sess.started_at,
+                };
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let res = scrobble::submit_and_flush(Some(item));
+                    let _ = tx.send(WorkerMsg::ScrobbleDone(res));
+                });
+            }
+            sess.flushed_secs = sess.total_listened_secs;
+            sess.play_flushed |= sess.play_counted;
+            sess.last_flush = Instant::now();
+            self.stats_summary_dirty = true;
+        }
+        if !finish {
+            self.active_session = Some(sess);
+        }
+    }
+
+    fn start_lastfm_login(&mut self, raw: String) {
+        self.input_mode = InputMode::Normal;
+        let (api_key, api_secret) = match scrobble::parse_lastfm_creds(&raw) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.set_notice(msg);
+                return;
+            }
+        };
+        self.busy = true;
+        self.set_notice("Starting Last.fm login in your browser...");
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let tx_p = tx.clone();
+            let res = scrobble::login_lastfm(&api_key, &api_secret, |msg| {
+                let _ = tx_p.send(WorkerMsg::Progress(msg.to_string()));
+            });
+            let _ = tx.send(WorkerMsg::LastFmLoginDone(res));
+        });
+    }
+
+    fn start_listenbrainz_login(&mut self, raw: String) {
+        self.input_mode = InputMode::Normal;
+        let tok = raw.trim().to_string();
+        if tok.is_empty() {
+            return;
+        }
+        self.busy = true;
+        self.set_notice("Validating ListenBrainz token...");
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = scrobble::login_listenbrainz(&tok);
+            let _ = tx.send(WorkerMsg::ListenBrainzLoginDone(res));
+        });
+    }
+
+    fn refresh_stats_summary(&mut self, force: bool) {
+        if !force
+            && !self.stats_summary_dirty
+            && self.stats_summary.is_some()
+            && self.stats_summary_at.elapsed() < Duration::from_secs(1)
+        {
+            return;
+        }
+        let sum = self.stats.summarize(
+            self.stats_range,
+            self.stats_sort,
+            self.active_session.as_ref(),
+            now_ts(),
+        );
+        self.stats_summary = Some(sum);
+        self.stats_summary_at = Instant::now();
+        self.stats_summary_dirty = false;
+        self.clamp_stats_selection();
+    }
+
+    fn stats_list_len(&self) -> usize {
+        let Some(sum) = self.stats_summary.as_ref() else {
+            return 0;
+        };
+        match self.stats_tab {
+            StatsTab::Overview => 0,
+            StatsTab::Artists => sum.top_artists.len(),
+            StatsTab::Tracks => sum.top_tracks.len(),
+            StatsTab::Albums => sum.top_albums.len(),
+            StatsTab::History => sum.recent_events.len(),
+        }
+    }
+
+    fn clamp_stats_selection(&mut self) {
+        let len = self.stats_list_len();
+        if len == 0 {
+            self.stats_list_state.select(None);
+        } else {
+            let cur = self.stats_list_state.selected().unwrap_or(0).min(len - 1);
+            self.stats_list_state.select(Some(cur));
+        }
+    }
+
+    fn open_stats_view(&mut self) {
+        self.view = View::Stats;
+        self.focus = Focus::Main;
+        if let Some(pos) = self
+            .sidebar_rows()
+            .iter()
+            .position(|(_, e)| matches!(e, SidebarEntry::Stats))
+        {
+            self.sidebar_state.select(Some(pos));
+        }
+        if matches!(self.input_mode, InputMode::Search | InputMode::SearchResults) {
+            self.input_mode = InputMode::Normal;
+        }
+        self.refresh_stats_summary(true);
+    }
+
+    fn play_or_download_stats_track(&mut self, title: &str, artist: &str, album: &str, duration_sec: u64, filename: Option<&str>) {
+        if let Some(fname) = filename {
+            if self.lib.entries.contains_key(fname) {
+                self.play_filename(fname, true);
+                return;
+            }
+        }
+        if let Some(found) = cache::find_cached_track(&self.lib, title, artist, duration_sec, None) {
+            self.play_filename(&found, true);
+            return;
+        }
+        let job = Job {
+            source: "audiosearch:".into(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            duration_sec,
+            play: true,
+            ..Job::default()
+        };
+        self.request_track(job);
+    }
+
+    fn activate_stats_selection(&mut self) {
+        let Some(idx) = self.stats_list_state.selected() else {
+            return;
+        };
+        let Some(sum) = self.stats_summary.clone() else {
+            return;
+        };
+        match self.stats_tab {
+            StatsTab::Overview => {}
+            StatsTab::Artists => {
+                if let Some(ar) = sum.top_artists.get(idx) {
+                    self.open_artist_profile(&ar.name, None);
+                }
+            }
+            StatsTab::Tracks => {
+                if let Some(tr) = sum.top_tracks.get(idx) {
+                    self.play_or_download_stats_track(
+                        &tr.title,
+                        &tr.artist,
+                        &tr.album,
+                        tr.duration_sec,
+                        tr.filename.as_deref(),
+                    );
+                }
+            }
+            StatsTab::Albums => {
+                if let Some(al) = sum.top_albums.get(idx) {
+                    self.open_album_by_name(&al.artist, &al.album);
+                }
+            }
+            StatsTab::History => {
+                if let Some(ev) = sum.recent_events.get(idx) {
+                    self.play_or_download_stats_track(
+                        &ev.title,
+                        &ev.artist,
+                        &ev.album,
+                        ev.duration_sec,
+                        ev.filename.as_deref(),
+                    );
                 }
             }
         }
@@ -3494,6 +4441,12 @@ impl App {
             }
             ButtonAction::ToggleLyrics => {
                 self.show_lyrics_pane = !self.show_lyrics_pane;
+                if self.show_lyrics_pane {
+                    self.show_queue_pane = false;
+                    if self.focus == Focus::QueuePane {
+                        self.focus = Focus::Main;
+                    }
+                }
                 self.set_notice(format!(
                     "Live lyrics: {}",
                     if self.show_lyrics_pane { "on" } else { "off" }
@@ -3504,10 +4457,58 @@ impl App {
             }
             ButtonAction::OpenQueue => {
                 self.view = View::Queue;
+                self.show_queue_pane = false;
                 self.sidebar_state.select(Some(2));
                 self.focus = Focus::Main;
                 self.input_mode = InputMode::Normal;
                 self.rebuild_track_list();
+                self.clamp_queue_selection();
+            }
+            ButtonAction::ToggleQueuePane => {
+                if matches!(self.view, View::Queue) {
+                    self.view = View::AllTracks;
+                    self.sidebar_state.select(Some(0));
+                    self.focus = Focus::Main;
+                    self.rebuild_track_list();
+                } else {
+                    self.show_queue_pane = !self.show_queue_pane;
+                    if self.show_queue_pane {
+                        self.show_lyrics_pane = false;
+                        self.clamp_queue_selection();
+                    } else if self.focus == Focus::QueuePane {
+                        self.focus = Focus::Main;
+                    }
+                }
+            }
+            ButtonAction::CloseQueuePane => {
+                self.show_queue_pane = false;
+                if self.focus == Focus::QueuePane {
+                    self.focus = Focus::Main;
+                }
+            }
+            ButtonAction::QueueTab(tab) => {
+                if self.queue_tab != tab {
+                    self.queue_tab = tab;
+                    self.queue_scroll = 0;
+                    self.queue_selected = None;
+                    self.clamp_queue_selection();
+                }
+            }
+            ButtonAction::OpenPlayContext => {
+                self.open_play_context_source();
+            }
+            ButtonAction::RemoveManualQueue(idx) => {
+                self.remove_queue_target(&QueueRowTarget::Manual(idx));
+            }
+            ButtonAction::RemoveUpcoming(idx) => {
+                self.remove_queue_target(&QueueRowTarget::Upcoming(idx));
+            }
+            ButtonAction::PlayQueueRow(sel_idx) => {
+                let targets = self.queue_selectable_targets();
+                if let Some(target) = targets.get(sel_idx).cloned() {
+                    self.queue_selected = Some(sel_idx);
+                    self.activate_queue_target(target);
+                }
             }
             ButtonAction::CacheDec => self.adjust_cache_limit(-100),
             ButtonAction::CacheInc => self.adjust_cache_limit(100),
@@ -3800,11 +4801,108 @@ impl App {
                 if matches!(self.view, View::Queue) {
                     self.rebuild_track_list();
                 }
+                self.clamp_queue_selection();
                 self.set_notice(if n > 0 {
                     format!("Cleared {n} queued tracks")
                 } else {
-                    "Up Next queue is already empty".into()
+                    "Queue is already empty".into()
                 });
+            }
+            ButtonAction::OpenStats => self.open_stats_view(),
+            ButtonAction::StatsTab(tab) => {
+                self.view = View::Stats;
+                self.focus = Focus::Main;
+                self.stats_tab = tab;
+                self.stats_list_state = ListState::default();
+                self.refresh_stats_summary(true);
+            }
+            ButtonAction::StatsRange(range) => {
+                self.view = View::Stats;
+                self.focus = Focus::Main;
+                self.stats_range = range;
+                self.stats_list_state = ListState::default();
+                self.refresh_stats_summary(true);
+                self.set_notice(format!("Stats range: {}", range.label()));
+            }
+            ButtonAction::CycleStatsRange => {
+                let next = self.stats_range.next();
+                self.stats_range = next;
+                self.stats_list_state = ListState::default();
+                self.refresh_stats_summary(true);
+                self.set_notice(format!("Stats range: {}", next.label()));
+            }
+            ButtonAction::ToggleStatsSort => {
+                let next = self.stats_sort.toggle();
+                self.stats_sort = next;
+                self.stats_list_state = ListState::default();
+                self.refresh_stats_summary(true);
+                self.set_notice(format!("Stats ranked by: {}", next.label()));
+            }
+            ButtonAction::LastFmLoginPrompt => {
+                self.input_buf.clear();
+                self.input_mode = InputMode::LastFmCreds;
+            }
+            ButtonAction::LastFmCreateKey => {
+                open_url_in_browser(scrobble::LASTFM_CREATE_KEY_URL);
+                self.set_notice("Opened Last.fm API key page — copy API key & shared secret, then click Connect Last.fm");
+            }
+            ButtonAction::LastFmOpenProfile => {
+                if self.scrobble.lastfm.is_connected() {
+                    let url = self.scrobble.lastfm.profile_url();
+                    open_url_in_browser(&url);
+                    self.set_notice(format!("Opened {url}"));
+                }
+            }
+            ButtonAction::LastFmToggle => {
+                if self.scrobble.lastfm.is_connected() {
+                    self.scrobble.lastfm.enabled = !self.scrobble.lastfm.enabled;
+                    let _ = scrobble::save_config(&self.scrobble);
+                    let st = if self.scrobble.lastfm.enabled { "ON" } else { "OFF" };
+                    self.set_notice(format!("Last.fm scrobbling: {st}"));
+                }
+            }
+            ButtonAction::LastFmLogout => {
+                self.scrobble.lastfm = scrobble::LastFmConfig::default();
+                let _ = scrobble::save_config(&self.scrobble);
+                self.set_notice("Disconnected Last.fm");
+            }
+            ButtonAction::ListenBrainzLoginPrompt => {
+                self.input_buf.clear();
+                self.input_mode = InputMode::ListenBrainzToken;
+            }
+            ButtonAction::ListenBrainzGetToken => {
+                open_url_in_browser(scrobble::LISTENBRAINZ_SETTINGS_URL);
+                self.set_notice("Opened ListenBrainz settings — copy your User Token, then click Connect Token");
+            }
+            ButtonAction::ListenBrainzOpenProfile => {
+                if self.scrobble.listenbrainz.is_connected() {
+                    let url = self.scrobble.listenbrainz.profile_url();
+                    open_url_in_browser(&url);
+                    self.set_notice(format!("Opened {url}"));
+                }
+            }
+            ButtonAction::ListenBrainzToggle => {
+                if self.scrobble.listenbrainz.is_connected() {
+                    self.scrobble.listenbrainz.enabled = !self.scrobble.listenbrainz.enabled;
+                    let _ = scrobble::save_config(&self.scrobble);
+                    let st = if self.scrobble.listenbrainz.enabled { "ON" } else { "OFF" };
+                    self.set_notice(format!("ListenBrainz scrobbling: {st}"));
+                }
+            }
+            ButtonAction::ListenBrainzLogout => {
+                self.scrobble.listenbrainz = scrobble::ListenBrainzConfig::default();
+                let _ = scrobble::save_config(&self.scrobble);
+                self.set_notice("Disconnected ListenBrainz");
+            }
+            ButtonAction::FlushScrobbles => {
+                if self.scrobble.any_active() {
+                    let tx = self.tx.clone();
+                    self.set_notice("Flushing queued scrobbles...");
+                    thread::spawn(move || {
+                        let res = scrobble::submit_and_flush(None);
+                        let _ = tx.send(WorkerMsg::ScrobbleDone(res));
+                    });
+                }
             }
         }
     }
@@ -3822,7 +4920,47 @@ impl App {
         self.mouse_pos = (col, row);
         match kind {
             MouseEventKind::Moved => {}
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.queue_drag = None;
+            }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(mut drag) = self.queue_drag {
+                    let qrows = self.hits.queue_rows.clone();
+                    for (r, sel_idx, target) in qrows {
+                        if row >= r.y && row < r.bottom() && rect_contains(self.hits.queue_area, col, row) {
+                            match (drag.section, target) {
+                                (QueueSectionKind::Manual, QueueRowTarget::Manual(dst)) if dst != drag.index => {
+                                    if drag.index < self.queue.len() && dst < self.queue.len() {
+                                        if let Some(item) = self.queue.remove(drag.index) {
+                                            self.queue.insert(dst, item);
+                                            drag.index = dst;
+                                            drag.moved = true;
+                                            self.queue_drag = Some(drag);
+                                            self.queue_selected = Some(sel_idx);
+                                            self.rebuild_track_list();
+                                        }
+                                    }
+                                    return;
+                                }
+                                (QueueSectionKind::Upcoming, QueueRowTarget::Upcoming(dst)) if dst != drag.index => {
+                                    if drag.index < self.upcoming.len() && dst < self.upcoming.len() {
+                                        if let Some(item) = self.upcoming.remove(drag.index) {
+                                            self.upcoming.insert(dst, item);
+                                            drag.index = dst;
+                                            drag.moved = true;
+                                            self.queue_drag = Some(drag);
+                                            self.queue_selected = Some(sel_idx);
+                                            self.rebuild_track_list();
+                                        }
+                                    }
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    return;
+                }
                 let sliders = self.hits.eq_sliders.clone();
                 for (r, band) in sliders {
                     if rect_contains(r, col, row) {
@@ -3843,6 +4981,8 @@ impl App {
                 if rect_contains(self.hits.controls_bar, col, row) {
                     let v = self.player.volume + 5;
                     self.set_volume_saved(v);
+                } else if rect_contains(self.hits.queue_area, col, row) {
+                    self.queue_scroll = self.queue_scroll.saturating_sub(2);
                 } else if rect_contains(self.hits.lyrics_area, col, row) {
                     self.scroll_lyrics(-2);
                 } else {
@@ -3861,6 +5001,8 @@ impl App {
                 if rect_contains(self.hits.controls_bar, col, row) {
                     let v = self.player.volume - 5;
                     self.set_volume_saved(v);
+                } else if rect_contains(self.hits.queue_area, col, row) {
+                    self.queue_scroll = self.queue_scroll.saturating_add(2);
                 } else if rect_contains(self.hits.lyrics_area, col, row) {
                     self.scroll_lyrics(2);
                 } else {
@@ -4026,6 +5168,47 @@ impl App {
                     return;
                 }
 
+                // Click Spotify Queue panel / full Queue view
+                if !self.hits.queue_area.is_empty() && rect_contains(self.hits.queue_area, col, row) {
+                    self.focus = if self.show_queue_pane && !matches!(self.view, View::Queue) {
+                        Focus::QueuePane
+                    } else {
+                        Focus::Main
+                    };
+                    let qrows = self.hits.queue_rows.clone();
+                    for (r, sel_idx, target) in qrows {
+                        if rect_contains(r, col, row) {
+                            let click_key = 100_000 + sel_idx;
+                            let already_sel = self.queue_selected == Some(sel_idx);
+                            let quick_repeat = self
+                                .last_click
+                                .map(|(i, t)| i == click_key && t.elapsed() < Duration::from_millis(450))
+                                .unwrap_or(false);
+                            self.queue_selected = Some(sel_idx);
+                            self.last_click = Some((click_key, Instant::now()));
+                            self.queue_drag = match &target {
+                                QueueRowTarget::Manual(i) => Some(QueueDrag {
+                                    section: QueueSectionKind::Manual,
+                                    index: *i,
+                                    moved: false,
+                                }),
+                                QueueRowTarget::Upcoming(i) => Some(QueueDrag {
+                                    section: QueueSectionKind::Upcoming,
+                                    index: *i,
+                                    moved: false,
+                                }),
+                                _ => None,
+                            };
+                            if already_sel || quick_repeat {
+                                self.queue_drag = None;
+                                self.activate_queue_target(target);
+                            }
+                            return;
+                        }
+                    }
+                    return;
+                }
+
                 // List borders are not rows.
                 let list = self.hits.track_list;
                 if rect_contains(list, col, row) && (row == list.y || row + 1 == list.bottom()) {
@@ -4124,6 +5307,27 @@ impl App {
                             }
                         }
                         InputMode::Normal => {
+                            if matches!(self.view, View::Stats) {
+                                self.focus = Focus::Main;
+                                if self.stats_tab != StatsTab::Overview {
+                                    // Stats rows are 2 lines tall
+                                    let idx = self.stats_list_state.offset() + (rel_y / 2);
+                                    let total = self.stats_list_len();
+                                    if idx < total {
+                                        let already_sel = self.stats_list_state.selected() == Some(idx);
+                                        let quick_repeat = self
+                                            .last_click
+                                            .map(|(i, t)| i == idx && t.elapsed() < Duration::from_millis(450))
+                                            .unwrap_or(false);
+                                        self.stats_list_state.select(Some(idx));
+                                        self.last_click = Some((idx, Instant::now()));
+                                        if already_sel || quick_repeat {
+                                            self.activate_stats_selection();
+                                        }
+                                    }
+                                }
+                                return;
+                            }
                             if matches!(self.view, View::Artist) {
                                 self.focus = Focus::Main;
                                 if self.artist_tab == ArtistTab::TopTracks {
@@ -4195,11 +5399,7 @@ impl App {
                                 self.track_state.select(Some(idx));
                                 self.last_click = Some((idx, Instant::now()));
                                 if already_sel || quick_repeat {
-                                    if matches!(self.view, View::Queue) {
-                                        self.play_from_queue_index(idx);
-                                    } else {
-                                        self.play_filename(&fname, true);
-                                    }
+                                    self.play_filename(&fname, true);
                                 }
                             }
                         }
@@ -4262,7 +5462,22 @@ impl App {
                         }
                     }
                 }
+                Focus::QueuePane => {
+                    self.move_queue_cursor(delta);
+                }
                 Focus::Main => match self.view {
+                    View::Queue => {
+                        self.move_queue_cursor(delta);
+                    }
+                    View::Stats => {
+                        let total = self.stats_list_len();
+                        if total > 0 {
+                            let n = total as isize;
+                            let cur = self.stats_list_state.selected().unwrap_or(0) as isize;
+                            self.stats_list_state
+                                .select(Some((cur + delta).rem_euclid(n) as usize));
+                        }
+                    }
                     View::Artist => {
                         if self.artist_tab == ArtistTab::TopTracks {
                             let total = self
@@ -4614,6 +5829,38 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             KeyCode::Char(c) => app.input_buf.push(c),
                             _ => {}
                         },
+                        InputMode::LastFmCreds => match key.code {
+                            KeyCode::Esc => {
+                                app.input_mode = InputMode::Normal;
+                                app.input_buf.clear();
+                            }
+                            KeyCode::Enter => {
+                                let raw = app.input_buf.trim().to_string();
+                                app.input_buf.clear();
+                                app.start_lastfm_login(raw);
+                            }
+                            KeyCode::Backspace => {
+                                app.input_buf.pop();
+                            }
+                            KeyCode::Char(c) => app.input_buf.push(c),
+                            _ => {}
+                        },
+                        InputMode::ListenBrainzToken => match key.code {
+                            KeyCode::Esc => {
+                                app.input_mode = InputMode::Normal;
+                                app.input_buf.clear();
+                            }
+                            KeyCode::Enter => {
+                                let raw = app.input_buf.trim().to_string();
+                                app.input_buf.clear();
+                                app.start_listenbrainz_login(raw);
+                            }
+                            KeyCode::Backspace => {
+                                app.input_buf.pop();
+                            }
+                            KeyCode::Char(c) => app.input_buf.push(c),
+                            _ => {}
+                        },
                         InputMode::Import => match key.code {
                             KeyCode::Esc => {
                                 app.input_mode = InputMode::Normal;
@@ -4802,6 +6049,34 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             KeyCode::Char('H') if !matches!(app.view, View::Cinema) => {
                                 app.trigger_button(ButtonAction::ToggleHelp);
                             }
+                            KeyCode::Char('I') => app.trigger_button(ButtonAction::OpenStats),
+                            KeyCode::Char('o') if matches!(app.view, View::Stats) => {
+                                app.trigger_button(ButtonAction::ToggleStatsSort);
+                            }
+                            KeyCode::Char('w') if matches!(app.view, View::Stats) => {
+                                app.trigger_button(ButtonAction::CycleStatsRange);
+                            }
+                            KeyCode::Char('1') if app.queue_is_focused() => {
+                                app.trigger_button(ButtonAction::QueueTab(QueueTab::Queue));
+                            }
+                            KeyCode::Char('2') if app.queue_is_focused() => {
+                                app.trigger_button(ButtonAction::QueueTab(QueueTab::RecentlyPlayed));
+                            }
+                            KeyCode::Char('1') if matches!(app.view, View::Stats) => {
+                                app.trigger_button(ButtonAction::StatsTab(StatsTab::Overview));
+                            }
+                            KeyCode::Char('2') if matches!(app.view, View::Stats) => {
+                                app.trigger_button(ButtonAction::StatsTab(StatsTab::Artists));
+                            }
+                            KeyCode::Char('3') if matches!(app.view, View::Stats) => {
+                                app.trigger_button(ButtonAction::StatsTab(StatsTab::Tracks));
+                            }
+                            KeyCode::Char('4') if matches!(app.view, View::Stats) => {
+                                app.trigger_button(ButtonAction::StatsTab(StatsTab::Albums));
+                            }
+                            KeyCode::Char('5') if matches!(app.view, View::Stats) => {
+                                app.trigger_button(ButtonAction::StatsTab(StatsTab::History));
+                            }
                             KeyCode::Char('o') if !matches!(app.view, View::Settings) => {
                                 app.trigger_button(ButtonAction::CycleSort);
                             }
@@ -4820,19 +6095,30 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                     app.set_notice(format!("Play next: {t}"));
                                 }
                             }
-                            KeyCode::Char('C') if matches!(app.view, View::Queue) => {
+                            KeyCode::Char('C') if app.queue_is_focused() => {
                                 app.trigger_button(ButtonAction::ClearQueue);
                             }
+                            KeyCode::Char('U') => {
+                                app.trigger_button(ButtonAction::ToggleQueuePane);
+                            }
                             KeyCode::Tab => {
+                                let has_qpane = app.show_queue_pane && !matches!(app.view, View::Queue);
                                 app.focus = match app.focus {
                                     Focus::Sidebar => Focus::Main,
-                                    Focus::Main => Focus::Sidebar,
+                                    Focus::Main => {
+                                        if has_qpane {
+                                            Focus::QueuePane
+                                        } else {
+                                            Focus::Sidebar
+                                        }
+                                    }
+                                    Focus::QueuePane => Focus::Sidebar,
                                 };
                             }
-                            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) && matches!(app.view, View::Queue) => {
+                            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) && app.queue_is_focused() => {
                                 app.reorder_queue_selected(1);
                             }
-                            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) && matches!(app.view, View::Queue) => {
+                            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) && app.queue_is_focused() => {
                                 app.reorder_queue_selected(-1);
                             }
                             KeyCode::Down | KeyCode::Char('j') => {
@@ -4851,8 +6137,20 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                     app.move_cursor(-1);
                                 }
                             }
-                            KeyCode::PageUp => app.scroll_lyrics(-3),
-                            KeyCode::PageDown => app.scroll_lyrics(3),
+                            KeyCode::PageUp => {
+                                if app.queue_is_focused() {
+                                    app.queue_scroll = app.queue_scroll.saturating_sub(8);
+                                } else {
+                                    app.scroll_lyrics(-3);
+                                }
+                            }
+                            KeyCode::PageDown => {
+                                if app.queue_is_focused() {
+                                    app.queue_scroll = app.queue_scroll.saturating_add(8);
+                                } else {
+                                    app.scroll_lyrics(3);
+                                }
+                            }
                             KeyCode::Right => {
                                 if matches!(app.view, View::Visualizer) && app.focus == Focus::Main {
                                     app.eq_band = (app.eq_band + 1) % eq::BANDS;
@@ -5052,7 +6350,9 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                 app.start_spotify_import_all();
                             }
                             KeyCode::Esc | KeyCode::Backspace => {
-                                if !app.library_filter.is_empty()
+                                if app.focus == Focus::QueuePane {
+                                    app.trigger_button(ButtonAction::CloseQueuePane);
+                                } else if !app.library_filter.is_empty()
                                     && matches!(
                                         app.view,
                                         View::AllTracks | View::Liked | View::Queue | View::Playlist(_)
@@ -5067,7 +6367,11 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                     app.status = "Back to Settings.".into();
                                 } else if matches!(
                                     app.view,
-                                    View::Artist | View::Visualizer | View::Cinema | View::Settings
+                                    View::Stats
+                                        | View::Artist
+                                        | View::Visualizer
+                                        | View::Cinema
+                                        | View::Settings
                                 ) {
                                     app.trigger_button(ButtonAction::Home);
                                 }
@@ -5078,6 +6382,15 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                         app.activate_sidebar_index(idx);
                                         app.focus = Focus::Main;
                                     }
+                                } else if app.queue_is_focused() {
+                                    if let Some(sel) = app.queue_selected {
+                                        let targets = app.queue_selectable_targets();
+                                        if let Some(target) = targets.get(sel).cloned() {
+                                            app.activate_queue_target(target);
+                                        }
+                                    }
+                                } else if matches!(app.view, View::Stats) {
+                                    app.activate_stats_selection();
                                 } else if matches!(app.view, View::Artist) {
                                     if app.artist_tab == ArtistTab::TopTracks {
                                         if let Some(i) = app.artist_track_state.selected() {
@@ -5123,13 +6436,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                         app.trigger_button(ButtonAction::SpotifyAddUrl);
                                     }
                                 } else if let Some(fname) = app.selected_track() {
-                                    if matches!(app.view, View::Queue) {
-                                        if let Some(i) = app.track_state.selected() {
-                                            app.play_from_queue_index(i);
-                                        }
-                                    } else {
-                                        app.play_filename(&fname, true);
-                                    }
+                                    app.play_filename(&fname, true);
                                 }
                             }
                             KeyCode::Char('Q') => {
@@ -5144,7 +6451,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                     if matches!(app.view, View::Queue) {
                                         app.rebuild_track_list();
                                     }
-                                    app.set_notice(format!("Queued next: {t}"));
+                                    app.set_notice(format!("Added to queue: {t}"));
                                 }
                             }
                             KeyCode::Char('N') => {
@@ -5161,8 +6468,23 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                     }
                                 }
                             }
+                            KeyCode::Delete if app.queue_is_focused() => {
+                                if let Some(sel) = app.queue_selected {
+                                    let targets = app.queue_selectable_targets();
+                                    if let Some(target) = targets.get(sel).cloned() {
+                                        app.remove_queue_target(&target);
+                                    }
+                                }
+                            }
                             KeyCode::Char('d') => {
-                                if matches!(app.view, View::Artist) {
+                                if app.queue_is_focused() {
+                                    if let Some(sel) = app.queue_selected {
+                                        let targets = app.queue_selectable_targets();
+                                        if let Some(target) = targets.get(sel).cloned() {
+                                            app.remove_queue_target(&target);
+                                        }
+                                    }
+                                } else if matches!(app.view, View::Artist) {
                                     if app.artist_tab == ArtistTab::TopTracks {
                                         if let Some(i) = app.artist_track_state.selected() {
                                             app.start_artist_download_track(i, false);
@@ -5197,19 +6519,6 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                             app.status = format!("Unlinked Spotify playlist '{name}'");
                                         }
                                     }
-                                } else if matches!(app.view, View::Queue) {
-                                    if let Some(sel) = app.track_state.selected() {
-                                        if sel < app.queue.len() {
-                                            app.queue.remove(sel);
-                                        } else {
-                                            let u_idx = sel - app.queue.len();
-                                            if u_idx < app.upcoming.len() {
-                                                app.upcoming.remove(u_idx);
-                                            }
-                                        }
-                                        app.rebuild_track_list();
-                                        app.set_notice("Removed from queue");
-                                    }
                                 } else if let View::Playlist(idx) = app.view {
                                     if let Some(sel) = app.track_state.selected() {
                                         let removed = app.edit(|lib| match lib.playlists.get_mut(idx) {
@@ -5239,6 +6548,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
         }
     }
 
+    app.flush_listening_session(true);
     app.player.stop();
     disable_raw_mode()?;
     execute!(
@@ -5581,6 +6891,10 @@ fn main() {
                 }
             }
         }
+        "stats" | "wrapped" => {
+            let lib = load_and_sync_library(&dir);
+            stats::print_cli_stats(&dir, &lib, &args[1..]);
+        }
         "list" | "status" => {
             let lib = load_and_sync_library(&dir);
             let mut entries: Vec<&TrackEntry> = lib.entries.values().collect();
@@ -5608,6 +6922,107 @@ fn main() {
                 lib.liked_artists.len()
             );
         }
+        "lastfm" => match args.get(1).map(|s| s.as_str()) {
+            Some("login") => {
+                let key = args.get(2).cloned().unwrap_or_default();
+                let secret = args.get(3).cloned().unwrap_or_default();
+                if key.is_empty() || secret.is_empty() {
+                    eprintln!("Usage: itmp lastfm login <api-key> <api-secret>");
+                    eprintln!("Create a free Last.fm API key at: {}", scrobble::LASTFM_CREATE_KEY_URL);
+                    std::process::exit(1);
+                }
+                match scrobble::login_lastfm(&key, &secret, |m| println!("{m}")) {
+                    Ok(lfm) => {
+                        let mut cfg = scrobble::load_config();
+                        let user = lfm.username.clone();
+                        cfg.lastfm = lfm;
+                        if let Err(e) = scrobble::save_config(&cfg) {
+                            eprintln!("error: {e}");
+                            std::process::exit(1);
+                        }
+                        println!("Connected Last.fm as '{user}'! Plays in itmp will scrobble automatically.");
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Some("logout") => {
+                let mut cfg = scrobble::load_config();
+                cfg.lastfm = scrobble::LastFmConfig::default();
+                let _ = scrobble::save_config(&cfg);
+                println!("Disconnected Last.fm.");
+            }
+            Some("status") | None => {
+                let cfg = scrobble::load_config();
+                if cfg.lastfm.is_connected() {
+                    println!(
+                        "Last.fm: connected as '{}' ({}, {} scrobbled, {} queued)",
+                        cfg.lastfm.username,
+                        if cfg.lastfm.enabled { "ON" } else { "PAUSED" },
+                        cfg.lastfm.scrobbled_count,
+                        cfg.lastfm.pending.len()
+                    );
+                } else {
+                    println!("Last.fm: not connected (run `itmp lastfm login <api-key> <api-secret>` or connect in Settings)");
+                }
+            }
+            _ => {
+                eprintln!("Usage: itmp lastfm <login <api-key> <api-secret> | status | logout>");
+                std::process::exit(1);
+            }
+        },
+        "listenbrainz" | "lb" => match args.get(1).map(|s| s.as_str()) {
+            Some("login") => {
+                let tok = args.get(2).cloned().unwrap_or_default();
+                if tok.is_empty() {
+                    eprintln!("Usage: itmp listenbrainz login <user-token>");
+                    eprintln!("Copy your user token at: {}", scrobble::LISTENBRAINZ_SETTINGS_URL);
+                    std::process::exit(1);
+                }
+                match scrobble::login_listenbrainz(&tok) {
+                    Ok(lb) => {
+                        let mut cfg = scrobble::load_config();
+                        let user = lb.username.clone();
+                        cfg.listenbrainz = lb;
+                        if let Err(e) = scrobble::save_config(&cfg) {
+                            eprintln!("error: {e}");
+                            std::process::exit(1);
+                        }
+                        println!("Connected ListenBrainz as '{user}'! Listens in itmp will submit automatically.");
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Some("logout") => {
+                let mut cfg = scrobble::load_config();
+                cfg.listenbrainz = scrobble::ListenBrainzConfig::default();
+                let _ = scrobble::save_config(&cfg);
+                println!("Disconnected ListenBrainz.");
+            }
+            Some("status") | None => {
+                let cfg = scrobble::load_config();
+                if cfg.listenbrainz.is_connected() {
+                    println!(
+                        "ListenBrainz: connected as '{}' ({}, {} submitted, {} queued)",
+                        cfg.listenbrainz.username,
+                        if cfg.listenbrainz.enabled { "ON" } else { "PAUSED" },
+                        cfg.listenbrainz.scrobbled_count,
+                        cfg.listenbrainz.pending.len()
+                    );
+                } else {
+                    println!("ListenBrainz: not connected (run `itmp listenbrainz login <user-token>` or connect in Settings)");
+                }
+            }
+            _ => {
+                eprintln!("Usage: itmp listenbrainz <login <user-token> | status | logout>");
+                std::process::exit(1);
+            }
+        },
         "spotify" => match args.get(1).map(|s| s.as_str()) {
             Some("login") => {
                 let cid = args.get(2).cloned().unwrap_or_default();
@@ -5656,9 +7071,14 @@ fn main() {
             println!("  itmp                             Launch music player TUI");
             println!("  itmp spotify login <client-id>   Log in to Spotify (OAuth PKCE, Redirect URI {SPOTIFY_REDIRECT_URI})");
             println!("  itmp spotify status|logout       Check or clear Spotify login");
+            println!("  itmp lastfm login <key> <secret> Connect Last.fm for live scrobbling");
+            println!("  itmp lastfm status|logout        Check or disconnect Last.fm");
+            println!("  itmp listenbrainz login <token>  Connect ListenBrainz (1-paste token)");
+            println!("  itmp listenbrainz status|logout  Check or disconnect ListenBrainz");
             println!("  itmp import <spotify|url|path>   Import from Spotify URL/CSV/JSON, music URL, or local files/folder");
             println!("  itmp add <query|url>             Download track + cover art + synced lyrics");
             println!("  itmp list                        List cached tracks, covers, lyrics & playlists");
+            println!("  itmp stats [today|7d|30d|all]    Show listening time, top artists, tracks & history");
             println!("  itmp repair                      Restore lost or mangled song names");
             println!("  itmp setup-sync                  Install word-level lyric sync (local Whisper)");
             println!("  itmp sync                        Sync lyrics for every downloaded song now");

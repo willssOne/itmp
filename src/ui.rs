@@ -410,23 +410,44 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             .split(outer[1]);
         sidebar(f, app, body[0]);
 
-        let lyrics_on = app.show_lyrics_pane
-            && !matches!(app.view, View::Settings)
+        let queue_drawer_on = app.show_queue_pane && !matches!(app.view, View::Queue | View::Cinema);
+        let lyrics_on = !queue_drawer_on
+            && app.show_lyrics_pane
+            && !matches!(app.view, View::Settings | View::Stats)
             && !(matches!(app.view, View::Visualizer) && body[1].width < 110);
-        let (main, lyrics) = if !lyrics_on {
+        let (main, right_pane) = if queue_drawer_on {
+            if body[1].width >= 84 {
+                let q_w = match body[1].width {
+                    150.. => 44,
+                    115.. => 40,
+                    _ => 34,
+                };
+                let c = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Min(38), Constraint::Length(q_w)])
+                    .split(body[1]);
+                (c[0], Some((c[1], true)))
+            } else {
+                let r = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+                    .split(body[1]);
+                (r[0], Some((r[1], true)))
+            }
+        } else if !lyrics_on {
             (body[1], None)
         } else if body[1].width >= 84 {
             let c = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
                 .split(body[1]);
-            (c[0], Some(c[1]))
+            (c[0], Some((c[1], false)))
         } else {
             let r = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
                 .split(body[1]);
-            (r[0], Some(r[1]))
+            (r[0], Some((r[1], false)))
         };
 
         app.hits.track_list = main;
@@ -438,6 +459,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             search_view(f, app, main);
         } else {
             match app.view {
+                View::Queue => {
+                    app.hits.track_list = Rect::default();
+                    queue_view(f, app, main, false);
+                }
+                View::Stats => stats_view(f, app, main),
                 View::Artist => artist_view(f, app, main),
                 View::Album => album_view(f, app, main),
                 View::Visualizer => visualizer_view(f, app, main),
@@ -446,8 +472,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
 
-        if let Some(area) = lyrics {
-            lyrics_view(f, app, area);
+        if let Some((area, is_queue)) = right_pane {
+            if is_queue {
+                queue_view(f, app, area, true);
+            } else {
+                lyrics_view(f, app, area);
+            }
         }
     }
     player_bar(f, app, outer[2]);
@@ -507,7 +537,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         " EQ & Viz ".to_string()
     };
     let eq_dsp_active = app.lib.eq.is_active() || app.lib.dsp.is_active();
-    let buttons = [
+    let mut buttons = vec![
         (
             " Search ".to_string(),
             pill(&t, searching || matches!(app.view, View::Search), t.accent),
@@ -527,6 +557,15 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
             },
             ButtonAction::ToggleDownloads,
         ),
+    ];
+    if row.width >= 104 {
+        buttons.push((
+            " Stats ".to_string(),
+            pill(&t, matches!(app.view, View::Stats), t.accent),
+            ButtonAction::OpenStats,
+        ));
+    }
+    buttons.extend([
         (
             " Cinema ".to_string(),
             pill(&t, matches!(app.view, View::Cinema), t.gold),
@@ -548,7 +587,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
             pill(&t, matches!(app.view, View::Settings), t.warm),
             ButtonAction::Settings,
         ),
-    ];
+    ]);
     let total: u16 = buttons.iter().map(|(l, _, _)| width(l) as u16 + 1).sum();
     let mut bx = row.right().saturating_sub(total);
     app.hits.search_box = Rect::new(x, row.y, bx.saturating_sub(x + 1), 1);
@@ -599,6 +638,13 @@ fn sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|(label, entry)| {
             let style = match entry {
                 SidebarEntry::Header => bold(t.faint),
+                SidebarEntry::Stats => {
+                    if matches!(app.view, View::Stats) {
+                        bold(t.accent)
+                    } else {
+                        fg(t.gold)
+                    }
+                }
                 SidebarEntry::Artist(_) => fg(t.warm),
                 SidebarEntry::NewPlaylist => fg(t.accent),
                 _ => fg(t.text),
@@ -805,7 +851,12 @@ fn library_view(f: &mut Frame, app: &mut App, area: Rect) {
             row.right = (duration(e.duration_sec), fg(t.dim));
             let mut badge = String::new();
             if show_plays && e.play_count > 0 {
-                badge.push_str(&format!("{}× ", e.play_count));
+                let secs = app.stats.track_listened_secs(&e, app.active_session.as_ref());
+                if secs >= 60.0 {
+                    badge.push_str(&format!("{}× · {} ", e.play_count, stats::fmt_listen_duration(secs)));
+                } else {
+                    badge.push_str(&format!("{}× ", e.play_count));
+                }
             }
             if queue_view && i < app.queue.len() {
                 badge.push_str("queued ");
@@ -818,6 +869,1756 @@ fn library_view(f: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
     f.render_stateful_widget(list(&t, items, block), list_area, &mut app.track_state);
+}
+
+enum QueueVisualItem {
+    Spacer,
+    HeaderNowPlaying,
+    HeaderNextInQueue,
+    HeaderNextFrom(String),
+    TrackRow {
+        sel_idx: usize,
+        display_num: usize,
+        target: QueueRowTarget,
+        file: Option<String>,
+        title: String,
+        artist: String,
+        album: String,
+        duration_sec: u64,
+        liked: bool,
+        is_now_playing: bool,
+        removable: Option<ButtonAction>,
+        dragging: bool,
+    },
+}
+
+impl QueueVisualItem {
+    fn height(&self) -> usize {
+        match self {
+            QueueVisualItem::TrackRow { .. } => 2,
+            _ => 1,
+        }
+    }
+}
+
+fn queue_eq_glyph(app: &App) -> &'static str {
+    if !app.pb.active || app.pb.paused {
+        return "❚❚ ";
+    }
+    const FRAMES: [&str; 6] = ["▂▆▄", "▅▂█", "▄█▃", "▇▃▅", "▃▅▇", "▆▄▂"];
+    let speed = 3.2 + app.viz.bass as f32 * 4.0;
+    let idx = ((app.viz.phase * speed) as usize) % FRAMES.len();
+    FRAMES[idx]
+}
+
+fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
+    let t = app.theme;
+    let focused = if is_drawer {
+        app.focus == Focus::QueuePane
+    } else {
+        app.focus == Focus::Main
+    };
+    app.hits.queue_area = area;
+    f.render_widget(panel_fx(app, "", focused), area);
+
+    let box_in = inner(area);
+    if box_in.width < 18 || box_in.height < 5 {
+        return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Spotify Header Tab Bar:  Queue    Recently played                  ×
+    //                             ━━━━━──────────────────────────────────────
+    // -----------------------------------------------------------------------
+    let tab_y = box_in.y;
+    let rule_y = box_in.y + 1;
+    let mouse = app.mouse_pos;
+
+    let tab1_label = "Queue";
+    let tab2_label = if box_in.width >= 30 {
+        "Recently played"
+    } else {
+        "Recent"
+    };
+    let tab1_x = box_in.x + 2;
+    let tab1_w = width(tab1_label) as u16;
+    let tab1_r = Rect::new(tab1_x, tab_y, tab1_w, 1);
+
+    let tab2_x = tab1_x + tab1_w + 3;
+    let tab2_w = width(tab2_label) as u16;
+    let tab2_r = Rect::new(tab2_x, tab_y, tab2_w, 1);
+
+    let tab1_active = app.queue_tab == QueueTab::Queue;
+    let tab2_active = app.queue_tab == QueueTab::RecentlyPlayed;
+    let tab1_hover = rect_contains(tab1_r, mouse.0, mouse.1);
+    let tab2_hover = rect_contains(tab2_r, mouse.0, mouse.1);
+
+    let tab1_style = if tab1_active {
+        bold(t.bright)
+    } else if tab1_hover {
+        bold(t.text)
+    } else {
+        fg(t.dim)
+    };
+    let tab2_style = if tab2_active {
+        bold(t.bright)
+    } else if tab2_hover {
+        bold(t.text)
+    } else {
+        fg(t.dim)
+    };
+
+    f.render_widget(Paragraph::new(Span::styled(tab1_label, tab1_style)), tab1_r);
+    app.hits.buttons.push((tab1_r, ButtonAction::QueueTab(QueueTab::Queue)));
+
+    if tab2_r.right() <= box_in.right().saturating_sub(if is_drawer { 4 } else { 1 }) {
+        f.render_widget(Paragraph::new(Span::styled(tab2_label, tab2_style)), tab2_r);
+        app.hits
+            .buttons
+            .push((tab2_r, ButtonAction::QueueTab(QueueTab::RecentlyPlayed)));
+    }
+
+    if is_drawer {
+        let close_r = Rect::new(box_in.right().saturating_sub(4), tab_y, 3, 1);
+        let close_hover = rect_contains(close_r, mouse.0, mouse.1);
+        let close_style = if close_hover {
+            bold(t.bright).bg(t.select)
+        } else {
+            fg(t.dim)
+        };
+        f.render_widget(Paragraph::new(Span::styled(" × ", close_style)), close_r);
+        app.hits.buttons.push((close_r, ButtonAction::CloseQueuePane));
+    }
+
+    // Active tab underline (Spotify signature accent bar on subtle divider)
+    let (u_start, u_end) = if tab1_active {
+        (tab1_r.x, tab1_r.right())
+    } else {
+        (tab2_r.x, tab2_r.right().min(box_in.right()))
+    };
+    let mut rule_spans: Vec<Span<'static>> = Vec::with_capacity(box_in.width as usize);
+    let mut cur_x = box_in.x;
+    if u_start > cur_x {
+        rule_spans.push(Span::styled("─".repeat((u_start - cur_x) as usize), fg(t.faint)));
+        cur_x = u_start;
+    }
+    if u_end > cur_x {
+        rule_spans.push(Span::styled("━".repeat((u_end - cur_x) as usize), bold(t.accent)));
+        cur_x = u_end;
+    }
+    if box_in.right() > cur_x {
+        rule_spans.push(Span::styled(
+            "─".repeat((box_in.right() - cur_x) as usize),
+            fg(t.faint),
+        ));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(rule_spans)),
+        Rect::new(box_in.x, rule_y, box_in.width, 1),
+    );
+
+    // -----------------------------------------------------------------------
+    // 2. Build Spotify Queue Items
+    // -----------------------------------------------------------------------
+    let body = Rect::new(
+        box_in.x,
+        box_in.y + 2,
+        box_in.width,
+        box_in.height.saturating_sub(2),
+    );
+    if body.height == 0 {
+        return;
+    }
+
+    let mut items: Vec<QueueVisualItem> = Vec::new();
+    let mut sel_counter = 0usize;
+    let mut num_counter = 1usize;
+
+    match app.queue_tab {
+        QueueTab::Queue => {
+            items.push(QueueVisualItem::Spacer);
+
+            let has_now = app
+                .player
+                .current_file
+                .as_ref()
+                .is_some_and(|f| app.lib.entries.contains_key(f));
+
+            if let Some(cur_file) = app
+                .player
+                .current_file
+                .clone()
+                .filter(|f| app.lib.entries.contains_key(f))
+            {
+                if let Some(e) = app.lib.entries.get(&cur_file) {
+                    items.push(QueueVisualItem::HeaderNowPlaying);
+                    items.push(QueueVisualItem::TrackRow {
+                        sel_idx: sel_counter,
+                        display_num: num_counter,
+                        target: QueueRowTarget::NowPlaying(cur_file.clone()),
+                        file: Some(cur_file),
+                        title: e.title.clone(),
+                        artist: clean_artist_name(&e.artist),
+                        album: e.album.clone(),
+                        duration_sec: e.duration_sec,
+                        liked: e.liked,
+                        is_now_playing: true,
+                        removable: None,
+                        dragging: false,
+                    });
+                    sel_counter += 1;
+                    num_counter += 1;
+                }
+            }
+
+            let manual_items: Vec<(usize, String)> = app
+                .queue
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| app.lib.entries.contains_key(*f))
+                .map(|(i, f)| (i, f.clone()))
+                .collect();
+
+            if !manual_items.is_empty() {
+                if has_now {
+                    items.push(QueueVisualItem::Spacer);
+                }
+                items.push(QueueVisualItem::HeaderNextInQueue);
+                for (q_idx, fname) in manual_items {
+                    if let Some(e) = app.lib.entries.get(&fname) {
+                        let dragging = app.queue_drag.is_some_and(|d| {
+                            d.section == QueueSectionKind::Manual && d.index == q_idx
+                        });
+                        items.push(QueueVisualItem::TrackRow {
+                            sel_idx: sel_counter,
+                            display_num: num_counter,
+                            target: QueueRowTarget::Manual(q_idx),
+                            file: Some(fname),
+                            title: e.title.clone(),
+                            artist: clean_artist_name(&e.artist),
+                            album: e.album.clone(),
+                            duration_sec: e.duration_sec,
+                            liked: e.liked,
+                            is_now_playing: false,
+                            removable: Some(ButtonAction::RemoveManualQueue(q_idx)),
+                            dragging,
+                        });
+                        sel_counter += 1;
+                        num_counter += 1;
+                    }
+                }
+            }
+
+            let upcoming_items: Vec<(usize, String)> = app
+                .upcoming
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| app.lib.entries.contains_key(*f))
+                .map(|(i, f)| (i, f.clone()))
+                .collect();
+
+            if !upcoming_items.is_empty() {
+                if has_now || !app.queue.is_empty() {
+                    items.push(QueueVisualItem::Spacer);
+                }
+                items.push(QueueVisualItem::HeaderNextFrom(
+                    app.play_context_source.label(),
+                ));
+                for (u_idx, fname) in upcoming_items {
+                    if let Some(e) = app.lib.entries.get(&fname) {
+                        let dragging = app.queue_drag.is_some_and(|d| {
+                            d.section == QueueSectionKind::Upcoming && d.index == u_idx
+                        });
+                        items.push(QueueVisualItem::TrackRow {
+                            sel_idx: sel_counter,
+                            display_num: num_counter,
+                            target: QueueRowTarget::Upcoming(u_idx),
+                            file: Some(fname),
+                            title: e.title.clone(),
+                            artist: clean_artist_name(&e.artist),
+                            album: e.album.clone(),
+                            duration_sec: e.duration_sec,
+                            liked: e.liked,
+                            is_now_playing: false,
+                            removable: Some(ButtonAction::RemoveUpcoming(u_idx)),
+                            dragging,
+                        });
+                        sel_counter += 1;
+                        num_counter += 1;
+                    }
+                }
+            }
+        }
+        QueueTab::RecentlyPlayed => {
+            items.push(QueueVisualItem::Spacer);
+            for rec in app.recent_queue_entries() {
+                let liked = rec
+                    .file
+                    .as_ref()
+                    .and_then(|f| app.lib.entries.get(f))
+                    .map(|e| e.liked)
+                    .unwrap_or(false);
+                items.push(QueueVisualItem::TrackRow {
+                    sel_idx: sel_counter,
+                    display_num: num_counter,
+                    target: QueueRowTarget::Recent(rec.clone()),
+                    file: rec.file,
+                    title: rec.title,
+                    artist: clean_artist_name(&rec.artist),
+                    album: rec.album,
+                    duration_sec: rec.duration_sec,
+                    liked,
+                    is_now_playing: false,
+                    removable: None,
+                    dragging: false,
+                });
+                sel_counter += 1;
+                num_counter += 1;
+            }
+        }
+    }
+
+    if sel_counter == 0 {
+        let (headline, hint) = match app.queue_tab {
+            QueueTab::Queue => (
+                "Add to your queue",
+                "Press Q on any track to add it to Next in queue, or Enter to play",
+            ),
+            QueueTab::RecentlyPlayed => (
+                "No recently played tracks yet",
+                "Tracks you listen to will appear here",
+            ),
+        };
+        let pad = body.height.saturating_sub(4) / 2;
+        let mut lines: Vec<Line> = (0..pad).map(|_| Line::from("")).collect();
+        lines.push(Line::from(Span::styled(headline, bold(t.bright))));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(hint, fg(t.dim))));
+        f.render_widget(
+            Paragraph::new(lines)
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            body,
+        );
+        return;
+    }
+
+    // Clamp selection
+    if let Some(sel) = app.queue_selected {
+        if sel >= sel_counter {
+            app.queue_selected = Some(sel_counter - 1);
+        }
+    }
+
+    // Compute virtual vertical offsets
+    let mut offsets: Vec<usize> = Vec::with_capacity(items.len());
+    let mut total_h = 0usize;
+    for item in &items {
+        offsets.push(total_h);
+        total_h += item.height();
+    }
+
+    let view_h = body.height as usize;
+    let max_scroll = total_h.saturating_sub(view_h);
+
+    // Follow keyboard selection without fighting mouse scroll
+    if app.queue_scroll_to_sel {
+        if let Some(sel) = app.queue_selected {
+            if let Some((idx, item)) = items
+                .iter()
+                .enumerate()
+                .find(|(_, it)| matches!(it, QueueVisualItem::TrackRow { sel_idx, .. } if *sel_idx == sel))
+            {
+                let top = offsets[idx];
+                let bottom = top + item.height();
+                // Keep the section header directly above the first track of a section visible
+                let keep_top = if idx > 0
+                    && matches!(
+                        items[idx - 1],
+                        QueueVisualItem::HeaderNowPlaying
+                            | QueueVisualItem::HeaderNextInQueue
+                            | QueueVisualItem::HeaderNextFrom(_)
+                    ) {
+                    offsets[idx - 1]
+                } else {
+                    top
+                };
+                if keep_top < app.queue_scroll {
+                    app.queue_scroll = keep_top;
+                } else if bottom > app.queue_scroll + view_h {
+                    app.queue_scroll = bottom.saturating_sub(view_h);
+                }
+            }
+        }
+        app.queue_scroll_to_sel = false;
+    }
+    app.queue_scroll = app.queue_scroll.min(max_scroll);
+
+    let scroll = app.queue_scroll;
+    let has_scrollbar = total_h > view_h;
+    let content_w = if has_scrollbar {
+        body.width.saturating_sub(1)
+    } else {
+        body.width
+    };
+    let wide = !is_drawer && content_w >= 72;
+    let playing_now = app.pb.active && !app.pb.paused;
+    let eq_glyph = queue_eq_glyph(app);
+
+    // -----------------------------------------------------------------------
+    // 3. Render Visible Virtual Rows
+    // -----------------------------------------------------------------------
+    for (item_i, item) in items.into_iter().enumerate() {
+        let vy = offsets[item_i];
+        let vh = item.height();
+        if vy + vh <= scroll || vy >= scroll + view_h {
+            continue;
+        }
+
+        match item {
+            QueueVisualItem::Spacer => {}
+            QueueVisualItem::HeaderNowPlaying => {
+                let sy = body.y + (vy - scroll) as u16;
+                f.render_widget(
+                    Paragraph::new(Span::styled("Now playing", bold(t.bright))),
+                    Rect::new(body.x + 2, sy, content_w.saturating_sub(3), 1),
+                );
+            }
+            QueueVisualItem::HeaderNextInQueue => {
+                let sy = body.y + (vy - scroll) as u16;
+                let clear_label = " Clear queue ";
+                let clear_w = width(clear_label) as u16;
+                let clear_x = body.x + content_w.saturating_sub(clear_w + 1);
+                let title_w = clear_x.saturating_sub(body.x + 3) as usize;
+                f.render_widget(
+                    Paragraph::new(Span::styled(fit("Next in queue", title_w), bold(t.bright))),
+                    Rect::new(body.x + 2, sy, title_w as u16, 1),
+                );
+                if clear_x > body.x + 14 {
+                    let clear_r = Rect::new(clear_x, sy, clear_w, 1);
+                    let hovered = rect_contains(clear_r, mouse.0, mouse.1);
+                    let clear_style = if hovered {
+                        Style::default()
+                            .fg(t.bg)
+                            .bg(t.bright)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(t.text).bg(t.panel)
+                    };
+                    f.render_widget(Paragraph::new(Span::styled(clear_label, clear_style)), clear_r);
+                    app.hits.buttons.push((clear_r, ButtonAction::ClearQueue));
+                }
+            }
+            QueueVisualItem::HeaderNextFrom(source) => {
+                let sy = body.y + (vy - scroll) as u16;
+                let prefix = "Next from: ";
+                let prefix_w = width(prefix) as u16;
+                let avail = content_w.saturating_sub(prefix_w + 3) as usize;
+                let src_shown = fit(&source, avail);
+                let src_w = width(&src_shown) as u16;
+                let src_r = Rect::new(body.x + 2 + prefix_w, sy, src_w, 1);
+                let src_hover = rect_contains(src_r, mouse.0, mouse.1);
+                let mut src_style = bold(t.bright);
+                if src_hover {
+                    src_style = src_style.add_modifier(Modifier::UNDERLINED);
+                }
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(prefix, bold(t.bright)),
+                        Span::styled(src_shown, src_style),
+                    ])),
+                    Rect::new(body.x + 2, sy, content_w.saturating_sub(3), 1),
+                );
+                if src_w > 0 {
+                    app.hits.buttons.push((src_r, ButtonAction::OpenPlayContext));
+                }
+            }
+            QueueVisualItem::TrackRow {
+                sel_idx,
+                display_num,
+                target,
+                file,
+                title,
+                artist,
+                album,
+                duration_sec,
+                liked,
+                is_now_playing,
+                removable,
+                dragging,
+            } => {
+                let line0_vis = vy >= scroll && vy < scroll + view_h;
+                let line1_vis = vy + 1 >= scroll && vy + 1 < scroll + view_h;
+                let y0 = if line0_vis {
+                    Some(body.y + (vy - scroll) as u16)
+                } else {
+                    None
+                };
+                let y1 = if line1_vis {
+                    Some(body.y + (vy + 1 - scroll) as u16)
+                } else {
+                    None
+                };
+
+                let top_y = y0.or(y1).unwrap();
+                let row_h = (line0_vis as u16) + (line1_vis as u16);
+                let row_r = Rect::new(body.x + 1, top_y, content_w.saturating_sub(2), row_h);
+                let is_selected = app.queue_selected == Some(sel_idx);
+                let is_hovered = rect_contains(row_r, mouse.0, mouse.1);
+                let row_bg = if dragging || is_selected {
+                    Some(t.select)
+                } else if is_hovered {
+                    Some(mix(t.bg, t.select, 0.52))
+                } else {
+                    None
+                };
+
+                if let Some(bg) = row_bg {
+                    let fill = " ".repeat(row_r.width as usize);
+                    let style = Style::default().bg(bg);
+                    if let Some(y) = y0 {
+                        f.render_widget(
+                            Paragraph::new(Span::styled(fill.clone(), style)),
+                            Rect::new(row_r.x, y, row_r.width, 1),
+                        );
+                    }
+                    if let Some(y) = y1 {
+                        f.render_widget(
+                            Paragraph::new(Span::styled(fill, style)),
+                            Rect::new(row_r.x, y, row_r.width, 1),
+                        );
+                    }
+                }
+
+                let with_bg = |mut s: Style| {
+                    if let Some(bg) = row_bg {
+                        s = s.bg(bg);
+                    }
+                    s
+                };
+
+                // Drag indicator bar on the left edge when actively dragging
+                if dragging {
+                    if let Some(y) = y0 {
+                        f.render_widget(
+                            Paragraph::new(Span::styled("┃", with_bg(bold(t.accent)))),
+                            Rect::new(row_r.x, y, 1, 1),
+                        );
+                    }
+                    if let Some(y) = y1 {
+                        f.render_widget(
+                            Paragraph::new(Span::styled("┃", with_bg(bold(t.accent)))),
+                            Rect::new(row_r.x, y, 1, 1),
+                        );
+                    }
+                }
+
+                let cover_path = file.as_deref().and_then(|fnm| app.cover_path_for(fnm));
+                let title_color = if is_now_playing { t.accent } else { t.bright };
+                let dur_str = duration(duration_sec);
+
+                if wide {
+                    // Wide Spotify full-page Queue layout:
+                    // [lead 4] [art 4] [2] [Title / Artist] [2] [Album] [2] [♥ 2] [dur 5] [× 3]
+                    let lead_x = row_r.x + 1;
+                    let art_x = lead_x + 4;
+                    let text_x = art_x + 6;
+
+                    let show_remove = (is_hovered || is_selected) && removable.is_some();
+                    let rm_w: u16 = 3;
+                    let dur_w: u16 = 6;
+                    let heart_w: u16 = 3;
+                    let right_total = rm_w + dur_w + heart_w;
+                    let mid_total = row_r.right().saturating_sub(text_x + right_total) as usize;
+                    let album_w = if mid_total >= 36 {
+                        (mid_total * 34 / 100).clamp(12, 30)
+                    } else {
+                        0
+                    };
+                    let title_w = if album_w > 0 {
+                        mid_total.saturating_sub(album_w + 2)
+                    } else {
+                        mid_total
+                    };
+                    let album_x = text_x + title_w as u16 + 2;
+                    let heart_x = row_r.right().saturating_sub(right_total);
+                    let dur_x = heart_x + heart_w;
+                    let rm_x = dur_x + dur_w;
+
+                    // Lead column: animated eq / number / hover play icon
+                    if let Some(y) = y0 {
+                        let lead_r = Rect::new(lead_x, y, 3, 1);
+                        if is_hovered || is_selected {
+                            let icon = if is_now_playing && playing_now {
+                                " ❚❚"
+                            } else {
+                                " ▶ "
+                            };
+                            f.render_widget(
+                                Paragraph::new(Span::styled(icon, with_bg(bold(title_color)))),
+                                lead_r,
+                            );
+                            app.hits.buttons.push((lead_r, ButtonAction::PlayQueueRow(sel_idx)));
+                        } else if is_now_playing {
+                            f.render_widget(
+                                Paragraph::new(Span::styled(eq_glyph, with_bg(bold(t.accent)))),
+                                lead_r,
+                            );
+                        } else {
+                            f.render_widget(
+                                Paragraph::new(Span::styled(
+                                    format!("{:>2} ", display_num),
+                                    with_bg(fg(t.dim)),
+                                )),
+                                lead_r,
+                            );
+                        }
+                    }
+
+                    // 4x2 Album art thumbnail (only when both rows are inside the viewport)
+                    if let (Some(path), Some(y), true) = (&cover_path, y0, line1_vis) {
+                        app.art.queue(path.clone(), Rect::new(art_x, y, 4, 2));
+                    } else {
+                        if let Some(y) = y0 {
+                            f.render_widget(
+                                Paragraph::new(Span::styled(
+                                    " ♪  ",
+                                    Style::default().fg(t.faint).bg(t.panel),
+                                )),
+                                Rect::new(art_x, y, 4, 1),
+                            );
+                        }
+                        if let Some(y) = y1 {
+                            f.render_widget(
+                                Paragraph::new(Span::styled("    ", Style::default().bg(t.panel))),
+                                Rect::new(art_x, y, 4, 1),
+                            );
+                        }
+                    }
+
+                    // Line 0: Title, Album, Heart, Duration, Remove [x]
+                    if let Some(y) = y0 {
+                        let t_shown = fit(&title, title_w);
+                        f.render_widget(
+                            Paragraph::new(Span::styled(t_shown, with_bg(bold(title_color)))),
+                            Rect::new(text_x, y, title_w as u16, 1),
+                        );
+
+                        if album_w > 0 && !album.is_empty() {
+                            let al_shown = fit(&album, album_w);
+                            let al_w = width(&al_shown) as u16;
+                            let al_r = Rect::new(album_x, y, al_w, 1);
+                            let mut al_style = with_bg(fg(t.dim));
+                            if rect_contains(al_r, mouse.0, mouse.1) {
+                                al_style = with_bg(fg(t.bright).add_modifier(Modifier::UNDERLINED));
+                            }
+                            f.render_widget(Paragraph::new(Span::styled(al_shown, al_style)), al_r);
+                            app.hits
+                                .album_links
+                                .push((al_r, artist.clone(), album.clone()));
+                        }
+
+                        if liked {
+                            f.render_widget(
+                                Paragraph::new(Span::styled(" ♥ ", with_bg(fg(t.accent)))),
+                                Rect::new(heart_x, y, heart_w, 1),
+                            );
+                        }
+
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                format!("{:>5} ", dur_str),
+                                with_bg(fg(t.dim)),
+                            )),
+                            Rect::new(dur_x, y, dur_w, 1),
+                        );
+
+                        if show_remove {
+                            if let Some(rm_act) = removable {
+                                let rm_r = Rect::new(rm_x, y, rm_w, 1);
+                                let rm_hover = rect_contains(rm_r, mouse.0, mouse.1);
+                                let rm_style = if rm_hover {
+                                    with_bg(bold(t.red))
+                                } else {
+                                    with_bg(fg(t.dim))
+                                };
+                                f.render_widget(Paragraph::new(Span::styled(" × ", rm_style)), rm_r);
+                                app.hits.buttons.push((rm_r, rm_act));
+                            }
+                        }
+                    }
+
+                    // Line 1: Artist link
+                    if let Some(y) = y1 {
+                        let ar_text = if artist.is_empty() {
+                            "Unknown artist".to_string()
+                        } else {
+                            artist.clone()
+                        };
+                        let ar_shown = fit(&ar_text, title_w);
+                        let ar_w = width(&ar_shown) as u16;
+                        let ar_r = Rect::new(text_x, y, ar_w, 1);
+                        let mut ar_style = with_bg(fg(t.dim));
+                        if !artist.is_empty() && rect_contains(ar_r, mouse.0, mouse.1) {
+                            ar_style = with_bg(fg(t.bright).add_modifier(Modifier::UNDERLINED));
+                        }
+                        f.render_widget(Paragraph::new(Span::styled(ar_shown, ar_style)), ar_r);
+                        if !artist.is_empty() {
+                            app.hits.artist_links.push((ar_r, artist.clone()));
+                        }
+                    }
+                } else {
+                    // Compact / Right-Side Spotify Queue Panel layout:
+                    // [▶/pad 1] [art 4] [1] [Title / Artist] [dur or ×]
+                    let art_x = row_r.x + 1;
+                    let text_x = art_x + 5;
+                    let show_remove = (is_hovered || is_selected) && removable.is_some();
+                    let show_dur = !show_remove && row_r.width >= 32;
+                    let right_w: u16 = if show_remove {
+                        3
+                    } else if show_dur {
+                        6
+                    } else {
+                        0
+                    };
+                    let text_w = row_r.right().saturating_sub(text_x + right_w + 1) as usize;
+
+                    // Subtle hover play trigger on far left cell (keeps 4x2 art untouched!)
+                    if !dragging && (is_hovered || is_selected) {
+                        if let Some(y) = y0 {
+                            let play_r = Rect::new(row_r.x, y, 1, 1);
+                            let icon = if is_now_playing && playing_now {
+                                "❚"
+                            } else {
+                                "▶"
+                            };
+                            f.render_widget(
+                                Paragraph::new(Span::styled(icon, with_bg(bold(title_color)))),
+                                play_r,
+                            );
+                            app.hits.buttons.push((play_r, ButtonAction::PlayQueueRow(sel_idx)));
+                        }
+                    }
+
+                    // 4x2 Album art thumbnail
+                    if let (Some(path), Some(y), true) = (&cover_path, y0, line1_vis) {
+                        app.art.queue(path.clone(), Rect::new(art_x, y, 4, 2));
+                    } else {
+                        if let Some(y) = y0 {
+                            f.render_widget(
+                                Paragraph::new(Span::styled(
+                                    " ♪  ",
+                                    Style::default().fg(t.faint).bg(t.panel),
+                                )),
+                                Rect::new(art_x, y, 4, 1),
+                            );
+                        }
+                        if let Some(y) = y1 {
+                            f.render_widget(
+                                Paragraph::new(Span::styled("    ", Style::default().bg(t.panel))),
+                                Rect::new(art_x, y, 4, 1),
+                            );
+                        }
+                    }
+
+                    // Line 0: [eq] Title + right duration / remove ×
+                    if let Some(y) = y0 {
+                        if is_now_playing && text_w > 6 {
+                            let eq_prefix = format!("{eq_glyph} ");
+                            let eq_w = width(&eq_prefix);
+                            let t_shown = fit(&title, text_w.saturating_sub(eq_w));
+                            f.render_widget(
+                                Paragraph::new(Line::from(vec![
+                                    Span::styled(eq_prefix, with_bg(bold(t.accent))),
+                                    Span::styled(t_shown, with_bg(bold(t.accent))),
+                                ])),
+                                Rect::new(text_x, y, text_w as u16, 1),
+                            );
+                        } else {
+                            let t_shown = fit(&title, text_w);
+                            f.render_widget(
+                                Paragraph::new(Span::styled(t_shown, with_bg(bold(title_color)))),
+                                Rect::new(text_x, y, text_w as u16, 1),
+                            );
+                        }
+
+                        if show_remove {
+                            if let Some(rm_act) = removable {
+                                let rm_r = Rect::new(row_r.right().saturating_sub(3), y, 3, 1);
+                                let rm_hover = rect_contains(rm_r, mouse.0, mouse.1);
+                                let rm_style = if rm_hover {
+                                    with_bg(bold(t.red))
+                                } else {
+                                    with_bg(fg(t.dim))
+                                };
+                                f.render_widget(Paragraph::new(Span::styled(" × ", rm_style)), rm_r);
+                                app.hits.buttons.push((rm_r, rm_act));
+                            }
+                        } else if show_dur {
+                            f.render_widget(
+                                Paragraph::new(Span::styled(
+                                    format!("{:>5}", dur_str),
+                                    with_bg(fg(t.dim)),
+                                )),
+                                Rect::new(row_r.right().saturating_sub(6), y, 5, 1),
+                            );
+                        }
+                    }
+
+                    // Line 1: Artist link + subtle liked heart on right
+                    if let Some(y) = y1 {
+                        let ar_text = if artist.is_empty() {
+                            "Unknown artist".to_string()
+                        } else {
+                            artist.clone()
+                        };
+                        let ar_shown = fit(&ar_text, text_w);
+                        let ar_w = width(&ar_shown) as u16;
+                        let ar_r = Rect::new(text_x, y, ar_w, 1);
+                        let mut ar_style = with_bg(fg(t.dim));
+                        if !artist.is_empty() && rect_contains(ar_r, mouse.0, mouse.1) {
+                            ar_style = with_bg(fg(t.bright).add_modifier(Modifier::UNDERLINED));
+                        }
+                        f.render_widget(Paragraph::new(Span::styled(ar_shown, ar_style)), ar_r);
+                        if !artist.is_empty() {
+                            app.hits.artist_links.push((ar_r, artist.clone()));
+                        }
+                        if liked && row_r.width >= 28 {
+                            f.render_widget(
+                                Paragraph::new(Span::styled("♥ ", with_bg(fg(t.accent)))),
+                                Rect::new(row_r.right().saturating_sub(3), y, 2, 1),
+                            );
+                        }
+                    }
+                }
+
+                app.hits.queue_rows.push((row_r, sel_idx, target));
+            }
+        }
+    }
+
+    // Thin vertical scrollbar when content overflows
+    if has_scrollbar && body.height >= 3 {
+        let sb_x = body.right().saturating_sub(1);
+        let h = body.height as usize;
+        let thumb_h = ((h * h) / total_h.max(1)).clamp(1, h);
+        let thumb_top = if max_scroll > 0 {
+            (scroll * (h.saturating_sub(thumb_h))) / max_scroll
+        } else {
+            0
+        };
+        for dy in 0..h {
+            let (ch, color) = if dy >= thumb_top && dy < thumb_top + thumb_h {
+                ("┃", t.dim)
+            } else {
+                ("│", t.faint)
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(ch, fg(color))),
+                Rect::new(sb_x, body.y + dy as u16, 1, 1),
+            );
+        }
+    }
+}
+
+fn bar_gauge(ratio: f64, width: usize) -> (String, String) {
+    if width == 0 {
+        return (String::new(), String::new());
+    }
+    let filled = (ratio.clamp(0.0, 1.0) * width as f64).round() as usize;
+    let filled = filled.min(width);
+    ("█".repeat(filled), "░".repeat(width - filled))
+}
+
+fn spark_char(ratio: f64) -> char {
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if ratio <= 0.01 {
+        return '·';
+    }
+    let idx = ((ratio.clamp(0.0, 1.0) * 7.0).round() as usize).min(7);
+    BLOCKS[idx]
+}
+
+fn stats_view(f: &mut Frame, app: &mut App, area: Rect) {
+    app.refresh_stats_summary(false);
+    let Some(sum) = app.stats_summary.clone() else {
+        return;
+    };
+    let t = app.theme;
+    let live_playing = app.pb.active && !app.pb.paused;
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(5),
+            Constraint::Min(8),
+        ])
+        .split(area);
+
+    // Row 0: Tabs + Range selector + Sort toggle
+    {
+        let bar = rows[0];
+        let wide = bar.width >= 96;
+        let tabs: [(&str, StatsTab, Option<usize>); 5] = [
+            ("Overview", StatsTab::Overview, None),
+            ("Artists", StatsTab::Artists, Some(sum.top_artists.len())),
+            ("Tracks", StatsTab::Tracks, Some(sum.top_tracks.len())),
+            ("Albums", StatsTab::Albums, Some(sum.top_albums.len())),
+            ("History", StatsTab::History, Some(sum.recent_events.len())),
+        ];
+        let mut left_defs: Vec<(String, Style, Option<ButtonAction>)> = tabs
+            .iter()
+            .map(|&(name, tab, count)| {
+                let label = match (wide, count) {
+                    (true, Some(n)) => format!(" {name} {n} "),
+                    _ => format!(" {name} "),
+                };
+                (
+                    label,
+                    pill(&t, app.stats_tab == tab, t.accent),
+                    Some(ButtonAction::StatsTab(tab)),
+                )
+            })
+            .collect();
+
+        let mut right_defs: Vec<(String, Style, Option<ButtonAction>)> = Vec::new();
+        if matches!(app.stats_tab, StatsTab::Artists | StatsTab::Tracks | StatsTab::Albums) {
+            right_defs.push((
+                format!(" o: {} ", app.stats_sort.label()),
+                pill(&t, app.stats_sort == stats::StatsSort::Plays, t.warm),
+                Some(ButtonAction::ToggleStatsSort),
+            ));
+        }
+        if bar.width >= 92 {
+            for r in stats::StatsRange::ALL {
+                let short = match r {
+                    stats::StatsRange::AllTime => "All Time",
+                    stats::StatsRange::Days30 => "30d",
+                    stats::StatsRange::Days7 => "7d",
+                    stats::StatsRange::Today => "Today",
+                };
+                right_defs.push((
+                    format!(" {short} "),
+                    pill(&t, app.stats_range == r, t.gold),
+                    Some(ButtonAction::StatsRange(r)),
+                ));
+            }
+        } else {
+            right_defs.push((
+                format!(" w: {} ", app.stats_range.label()),
+                pill(&t, true, t.gold),
+                Some(ButtonAction::CycleStatsRange),
+            ));
+        }
+
+        let right_w: u16 = right_defs
+            .iter()
+            .map(|(l, _, _)| width(l) as u16 + 1)
+            .sum::<u16>();
+        let left_area = Rect::new(bar.x, bar.y, bar.width.saturating_sub(right_w + 1), 1);
+        let right_area = Rect::new(
+            bar.right().saturating_sub(right_w),
+            bar.y,
+            right_w.min(bar.width),
+            1,
+        );
+        button_row(f, &mut app.hits.buttons, left_area, std::mem::take(&mut left_defs));
+        button_row(f, &mut app.hits.buttons, right_area, right_defs);
+    }
+
+    // Row 1: 4 KPI Summary Cards
+    {
+        let cards = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(26),
+                Constraint::Percentage(24),
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+            ])
+            .split(rows[1]);
+
+        let time_title = if live_playing {
+            "Listened · LIVE"
+        } else {
+            "Time Listened"
+        };
+        let time_main = stats::fmt_listen_duration(sum.total_secs);
+        let time_sub = if live_playing {
+            if let Some(sess) = app.active_session.as_ref() {
+                format!("{} · now +{}", stats::fmt_minutes(sum.total_secs), stats::fmt_span(sess.total_listened_secs))
+            } else {
+                stats::fmt_minutes(sum.total_secs)
+            }
+        } else {
+            stats::fmt_minutes(sum.total_secs)
+        };
+        render_kpi_card(f, &t, cards[0], time_title, &time_main, &time_sub, t.accent);
+
+        let plays_main = format!("{} plays", stats::fmt_commas(sum.total_plays));
+        let plays_sub = if sum.today_secs >= 1.0 {
+            format!(
+                "Today: {} ({})",
+                stats::fmt_listen_duration(sum.today_secs),
+                sum.today_plays
+            )
+        } else {
+            "Today: 0m".into()
+        };
+        render_kpi_card(f, &t, cards[1], "Listens", &plays_main, &plays_sub, t.gold);
+        if cards[1].width >= 24 {
+            let (scrob_lbl, scrob_on, scrob_act) = if app.scrobble.lastfm.is_active() {
+                (" ● Last.fm ", true, ButtonAction::Settings)
+            } else if app.scrobble.listenbrainz.is_active() {
+                (" ● LB ", true, ButtonAction::Settings)
+            } else if app.scrobble.any_connected() {
+                (" Scrob: OFF ", false, ButtonAction::Settings)
+            } else {
+                (" + Last.fm ", false, ButtonAction::LastFmLoginPrompt)
+            };
+            let w = width(scrob_lbl) as u16;
+            let bx = cards[1].right().saturating_sub(w + 1);
+            if bx > cards[1].x + 10 {
+                button(
+                    f,
+                    &mut app.hits.buttons,
+                    bx,
+                    cards[1].y,
+                    scrob_lbl,
+                    pill(&t, scrob_on, t.accent),
+                    scrob_act,
+                );
+            }
+        }
+
+        let explored_main = format!("{} artists", stats::fmt_commas(sum.unique_artists as u64));
+        let explored_sub = format!("{} tracks · {} albums", sum.unique_tracks, sum.unique_albums);
+        render_kpi_card(f, &t, cards[2], "Explored", &explored_main, &explored_sub, t.warm);
+
+        let (streak_main, streak_sub) = if sum.current_streak_days > 0 {
+            let peak = sum
+                .peak_hour
+                .map(|(h, _)| format!(" · Peak {}", stats::fmt_hour_label(h)))
+                .unwrap_or_default();
+            (
+                format!("{}d streak", sum.current_streak_days),
+                format!("Best {}d{peak}", sum.longest_streak_days),
+            )
+        } else if let Some((h, secs)) = sum.peak_hour {
+            (
+                format!("Peak {}", stats::fmt_hour_label(h)),
+                format!("{} at peak hour", stats::fmt_listen_duration(secs)),
+            )
+        } else {
+            ("0d streak".into(), "Play a song to start".into())
+        };
+        render_kpi_card(f, &t, cards[3], "Streak & Peak", &streak_main, &streak_sub, t.bright);
+    }
+
+    // Row 2: Tab body
+    let body = rows[2];
+    app.hits.track_list = body;
+    let focused = app.focus == Focus::Main;
+
+    match app.stats_tab {
+        StatsTab::Overview => stats_overview_body(f, app, &sum, body, focused),
+        StatsTab::Artists => stats_artists_list(f, app, &sum, body, focused),
+        StatsTab::Tracks => stats_tracks_list(f, app, &sum, body, focused),
+        StatsTab::Albums => stats_albums_list(f, app, &sum, body, focused),
+        StatsTab::History => stats_history_list(f, app, &sum, body, focused),
+    }
+}
+
+fn render_kpi_card(
+    f: &mut Frame,
+    t: &Theme,
+    area: Rect,
+    title: &str,
+    value: &str,
+    sub: &str,
+    accent: Color,
+) {
+    let block = panel_colored(t, title, false, t.faint);
+    let inner_r = inner(area);
+    f.render_widget(block, area);
+    if inner_r.width < 4 || inner_r.height < 2 {
+        return;
+    }
+    let w = inner_r.width.saturating_sub(2) as usize;
+    let lines = vec![
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(fit(value, w), bold(accent)),
+        ]),
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(fit(sub, w), fg(t.dim)),
+        ]),
+    ];
+    f.render_widget(Paragraph::new(lines), inner_r);
+}
+
+fn stats_overview_body(
+    f: &mut Frame,
+    app: &mut App,
+    sum: &stats::StatsSummary,
+    area: Rect,
+    focused: bool,
+) {
+    let t = app.theme;
+    let show_bottom = area.height >= 16;
+    let vsplit = if show_bottom {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(9), Constraint::Length(8)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(6)])
+            .split(area)
+    };
+
+    // Top half: Top Artists + Top Tracks
+    let top_cols = if vsplit[0].width >= 76 {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(vsplit[0])
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(vsplit[0])
+    };
+
+    // Top Artists panel
+    {
+        let block = panel_fx(
+            app,
+            format!("Top Artists · {} (2 for all)", app.stats_range.label()),
+            focused,
+        );
+        if sum.top_artists.is_empty() {
+            empty_state(
+                f,
+                &t,
+                top_cols[0],
+                block,
+                "No artist listens in this range",
+                "Play music or press w to switch to All Time",
+            );
+        } else {
+            let r = inner(top_cols[0]);
+            f.render_widget(block, top_cols[0]);
+            let max_rows = r.height as usize;
+            let max_val = sum
+                .top_artists
+                .first()
+                .map(|a| a.listened_secs)
+                .unwrap_or(1.0)
+                .max(1.0);
+            let w = r.width as usize;
+            let bar_w = if w >= 52 { 14 } else if w >= 40 { 8 } else { 0 };
+            let visible: Vec<_> = sum.top_artists.iter().take(max_rows).collect();
+            let right_strs: Vec<String> = visible
+                .iter()
+                .map(|ar| {
+                    format!(
+                        "{} · {}× ({:.0}%)",
+                        stats::fmt_minutes(ar.listened_secs),
+                        ar.plays,
+                        ar.share_pct
+                    )
+                })
+                .collect();
+            let max_right_w = right_strs.iter().map(|s| width(s)).max().unwrap_or(0);
+            let name_w = w
+                .saturating_sub(4 + max_right_w + if bar_w > 0 { bar_w + 3 } else { 2 })
+                .max(6);
+            for (i, (ar, right)) in visible.into_iter().zip(right_strs).enumerate() {
+                let y = r.y + i as u16;
+                let name_shown = fit(&ar.name, name_w);
+                let name_actual_w = width(&name_shown);
+                let name_x = r.x + 4;
+                let link_rect = Rect::new(name_x, y, name_actual_w as u16, 1);
+                let hovered = rect_contains(link_rect, app.mouse_pos.0, app.mouse_pos.1);
+                app.hits.artist_links.push((link_rect, ar.name.clone()));
+
+                let mut name_style = if i == 0 { bold(t.gold) } else { fg(t.warm) };
+                if hovered {
+                    name_style = name_style.add_modifier(Modifier::UNDERLINED);
+                }
+                let mut spans = vec![
+                    Span::styled(format!(" {:>2} ", i + 1), fg(if i < 3 { t.accent } else { t.dim })),
+                    Span::styled(name_shown, name_style),
+                    Span::raw(" ".repeat(name_w.saturating_sub(name_actual_w) + 1)),
+                ];
+                if bar_w > 0 {
+                    let (fill, empty) = bar_gauge(ar.listened_secs / max_val, bar_w);
+                    let bar_color = if i == 0 {
+                        t.gold
+                    } else if i < 3 {
+                        t.accent
+                    } else {
+                        mix(t.accent, t.dim, 0.45)
+                    };
+                    spans.push(Span::styled(fill, fg(bar_color)));
+                    spans.push(Span::styled(empty, fg(t.faint)));
+                    spans.push(Span::raw("  "));
+                }
+                let rpad = max_right_w.saturating_sub(width(&right));
+                if rpad > 0 {
+                    spans.push(Span::raw(" ".repeat(rpad)));
+                }
+                spans.push(Span::styled(right, fg(t.dim)));
+                f.render_widget(Paragraph::new(Line::from(spans)), Rect::new(r.x, y, r.width, 1));
+            }
+        }
+    }
+
+    // Top Tracks panel
+    {
+        let block = panel_fx(
+            app,
+            format!("Top Tracks · {} (3 for all)", app.stats_range.label()),
+            false,
+        );
+        if sum.top_tracks.is_empty() {
+            empty_state(
+                f,
+                &t,
+                top_cols[1],
+                block,
+                "No track listens in this range",
+                "Play songs to track minutes & play counts",
+            );
+        } else {
+            let r = inner(top_cols[1]);
+            f.render_widget(block, top_cols[1]);
+            let max_rows = r.height as usize;
+            let w = r.width as usize;
+            for (i, tr) in sum.top_tracks.iter().take(max_rows).enumerate() {
+                let y = r.y + i as u16;
+                let right = format!("{} · {}×", stats::fmt_minutes(tr.listened_secs), tr.plays);
+                let avail = w.saturating_sub(4 + width(&right) + 2);
+                let title_budget = if tr.artist.is_empty() {
+                    avail
+                } else {
+                    (avail * 3 / 5).max(8)
+                };
+                let title_shown = fit(&tr.title, title_budget);
+                let mut used = width(&title_shown);
+                let mut spans = vec![
+                    Span::styled(format!(" {:>2} ", i + 1), fg(if i < 3 { t.accent } else { t.dim })),
+                    Span::styled(title_shown, bold(if i == 0 { t.bright } else { t.text })),
+                ];
+                if !tr.artist.is_empty() && used + 4 < avail {
+                    spans.push(Span::styled(" · ", fg(t.faint)));
+                    used += 3;
+                    let ar_shown = fit(&tr.artist, avail.saturating_sub(used));
+                    let ar_w = width(&ar_shown);
+                    let ar_x = r.x + 4 + used as u16;
+                    let link_rect = Rect::new(ar_x, y, ar_w as u16, 1);
+                    let mut ar_style = fg(t.warm);
+                    if rect_contains(link_rect, app.mouse_pos.0, app.mouse_pos.1) {
+                        ar_style = ar_style.add_modifier(Modifier::UNDERLINED);
+                    }
+                    app.hits.artist_links.push((link_rect, tr.artist.clone()));
+                    spans.push(Span::styled(ar_shown, ar_style));
+                    used += ar_w;
+                }
+                spans.push(Span::raw(" ".repeat(avail.saturating_sub(used) + 1)));
+                spans.push(Span::styled(right, fg(t.dim)));
+                f.render_widget(Paragraph::new(Line::from(spans)), Rect::new(r.x, y, r.width, 1));
+            }
+        }
+    }
+
+    if !show_bottom {
+        return;
+    }
+
+    // Bottom half: 14-Day Activity Chart + 24h Listening Clock & Recent
+    let bot_cols = if vsplit[1].width >= 76 {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(vsplit[1])
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(100)])
+            .split(vsplit[1])
+    };
+
+    // 14-Day Activity bar chart
+    {
+        let total_14d: f64 = sum.recent_days.iter().map(|d| d.2).sum();
+        let max_day = sum
+            .recent_days
+            .iter()
+            .map(|d| d.2)
+            .fold(0.0f64, f64::max);
+        let title = format!(
+            "Last 14 Days · {} (peak {})",
+            stats::fmt_listen_duration(total_14d),
+            stats::fmt_listen_duration(max_day)
+        );
+        let block = panel_colored(&t, title, false, t.faint);
+        let r = inner(bot_cols[0]);
+        f.render_widget(block, bot_cols[0]);
+        if r.height >= 4 && r.width >= 30 {
+            let max_v = max_day.max(60.0);
+            let bar_rows = (r.height.saturating_sub(2)).min(4) as usize;
+            let mut lines: Vec<Line> = Vec::new();
+            for row_idx in (0..bar_rows).rev() {
+                let mut spans = vec![Span::raw(" ")];
+                for (di, (_, _, secs, _)) in sum.recent_days.iter().enumerate() {
+                    let level = (*secs / max_v).clamp(0.0, 1.0) * bar_rows as f64;
+                    let cell_fill = (level - row_idx as f64).clamp(0.0, 1.0);
+                    let glyph = if cell_fill >= 0.85 {
+                        "██"
+                    } else if cell_fill >= 0.55 {
+                        "▆▆"
+                    } else if cell_fill >= 0.25 {
+                        "▄▄"
+                    } else if cell_fill > 0.02 || (row_idx == 0 && *secs >= 1.0) {
+                        "▁▁"
+                    } else if row_idx == 0 {
+                        "··"
+                    } else {
+                        "  "
+                    };
+                    let color = if di + 1 == sum.recent_days.len() {
+                        t.gold
+                    } else if cell_fill > 0.02 {
+                        t.accent
+                    } else {
+                        t.faint
+                    };
+                    spans.push(Span::styled(glyph, fg(color)));
+                    spans.push(Span::raw(" "));
+                }
+                lines.push(Line::from(spans));
+            }
+            let mut label_spans = vec![Span::raw(" ")];
+            for (di, (_, short, _, _)) in sum.recent_days.iter().enumerate() {
+                let st = if di + 1 == sum.recent_days.len() {
+                    bold(t.gold)
+                } else {
+                    fg(t.dim)
+                };
+                label_spans.push(Span::styled(format!("{short:<2} "), st));
+            }
+            lines.push(Line::from(label_spans));
+            f.render_widget(Paragraph::new(lines), r);
+        }
+    }
+
+    if bot_cols.len() >= 2 {
+        let block = panel_colored(&t, "Listening Clock (24h) & Recent (5 for log)", false, t.faint);
+        let r = inner(bot_cols[1]);
+        f.render_widget(block, bot_cols[1]);
+        if r.height >= 4 && r.width >= 24 {
+            let max_h = sum.hourly_secs.iter().copied().fold(0.0f64, f64::max).max(1.0);
+            let mut clock_spans = vec![Span::styled(" 0h ", fg(t.dim))];
+            for (h, &secs) in sum.hourly_secs.iter().enumerate() {
+                let ratio = secs / max_h;
+                let ch = spark_char(ratio);
+                let col = if sum.peak_hour.map(|(ph, _)| ph) == Some(h) && secs >= 1.0 {
+                    t.gold
+                } else if secs >= 1.0 {
+                    t.accent
+                } else {
+                    t.faint
+                };
+                clock_spans.push(Span::styled(ch.to_string(), fg(col)));
+            }
+            clock_spans.push(Span::styled(" 23h", fg(t.dim)));
+
+            let mut lines = vec![Line::from(clock_spans)];
+            lines.push(Line::from(Span::styled(
+                "    12a   6a    12p   6p",
+                fg(t.faint),
+            )));
+            let now = now_ts();
+            let w = r.width.saturating_sub(2) as usize;
+            if sum.recent_events.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    " Play a song to populate live recent history",
+                    fg(t.dim),
+                )));
+            } else {
+                for ev in sum.recent_events.iter().take((r.height as usize).saturating_sub(2)) {
+                    let ago = stats::fmt_relative_ts(ev.started_at, now);
+                    let span = stats::fmt_span(ev.listened_secs);
+                    let right = format!("{span} · {ago}");
+                    let left_w = w.saturating_sub(width(&right) + 4);
+                    let label = if ev.artist.is_empty() {
+                        ev.title.clone()
+                    } else {
+                        format!("{} — {}", ev.title, ev.artist)
+                    };
+                    let shown = fit(&label, left_w);
+                    let pad = left_w.saturating_sub(width(&shown)) + 1;
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            if ev.counted_play { " ● " } else { " · " },
+                            fg(if ev.counted_play { t.accent } else { t.dim }),
+                        ),
+                        Span::styled(shown, fg(t.text)),
+                        Span::raw(" ".repeat(pad)),
+                        Span::styled(right, fg(t.dim)),
+                    ]));
+                }
+            }
+            f.render_widget(Paragraph::new(lines), r);
+        }
+    }
+}
+
+fn stats_artists_list(
+    f: &mut Frame,
+    app: &mut App,
+    sum: &stats::StatsSummary,
+    area: Rect,
+    focused: bool,
+) {
+    let t = app.theme;
+    let block = panel_fx(
+        app,
+        format!(
+            "Top Artists · {} · {} artists (Enter/click to open artist)",
+            app.stats_range.label(),
+            sum.top_artists.len()
+        ),
+        focused,
+    );
+    if sum.top_artists.is_empty() {
+        empty_state(
+            f,
+            &t,
+            area,
+            block,
+            "No artist listens yet",
+            "Play tracks or press w to change time range",
+        );
+        return;
+    }
+
+    let max_val = sum
+        .top_artists
+        .first()
+        .map(|a| match app.stats_sort {
+            stats::StatsSort::Minutes => a.listened_secs,
+            stats::StatsSort::Plays => a.plays as f64,
+        })
+        .unwrap_or(1.0)
+        .max(1.0);
+    let offset = app.stats_list_state.offset();
+    let total_w = (area.width as usize).saturating_sub(5);
+    let items: Vec<ListItem> = sum
+        .top_artists
+        .iter()
+        .enumerate()
+        .map(|(i, ar)| {
+            let val = match app.stats_sort {
+                stats::StatsSort::Minutes => ar.listened_secs,
+                stats::StatsSort::Plays => ar.plays as f64,
+            };
+            let time_label = if ar.listened_secs >= 3600.0 {
+                format!(
+                    "{} ({})",
+                    stats::fmt_listen_duration(ar.listened_secs),
+                    stats::fmt_minutes(ar.listened_secs)
+                )
+            } else {
+                stats::fmt_minutes(ar.listened_secs)
+            };
+            let right1 = format!("{} · {} plays", time_label, stats::fmt_commas(ar.plays));
+            let lead = format!("{:>3}  ", i + 1);
+            let name_w = total_w.saturating_sub(width(&lead) + width(&right1) + 2).max(8);
+            let name = fit(&ar.name, name_w);
+            let pad1 = name_w.saturating_sub(width(&name)) + 2;
+
+            let bar_w = total_w.saturating_sub(32).clamp(10, 34);
+            let (fill, empty) = bar_gauge(val / max_val, bar_w);
+            let bar_col = if i == 0 {
+                t.gold
+            } else if i < 3 {
+                t.accent
+            } else {
+                mix(t.accent, t.dim, 0.35)
+            };
+            let meta2 = format!(
+                "  {:.1}% of time · {} track{}",
+                ar.share_pct,
+                ar.unique_tracks,
+                if ar.unique_tracks == 1 { "" } else { "s" }
+            );
+            let l1 = Line::from(vec![
+                Span::styled(lead, bold(if i < 3 { t.accent } else { t.dim })),
+                Span::styled(name, bold(if i == 0 { t.gold } else { t.bright })),
+                Span::raw(" ".repeat(pad1)),
+                Span::styled(right1, fg(t.text)),
+            ]);
+            let l2 = Line::from(vec![
+                Span::raw("     "),
+                Span::styled(fill, fg(bar_col)),
+                Span::styled(empty, fg(t.faint)),
+                Span::styled(fit(&meta2, total_w.saturating_sub(5 + bar_w)), fg(t.dim)),
+            ]);
+            let _ = second_line(area, offset, i);
+            ListItem::new(vec![l1, l2])
+        })
+        .collect();
+    f.render_stateful_widget(list(&t, items, block), area, &mut app.stats_list_state);
+}
+
+fn stats_tracks_list(
+    f: &mut Frame,
+    app: &mut App,
+    sum: &stats::StatsSummary,
+    area: Rect,
+    focused: bool,
+) {
+    let t = app.theme;
+    let block = panel_fx(
+        app,
+        format!(
+            "Top Tracks · {} · {} tracks (Enter/double-click to play)",
+            app.stats_range.label(),
+            sum.top_tracks.len()
+        ),
+        focused,
+    );
+    if sum.top_tracks.is_empty() {
+        empty_state(
+            f,
+            &t,
+            area,
+            block,
+            "No track listens yet",
+            "Play tracks or press w to change time range",
+        );
+        return;
+    }
+
+    let offset = app.stats_list_state.offset();
+    let items: Vec<ListItem> = sum
+        .top_tracks
+        .iter()
+        .enumerate()
+        .map(|(i, tr)| {
+            let cached_file = tr
+                .filename
+                .as_deref()
+                .filter(|fname| app.lib.entries.contains_key(*fname))
+                .map(str::to_string)
+                .or_else(|| cache::find_cached_track(&app.lib, &tr.title, &tr.artist, tr.duration_sec, None));
+            let playing = cached_file
+                .as_deref()
+                .is_some_and(|f| app.player.current_file.as_deref() == Some(f));
+
+            let mut row = Row::new(&t, tr.title.clone());
+            if second_line(area, offset, i).is_some() {
+                row.thumb = cached_file.as_deref().and_then(|f| app.cover_path_for(f));
+            }
+            row.lead = if playing {
+                let icon = if app.pb.paused { "||" } else { ">" };
+                (format!(" {icon}"), bold(t.accent))
+            } else {
+                (format!("{:>2}", i + 1), fg(if i < 3 { t.accent } else { t.dim }))
+            };
+            if playing {
+                row.title_color = t.accent;
+            }
+            row.artist = tr.artist.clone();
+            row.album = tr.album.clone();
+            row.right = (
+                format!("{} · {}×", stats::fmt_minutes(tr.listened_secs), tr.plays),
+                fg(if i < 3 { t.gold } else { t.text }),
+            );
+            row.badge = if cached_file.is_some() {
+                ("* cached".into(), fg(t.accent))
+            } else {
+                ("archived".into(), fg(t.dim))
+            };
+            row.build(
+                &t,
+                area,
+                second_line(area, offset, i),
+                app.mouse_pos,
+                &mut app.hits,
+                &mut app.art,
+            )
+        })
+        .collect();
+    f.render_stateful_widget(list(&t, items, block), area, &mut app.stats_list_state);
+}
+
+fn stats_albums_list(
+    f: &mut Frame,
+    app: &mut App,
+    sum: &stats::StatsSummary,
+    area: Rect,
+    focused: bool,
+) {
+    let t = app.theme;
+    let block = panel_fx(
+        app,
+        format!(
+            "Top Albums · {} · {} albums (Enter/double-click to open)",
+            app.stats_range.label(),
+            sum.top_albums.len()
+        ),
+        focused,
+    );
+    if sum.top_albums.is_empty() {
+        empty_state(
+            f,
+            &t,
+            area,
+            block,
+            "No album listens yet",
+            "Play tracks with album metadata or press w to change range",
+        );
+        return;
+    }
+
+    let max_val = sum
+        .top_albums
+        .first()
+        .map(|a| match app.stats_sort {
+            stats::StatsSort::Minutes => a.listened_secs,
+            stats::StatsSort::Plays => a.plays as f64,
+        })
+        .unwrap_or(1.0)
+        .max(1.0);
+    let offset = app.stats_list_state.offset();
+    let total_w = (area.width as usize).saturating_sub(5);
+    let items: Vec<ListItem> = sum
+        .top_albums
+        .iter()
+        .enumerate()
+        .map(|(i, al)| {
+            let val = match app.stats_sort {
+                stats::StatsSort::Minutes => al.listened_secs,
+                stats::StatsSort::Plays => al.plays as f64,
+            };
+            let right1 = format!(
+                "{} · {} plays",
+                stats::fmt_minutes(al.listened_secs),
+                stats::fmt_commas(al.plays)
+            );
+            let lead = format!("{:>3}  ", i + 1);
+            let title_w = total_w.saturating_sub(width(&lead) + width(&right1) + 2).max(8);
+            let title = fit(&al.album, title_w);
+            let pad1 = title_w.saturating_sub(width(&title)) + 2;
+
+            let ar_w = 24usize.min(total_w / 2);
+            let ar_shown = fit(&al.artist, ar_w);
+            let ar_actual = width(&ar_shown);
+            if let Some(y) = second_line(area, offset, i) {
+                if !ar_shown.is_empty() {
+                    let r = Rect::new(area.x + 8, y, ar_actual as u16, 1);
+                    app.hits.artist_links.push((r, al.artist.clone()));
+                }
+            }
+            let bar_w = total_w.saturating_sub(8 + ar_w + 2).clamp(8, 30);
+            let (fill, empty) = bar_gauge(val / max_val, bar_w);
+
+            let l1 = Line::from(vec![
+                Span::styled(lead, bold(if i < 3 { t.accent } else { t.dim })),
+                Span::styled(title, bold(if i == 0 { t.gold } else { t.bright })),
+                Span::raw(" ".repeat(pad1)),
+                Span::styled(right1, fg(t.text)),
+            ]);
+            let l2 = Line::from(vec![
+                Span::raw("     "),
+                Span::styled(ar_shown, fg(t.warm)),
+                Span::raw(" ".repeat(ar_w.saturating_sub(ar_actual) + 2)),
+                Span::styled(fill, fg(if i < 3 { t.accent } else { mix(t.accent, t.dim, 0.4) })),
+                Span::styled(empty, fg(t.faint)),
+            ]);
+            ListItem::new(vec![l1, l2])
+        })
+        .collect();
+    f.render_stateful_widget(list(&t, items, block), area, &mut app.stats_list_state);
+}
+
+fn stats_history_list(
+    f: &mut Frame,
+    app: &mut App,
+    sum: &stats::StatsSummary,
+    area: Rect,
+    focused: bool,
+) {
+    let t = app.theme;
+    let block = panel_fx(
+        app,
+        format!(
+            "Listening History · {} · {} events (Enter/double-click to replay)",
+            app.stats_range.label(),
+            sum.recent_events.len()
+        ),
+        focused,
+    );
+    if sum.recent_events.is_empty() {
+        empty_state(
+            f,
+            &t,
+            area,
+            block,
+            "No live history events yet",
+            "Play any song for at least 3 seconds to start logging history",
+        );
+        return;
+    }
+
+    let now = now_ts();
+    let offset = app.stats_list_state.offset();
+    let items: Vec<ListItem> = sum
+        .recent_events
+        .iter()
+        .enumerate()
+        .map(|(i, ev)| {
+            let cached_file = ev
+                .filename
+                .as_deref()
+                .filter(|fname| app.lib.entries.contains_key(*fname))
+                .map(str::to_string)
+                .or_else(|| cache::find_cached_track(&app.lib, &ev.title, &ev.artist, ev.duration_sec, None));
+            let mut row = Row::new(&t, ev.title.clone());
+            if second_line(area, offset, i).is_some() {
+                row.thumb = cached_file.as_deref().and_then(|f| app.cover_path_for(f));
+            }
+            row.lead = if ev.counted_play {
+                (" ●".into(), bold(t.accent))
+            } else {
+                (" ·".into(), fg(t.dim))
+            };
+            row.artist = ev.artist.clone();
+            row.album = ev.album.clone();
+            row.right = (stats::fmt_relative_ts(ev.started_at, now), fg(t.dim));
+            row.badge = if ev.counted_play {
+                (stats::fmt_span(ev.listened_secs), fg(t.gold))
+            } else {
+                (format!("{} partial", stats::fmt_span(ev.listened_secs)), fg(t.dim))
+            };
+            row.build(
+                &t,
+                area,
+                second_line(area, offset, i),
+                app.mouse_pos,
+                &mut app.hits,
+                &mut app.art,
+            )
+        })
+        .collect();
+    f.render_stateful_widget(list(&t, items, block), area, &mut app.stats_list_state);
 }
 
 fn search_view(f: &mut Frame, app: &mut App, area: Rect) {
@@ -963,6 +2764,18 @@ fn artist_view(f: &mut Frame, app: &mut App, area: Rect) {
         .filter(|e| crate::names::same_artist(&e.artist, &prof.name))
         .count();
     let mut details = vec![(format!("{saved} songs downloaded"), t.text)];
+    let (ar_secs, ar_plays) = app.stats.artist_totals(&prof.name, app.active_session.as_ref());
+    if ar_secs >= 1.0 || ar_plays > 0 {
+        details.push((
+            format!(
+                "Your listens: {} ({}) · {} plays",
+                stats::fmt_listen_duration(ar_secs),
+                stats::fmt_minutes(ar_secs),
+                stats::fmt_commas(ar_plays)
+            ),
+            t.accent,
+        ));
+    }
     if let Some(fans) = prof.fans {
         details.push((fmt_fans(fans), t.dim));
     }
@@ -1136,8 +2949,9 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
             .constraints([
                 Constraint::Length(7),
                 Constraint::Length(5),
+                Constraint::Length(4),
                 Constraint::Length(3),
-                Constraint::Min(6),
+                Constraint::Min(5),
             ])
             .split(content);
 
@@ -1248,8 +3062,128 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
             Rect::new(body.x, body.y + 2, body.width, 1),
         );
 
+        // Scrobbling (Last.fm & ListenBrainz)
+        let scrob_title = if !app.last_scrobble_note.is_empty() {
+            format!("Scrobbling · {}", fit(&app.last_scrobble_note, 34))
+        } else {
+            "Scrobbling (Last.fm & ListenBrainz)".to_string()
+        };
+        f.render_widget(panel_fx(app, scrob_title, false), rows[2]);
+        let sbody = inner(rows[2]);
+        if sbody.height >= 2 {
+            // Line 1: Last.fm
+            let mut lfm_defs: Vec<(String, Style, Option<ButtonAction>)> = Vec::new();
+            if app.scrobble.lastfm.is_connected() {
+                let on = app.scrobble.lastfm.enabled;
+                lfm_defs.push((
+                    format!(
+                        " Last.fm: {} ({}) ",
+                        fit(&app.scrobble.lastfm.username, 14),
+                        app.scrobble.lastfm.scrobbled_count
+                    ),
+                    bold(if on { t.accent } else { t.dim }),
+                    None,
+                ));
+                lfm_defs.push((
+                    if on { " ON " } else { " OFF " }.into(),
+                    pill(&t, on, t.accent),
+                    Some(ButtonAction::LastFmToggle),
+                ));
+                lfm_defs.push((
+                    " Profile ".into(),
+                    pill(&t, false, t.gold),
+                    Some(ButtonAction::LastFmOpenProfile),
+                ));
+                if !app.scrobble.lastfm.pending.is_empty() {
+                    lfm_defs.push((
+                        format!(" Retry {} ", app.scrobble.lastfm.pending.len()),
+                        pill(&t, true, t.gold),
+                        Some(ButtonAction::FlushScrobbles),
+                    ));
+                }
+                lfm_defs.push((
+                    " Logout ".into(),
+                    pill(&t, false, t.red),
+                    Some(ButtonAction::LastFmLogout),
+                ));
+            } else {
+                lfm_defs.push((" Last.fm ".into(), bold(t.text), None));
+                lfm_defs.push((
+                    " Connect Last.fm ".into(),
+                    pill(&t, true, t.accent),
+                    Some(ButtonAction::LastFmLoginPrompt),
+                ));
+                lfm_defs.push((
+                    " Get API Key ".into(),
+                    pill(&t, false, t.gold),
+                    Some(ButtonAction::LastFmCreateKey),
+                ));
+            }
+            button_row(
+                f,
+                &mut app.hits.buttons,
+                Rect::new(sbody.x, sbody.y, sbody.width, 1),
+                lfm_defs,
+            );
+
+            // Line 2: ListenBrainz
+            let mut lb_defs: Vec<(String, Style, Option<ButtonAction>)> = Vec::new();
+            if app.scrobble.listenbrainz.is_connected() {
+                let on = app.scrobble.listenbrainz.enabled;
+                lb_defs.push((
+                    format!(
+                        " ListenBrainz: {} ({}) ",
+                        fit(&app.scrobble.listenbrainz.username, 14),
+                        app.scrobble.listenbrainz.scrobbled_count
+                    ),
+                    bold(if on { t.accent } else { t.dim }),
+                    None,
+                ));
+                lb_defs.push((
+                    if on { " ON " } else { " OFF " }.into(),
+                    pill(&t, on, t.accent),
+                    Some(ButtonAction::ListenBrainzToggle),
+                ));
+                lb_defs.push((
+                    " Profile ".into(),
+                    pill(&t, false, t.gold),
+                    Some(ButtonAction::ListenBrainzOpenProfile),
+                ));
+                if !app.scrobble.listenbrainz.pending.is_empty() {
+                    lb_defs.push((
+                        format!(" Retry {} ", app.scrobble.listenbrainz.pending.len()),
+                        pill(&t, true, t.gold),
+                        Some(ButtonAction::FlushScrobbles),
+                    ));
+                }
+                lb_defs.push((
+                    " Logout ".into(),
+                    pill(&t, false, t.red),
+                    Some(ButtonAction::ListenBrainzLogout),
+                ));
+            } else {
+                lb_defs.push((" ListenBrainz ".into(), bold(t.text), None));
+                lb_defs.push((
+                    " Connect Token ".into(),
+                    pill(&t, false, t.accent),
+                    Some(ButtonAction::ListenBrainzLoginPrompt),
+                ));
+                lb_defs.push((
+                    " Get Token ".into(),
+                    pill(&t, false, t.gold),
+                    Some(ButtonAction::ListenBrainzGetToken),
+                ));
+            }
+            button_row(
+                f,
+                &mut app.hits.buttons,
+                Rect::new(sbody.x, sbody.y + 1, sbody.width, 1),
+                lb_defs,
+            );
+        }
+
         // Spotify
-        f.render_widget(panel_fx(app, "Spotify", false), rows[2]);
+        f.render_widget(panel_fx(app, "Spotify", false), rows[3]);
         let mut defs = vec![(
             " + Link URL / CSV ".into(),
             pill(&t, true, t.accent),
@@ -1263,9 +3197,9 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
             defs.push((" Log in ".into(), pill(&t, false, t.accent), Some(ButtonAction::SpotifyLoginPrompt)));
             defs.push((" Dashboard ".into(), pill(&t, false, t.accent), Some(ButtonAction::SpotifyDashboard)));
         }
-        button_row(f, &mut app.hits.buttons, inner(rows[2]), defs);
+        button_row(f, &mut app.hits.buttons, inner(rows[3]), defs);
 
-        let list_area = rows[3];
+        let list_area = rows[4];
         app.hits.settings_list = list_area;
         let focused = app.focus == Focus::Main;
         if let Some(col) = app.spotify_open_col.clone() {
@@ -2837,13 +4771,18 @@ fn player_bar(f: &mut Frame, app: &mut App, area: Rect) {
         if liked { bold(t.gold) } else { fg(t.faint) },
         Some(ButtonAction::Like),
     )];
+    let queue_active = app.show_queue_pane || matches!(app.view, View::Queue);
     if wide {
         extras.push((" Artist ".into(), fg(t.dim), Some(ButtonAction::OpenCurrentArtist)));
+    }
+    if row.width >= 104 {
         extras.push((
-            " Queue ".into(),
-            toggle(matches!(app.view, View::Queue)),
-            Some(ButtonAction::OpenQueue),
+            " ≡ Queue ".into(),
+            toggle(queue_active),
+            Some(ButtonAction::ToggleQueuePane),
         ));
+    }
+    if wide {
         extras.push((" Lyrics ".into(), toggle(app.show_lyrics_pane), Some(ButtonAction::ToggleLyrics)));
     }
     extras.push((" − ".into(), fg(t.text), Some(ButtonAction::VolDown)));
@@ -2852,9 +4791,9 @@ fn player_bar(f: &mut Frame, app: &mut App, area: Rect) {
         extras.push(("─".repeat(8 - volume.min(8)), fg(t.faint), None));
     }
     let vol_label = if app.muted_volume.is_some() || app.player.volume == 0 {
-        "mute".to_string()
+        " mute".to_string()
     } else {
-        format!("{:>3}%", app.player.volume)
+        format!(" {:>3}%", app.player.volume)
     };
     extras.push((
         vol_label,
@@ -3285,6 +5224,14 @@ fn input_modal(f: &mut Frame, app: &mut App) {
             format!("Client ID (redirect URI {SPOTIFY_REDIRECT_URI})"),
         ),
         InputMode::SpotifyAddUrl => ("Link Spotify", "Playlist/album URL or .csv/.json path".to_string()),
+        InputMode::LastFmCreds => (
+            "Connect Last.fm",
+            "Paste: <api_key> <shared_secret>  (last.fm/api/account/create)".to_string(),
+        ),
+        InputMode::ListenBrainzToken => (
+            "Connect ListenBrainz",
+            "Paste your User Token  (listenbrainz.org/settings)".to_string(),
+        ),
         InputMode::NewPlaylist => ("New playlist", "Name".to_string()),
         _ => return,
     };
@@ -3453,6 +5400,8 @@ fn command_palette(f: &mut Frame, app: &mut App) {
             let row_rect = Rect::new(body.x + 1, list_y + row_i as u16, body.width.saturating_sub(2), 1);
             let is_sel = idx == sel;
             let cat_c = match cat.as_str() {
+                "STATS" => t.accent,
+                "SCROB" => t.warm,
                 "VIBE" => t.gold,
                 "DSP" => t.warm,
                 "THEME" => t.accent,
@@ -3543,7 +5492,8 @@ fn help_popup(f: &mut Frame, app: &mut App) {
                 ("o", "Cycle sort order"),
                 ("J", "Jump to playing track"),
                 ("W  Q", "Play next / append queue"),
-                ("Shift+↑/↓ C", "Reorder / clear queue"),
+                ("U", "Toggle Spotify Queue panel"),
+                ("Shift+↑/↓ d C", "Reorder / remove / clear Q"),
                 ("/  s", "Search songs / Spotify"),
             ],
         ),
@@ -3568,6 +5518,7 @@ fn help_popup(f: &mut Frame, app: &mut App) {
                 ("[ ] \\", "Nudge lyric timing ∓50ms"),
                 ("?", "Genius lyric explanation"),
                 ("l  A", "Like song / Artist page"),
+                ("I", "Listening Stats & History"),
                 ("N  P  D", "Playlist / Add / Downloads"),
                 ("H  F1", "Toggle this cheat sheet"),
             ],
