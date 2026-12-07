@@ -4,6 +4,7 @@ mod cache;
 mod censor;
 mod cinema;
 mod cinema_gpu;
+mod dna;
 mod downloader;
 mod dsp;
 mod effects;
@@ -19,19 +20,37 @@ mod player;
 mod props3d;
 mod qol;
 mod repair;
+mod reverb;
 mod scrobble;
 mod spotify;
 mod stats;
+mod streams;
 mod surround;
 mod sync;
 mod tempo;
 mod theme;
 mod ui;
 mod visualizer;
+mod xfade;
+
+/// EQ / Audio FX transition times (ms): default, step of the +/- controls, and the longest.
+const DEFAULT_EQ_FADE_MS: u16 = 500;
+const DEFAULT_FX_FADE_MS: u16 = 800;
+const FADE_STEP_MS: u16 = 100;
+const MAX_FADE_MS: u16 = 3000;
+
+fn fade_label(ms: u16) -> String {
+    match ms {
+        0 => "instant".into(),
+        m if m % 1000 == 0 => format!("{}s", m / 1000),
+        m => format!("{:.1}s", m as f64 / 1000.0),
+    }
+}
 
 use artist::{
     fetch_album_detail, fetch_artist_profile, find_and_fetch_album_by_name,
-    parse_spotify_artist_id, search_albums, AlbumDetail, AlbumSummary, ArtistProfile,
+    find_and_fetch_album_for_track, parse_spotify_artist_id, search_albums, AlbumDetail,
+    AlbumSummary, ArtistProfile,
 };
 use cache::{
     add_track_to_playlist, audio_dir, clean_artist_name, edit_library, fmt_mb, fmt_time, has_lrc,
@@ -297,6 +316,9 @@ enum WorkerMsg {
     LastFmLoginDone(Result<scrobble::LastFmConfig, String>),
     ListenBrainzLoginDone(Result<scrobble::ListenBrainzConfig, String>),
     ScrobbleDone(scrobble::ScrobbleResult),
+    KworbIndexLoaded(Option<HashMap<String, String>>),
+    ArtistStreamsLoaded(String, Option<String>, Option<streams::ArtistStreamCatalog>),
+    TrackStreamsLoaded(String, Option<streams::SongStreams>),
 }
 
 /// One song waiting to be downloaded.
@@ -313,6 +335,13 @@ struct Job {
     playlist: Option<String>,
     liked: bool,
     play: bool,
+    queue_next: bool,
+}
+
+#[derive(Debug, Clone)]
+enum QueueNextTarget {
+    File(String),
+    Job(Box<Job>),
 }
 
 impl Job {
@@ -424,6 +453,11 @@ enum ButtonAction {
     EffectPreset(effects::EffectPreset),
     SetupWhisperSync,
     ToggleSurround51,
+    CrossfadeStep(i8),
+    EqFadeStep(i8),
+    FxFadeStep(i8),
+    ToggleCrossfadeSmart,
+    ToggleCrossfadeBeatmatch,
     SetupSurround51,
     ArtistImportAll,
     ArtistTab(ArtistTab),
@@ -431,13 +465,14 @@ enum ButtonAction {
     AlbumImportAll,
     AlbumBack,
     OpenAlbumArtist,
-    OpenCurrentArtist,
     ClosePopup,
     // Real-time Audio DSP & Vibe macros
     CycleReverb,
     Toggle8D,
     CycleStereo,
     CycleToneFilter,
+    UwCutoff(i8),
+    UwWarmth(i8),
     ToggleVocalCut,
     ToggleNormalize,
     DspReset,
@@ -457,7 +492,6 @@ enum ButtonAction {
     SetSleepMinutes(u64),
     SetSleepEndOfTrack,
     JumpToPlaying,
-    OpenCommandPalette,
     ToggleHelp,
     ClearQueue,
     // Listening Stats
@@ -503,10 +537,13 @@ struct HitAreas {
     progress_bar: Rect,
     controls_bar: Rect,
     buttons: Vec<(Rect, ButtonAction)>,
+    queue_next_btns: Vec<(Rect, QueueNextTarget)>, // ([≡] add-next-in-queue hitbox)
     lyrics_rows: Vec<(u16, usize, f64)>,       // (screen_y, lrc_idx, time_sec)
     lyric_help_btns: Vec<(Rect, usize)>,       // ([?] hitbox, lrc_idx)
-    artist_links: Vec<(Rect, String)>,         // (clickable artist rect, artist_name)
-    album_links: Vec<(Rect, String, String)>,  // (clickable album rect, artist, album)
+    artist_links: Vec<(Rect, String)>,                    // (clickable artist rect, artist_name)
+    album_links: Vec<(Rect, String, String)>,             // (clickable album rect, artist, album)
+    album_id_links: Vec<(Rect, u64, String)>,             // (clickable release rect, album_id, title)
+    track_album_links: Vec<(Rect, String, String, String)>, // (clickable song rect, artist, title, known_album)
     dl_dropdown: Rect,
     dl_play_rows: Vec<(Rect, String)>,         // (row rect, filename)
     dl_del_btns: Vec<(Rect, String)>,          // ([x] delete rect, filename)
@@ -520,6 +557,7 @@ struct App {
     max_bytes: u64,
     lib: Library,
     player: MpvPlayer,
+    xf: xfade::State,
     pb: PlaybackState,
     smooth_pos: f64,
     last_frame: Instant,
@@ -660,6 +698,15 @@ struct App {
     scrobble: scrobble::ScrobbleConfig,
     last_scrobble_note: String,
 
+    // Global song listen/stream count background fetcher (Spotify via Kworb + YTM fallback)
+    stream_kworb_inflight: bool,
+    stream_artist_queue: VecDeque<(String, Option<String>)>,
+    stream_artists_inflight: HashSet<String>,
+    stream_artists_queued: HashSet<String>,
+    stream_track_queue: VecDeque<(String, String, String, Option<String>)>,
+    stream_tracks_inflight: HashSet<String>,
+    stream_tracks_queued: HashSet<String>,
+
     status: String,
     status_at: Instant,
     busy: bool,
@@ -724,6 +771,7 @@ impl App {
             max_bytes: max_mb * 1_048_576,
             lib,
             player: MpvPlayer::new(),
+            xf: xfade::State::new(),
             pb: PlaybackState::default(),
             smooth_pos: 0.0,
             last_frame: now,
@@ -836,6 +884,13 @@ impl App {
             stats_summary_dirty: true,
             scrobble,
             last_scrobble_note: String::new(),
+            stream_kworb_inflight: false,
+            stream_artist_queue: VecDeque::new(),
+            stream_artists_inflight: HashSet::new(),
+            stream_artists_queued: HashSet::new(),
+            stream_track_queue: VecDeque::new(),
+            stream_tracks_inflight: HashSet::new(),
+            stream_tracks_queued: HashSet::new(),
             status: String::new(),
             status_at: now - Duration::from_secs(10),
             busy: false,
@@ -848,6 +903,7 @@ impl App {
         app.lib.tune = app.lib.tune.sanitized();
         app.player.set_tune(app.lib.tune);
         app.lib.eq = app.lib.eq.sanitized();
+        app.apply_fade_times();
         app.player.set_eq_and_dsp(app.lib.eq, app.lib.dsp);
         app.cinema.style = app.lib.cinema_style;
         app.refresh_effective_theme();
@@ -855,7 +911,238 @@ impl App {
         app.rebuild_track_list();
         app.play_context = app.track_list.clone();
         app.rebuild_upcoming(None);
+        app.prime_library_streams();
         app
+    }
+
+    // -----------------------------------------------------------------------
+    // Global song listen/stream counts (Spotify via Kworb + YouTube Music fallback)
+    // -----------------------------------------------------------------------
+
+    fn song_streams_for(
+        &self,
+        title: &str,
+        artist: &str,
+        source_id: Option<&str>,
+    ) -> Option<streams::SongStreams> {
+        self.meta_cache.lookup_song_streams(title, artist, source_id)
+    }
+
+    fn ensure_kworb_index(&mut self) {
+        if self.stream_kworb_inflight || !self.meta_cache.needs_kworb_index() {
+            return;
+        }
+        self.stream_kworb_inflight = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let idx = streams::fetch_kworb_artist_index();
+            let _ = tx.send(WorkerMsg::KworbIndexLoaded(idx));
+        });
+    }
+
+    fn request_artist_streams(
+        &mut self,
+        raw_artist: &str,
+        known_spotify_id: Option<&str>,
+        priority: bool,
+    ) {
+        self.ensure_kworb_index();
+        let candidates = streams::candidate_artist_names(raw_artist);
+        for (idx, ar) in candidates.into_iter().enumerate() {
+            let key = names::norm(&ar);
+            if key.is_empty() || !self.meta_cache.needs_artist_streams(&ar) {
+                continue;
+            }
+            if self.stream_artists_inflight.contains(&key)
+                || self.stream_artists_queued.contains(&key)
+            {
+                continue;
+            }
+            let sp_id = if idx == 0 {
+                known_spotify_id
+                    .map(str::to_string)
+                    .or_else(|| {
+                        self.lib
+                            .liked_artists
+                            .iter()
+                            .find(|a| names::norm(&a.name) == key)
+                            .and_then(|a| a.spotify_id.clone())
+                    })
+            } else {
+                None
+            };
+            self.stream_artists_queued.insert(key);
+            if priority {
+                self.stream_artist_queue.push_front((ar, sp_id));
+            } else {
+                self.stream_artist_queue.push_back((ar, sp_id));
+            }
+        }
+        self.pump_stream_queues();
+    }
+
+    fn request_track_streams(
+        &mut self,
+        title: &str,
+        artist: &str,
+        source_id: Option<&str>,
+        priority: bool,
+    ) {
+        self.request_artist_streams(artist, None, priority);
+        let artists = streams::candidate_artist_names(artist);
+        let all_artists_checked = artists
+            .iter()
+            .all(|ar| self.meta_cache.has_attempted_artist_streams(ar));
+        if all_artists_checked
+            && self
+                .meta_cache
+                .needs_track_stream_fallback(title, artist, source_id)
+        {
+            let key = streams::track_fallback_key(title, artist, source_id);
+            if !key.is_empty()
+                && !self.stream_tracks_inflight.contains(&key)
+                && !self.stream_tracks_queued.contains(&key)
+            {
+                self.stream_tracks_queued.insert(key.clone());
+                let item = (
+                    key,
+                    title.to_string(),
+                    artist.to_string(),
+                    source_id.map(str::to_string),
+                );
+                if priority {
+                    self.stream_track_queue.push_front(item);
+                } else {
+                    self.stream_track_queue.push_back(item);
+                }
+                self.pump_stream_queues();
+            }
+        }
+    }
+
+    fn prime_library_streams(&mut self) {
+        self.ensure_kworb_index();
+        let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+        for fname in &self.track_list {
+            if let Some(e) = self.lib.entries.get(fname) {
+                for ar in streams::candidate_artist_names(&e.artist) {
+                    let k = names::norm(&ar);
+                    if !k.is_empty() {
+                        counts
+                            .entry(k)
+                            .and_modify(|(_, c)| *c += 1)
+                            .or_insert((ar, 1));
+                    }
+                }
+            }
+        }
+        let mut sorted: Vec<(String, usize)> = counts.into_values().collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        for (ar, _) in sorted.into_iter().take(100) {
+            self.request_artist_streams(&ar, None, false);
+        }
+        self.prime_visible_fallbacks();
+    }
+
+    fn prime_visible_fallbacks(&mut self) {
+        if let Some(e) = self.current_track_entry().cloned() {
+            self.request_track_streams(&e.title, &e.artist, e.source_id.as_deref(), true);
+        }
+        let start = self.track_state.offset();
+        let slice: Vec<(String, String, Option<String>)> = self
+            .track_list
+            .iter()
+            .skip(start)
+            .take(25)
+            .filter_map(|f| self.lib.entries.get(f))
+            .map(|e| (e.title.clone(), e.artist.clone(), e.source_id.clone()))
+            .collect();
+        for (title, artist, sid) in slice {
+            let artists = streams::candidate_artist_names(&artist);
+            let all_checked = artists
+                .iter()
+                .all(|ar| self.meta_cache.has_attempted_artist_streams(ar));
+            if all_checked
+                && self
+                    .meta_cache
+                    .needs_track_stream_fallback(&title, &artist, sid.as_deref())
+            {
+                self.request_track_streams(&title, &artist, sid.as_deref(), false);
+            }
+        }
+    }
+
+    fn pump_stream_queues(&mut self) {
+        const MAX_ARTIST_INFLIGHT: usize = 2;
+        const MAX_TRACK_INFLIGHT: usize = 1;
+
+        while self.stream_artists_inflight.len() < MAX_ARTIST_INFLIGHT {
+            // If the Kworb Top-3000 index is currently loading, only start artists
+            // whose Spotify ID is already known locally so we avoid unnecessary
+            // MusicBrainz/Wikidata lookups.
+            let next_pos = if self.stream_kworb_inflight {
+                self.stream_artist_queue.iter().position(|(ar, sp_id)| {
+                    sp_id.is_some() || self.meta_cache.cached_spotify_artist_id(ar).is_some()
+                })
+            } else if self.stream_artist_queue.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            let Some(pos) = next_pos else {
+                break;
+            };
+            let Some((artist_name, known_id)) = self.stream_artist_queue.remove(pos) else {
+                break;
+            };
+            let key = names::norm(&artist_name);
+            self.stream_artists_queued.remove(&key);
+            if key.is_empty()
+                || self.stream_artists_inflight.contains(&key)
+                || !self.meta_cache.needs_artist_streams(&artist_name)
+            {
+                continue;
+            }
+            let cached_id = known_id.or_else(|| {
+                self.meta_cache
+                    .cached_spotify_artist_id(&artist_name)
+                    .map(str::to_string)
+            });
+            let kworb_id = self
+                .meta_cache
+                .kworb_artist_id(&artist_name)
+                .map(str::to_string);
+            self.stream_artists_inflight.insert(key.clone());
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let (resolved_id, catalog) = streams::fetch_artist_spotify_streams(
+                    &artist_name,
+                    cached_id.as_deref(),
+                    kworb_id.as_deref(),
+                );
+                let _ = tx.send(WorkerMsg::ArtistStreamsLoaded(key, resolved_id, catalog));
+            });
+        }
+
+        while self.stream_tracks_inflight.len() < MAX_TRACK_INFLIGHT {
+            let Some((key, title, artist, source_id)) = self.stream_track_queue.pop_front() else {
+                break;
+            };
+            self.stream_tracks_queued.remove(&key);
+            if self.stream_tracks_inflight.contains(&key)
+                || !self
+                    .meta_cache
+                    .needs_track_stream_fallback(&title, &artist, source_id.as_deref())
+            {
+                continue;
+            }
+            self.stream_tracks_inflight.insert(key.clone());
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let res = streams::fetch_track_ytm_fallback(&title, &artist, source_id.as_deref());
+                let _ = tx.send(WorkerMsg::TrackStreamsLoaded(key, res));
+            });
+        }
     }
 
     fn index_saved(&mut self) {
@@ -912,6 +1199,8 @@ impl App {
             }
             if job.play {
                 self.play_filename(&file, true);
+            } else if job.queue_next {
+                self.queue_play_next_file(&file);
             } else {
                 self.set_notice(format!("'{}' is already downloaded", job.title));
             }
@@ -922,10 +1211,15 @@ impl App {
         if job.play {
             self.play_when_ready = Some(job.id);
         }
-        if let Some(active) = self.active_job.as_ref() {
+        if let Some(active) = self.active_job.as_mut() {
             if active.source == job.source && active.label() == job.label() {
                 if job.play {
                     self.play_when_ready = Some(active.id);
+                }
+                if job.queue_next {
+                    active.queue_next = true;
+                    let title = active.title.clone();
+                    self.set_notice(format!("Downloading to play next: {title}"));
                 }
                 return;
             }
@@ -934,18 +1228,55 @@ impl App {
         if let Some(old) = self.jobs.iter().position(same).and_then(|i| self.jobs.remove(i)) {
             job.playlist = job.playlist.or(old.playlist);
             job.liked |= old.liked;
+            job.queue_next |= old.queue_next;
         }
         let waiting = self.active_job.is_some();
         let label = job.label();
-        if job.play {
+        let queue_next = job.queue_next;
+        if job.play || job.queue_next {
             self.jobs.push_front(job);
         } else {
             self.jobs.push_back(job);
         }
         if waiting {
-            self.set_notice(format!("Queued download: {label}"));
+            if queue_next {
+                self.set_notice(format!("Queued download (play next): {label}"));
+            } else {
+                self.set_notice(format!("Queued download: {label}"));
+            }
         }
         self.start_next_job();
+    }
+
+    fn queue_play_next_file(&mut self, fname: &str) {
+        self.queue.push_front(fname.to_string());
+        let t = self
+            .lib
+            .entries
+            .get(fname)
+            .map(|e| e.title.clone())
+            .unwrap_or_else(|| fname.to_string());
+        if matches!(self.view, View::Queue) {
+            self.rebuild_track_list();
+        }
+        self.clamp_queue_selection();
+        self.prepare_next();
+        self.set_notice(format!("Play next: {t}"));
+    }
+
+    fn queue_next_target(&mut self, target: QueueNextTarget) {
+        match target {
+            QueueNextTarget::File(fname) => {
+                if self.lib.entries.contains_key(&fname) {
+                    self.queue_play_next_file(&fname);
+                }
+            }
+            QueueNextTarget::Job(mut job) => {
+                job.play = false;
+                job.queue_next = true;
+                self.request_track(*job);
+            }
+        }
     }
 
     fn start_next_job(&mut self) {
@@ -1745,6 +2076,7 @@ impl App {
                 }
             }
         }
+        self.xfade_begin();
         // Lyrics first, so the filter is in place before the first sample plays.
         self.refresh_lyrics_for(fname);
         self.refresh_cover_accent(Some(fname));
@@ -1776,7 +2108,7 @@ impl App {
         } else {
             false
         };
-        match self.player.play_file(&play_path, fname) {
+        match self.xfade_play(&play_path, fname) {
             Ok(()) => {
                 self.ab_loop.clear();
                 self.was_playing_file = true;
@@ -1814,6 +2146,9 @@ impl App {
                     self.set_notice(format!("Playing: {label}{surround_note}{unfiltered}"));
                 }
                 self.start_listening_session(fname);
+                if let Some(e) = self.lib.entries.get(fname).cloned() {
+                    self.request_track_streams(&e.title, &e.artist, e.source_id.as_deref(), true);
+                }
                 if rebuild_up {
                     self.rebuild_upcoming(Some(fname));
                 }
@@ -1963,8 +2298,19 @@ impl App {
                 });
             }
         }
+        let prof_name = prof.name.clone();
+        let prof_sp_id = prof.spotify_id.clone();
+        let top_artists: Vec<String> = prof
+            .top_tracks
+            .iter()
+            .map(|t| t.artist.clone())
+            .collect();
         self.artist_profile = Some(prof);
         self.prime_thumbs(jobs);
+        self.request_artist_streams(&prof_name, prof_sp_id.as_deref(), true);
+        for ar in top_artists {
+            self.request_artist_streams(&ar, None, false);
+        }
         self.set_notice(format!("Artist: {name} ({n} top tracks, {al_n} releases)"));
     }
 
@@ -2222,8 +2568,14 @@ impl App {
                 });
             }
         }
+        let det_artist = det.artist.clone();
+        let track_artists: Vec<String> = det.tracks.iter().map(|t| t.artist.clone()).collect();
         self.album_detail = Some(det);
         self.prime_thumbs(thumb_jobs);
+        self.request_artist_streams(&det_artist, None, true);
+        for ar in track_artists {
+            self.request_artist_streams(&ar, None, false);
+        }
         self.set_notice(format!("Album: {title} ({n} tracks)"));
     }
 
@@ -2306,6 +2658,56 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = find_and_fetch_album_by_name(&ar, &al).map(|det| {
+                let cover_path = det
+                    .cover_url
+                    .as_deref()
+                    .and_then(|u| fetch_remote_image_to_temp(u, &format!("album-{}", det.id)));
+                (det, cover_path)
+            });
+            let _ = tx.send(WorkerMsg::AlbumLoaded(req_id, alias, res));
+        });
+    }
+
+    /// Opens the Album, EP, or Single containing a track (using known album metadata if present,
+    /// otherwise resolving the track's release via Deezer).
+    fn open_track_release(&mut self, artist: &str, title: &str, known_album: &str) {
+        let known = known_album.trim();
+        let cache_key = if !known.is_empty() {
+            known.to_string()
+        } else {
+            format!("track:{}", title.trim())
+        };
+        if !matches!(self.view, View::Album) {
+            self.album_return_view = self.view.clone();
+        }
+        self.album_req_id += 1;
+        let req_id = self.album_req_id;
+        self.view = View::Album;
+        self.focus = Focus::Main;
+        self.input_mode = InputMode::Normal;
+
+        if let Some(cached) = self.meta_cache.get_album_by_name(artist, &cache_key).cloned() {
+            self.busy = false;
+            let cover = cached_remote_image(&format!("album-{}", cached.id));
+            self.show_album_detail(cached, cover);
+            return;
+        }
+
+        let display_name = if !known.is_empty() { known } else { title };
+        self.album_loading_name = Some(display_name.to_string());
+        self.album_detail = None;
+        self.album_cover_path = None;
+        self.album_track_state.select(None);
+        self.busy = true;
+        self.set_notice(format!("Opening release for '{title}'..."));
+
+        let ar = artist.to_string();
+        let ti = title.to_string();
+        let al = known.to_string();
+        let alias = Some((ar.clone(), cache_key));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = find_and_fetch_album_for_track(&ar, &ti, &al).map(|det| {
                 let cover_path = det
                     .cover_url
                     .as_deref()
@@ -2404,7 +2806,7 @@ impl App {
             if let Some(e) = self.lib.entries.get(fname).cloned() {
                 thread::spawn(move || {
                     let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(&file);
-                    if downloader::fetch_synced_lrc(&dir, stem, &e.title, &e.artist, e.duration_sec) {
+                    if downloader::fetch_lyrics_auto(&dir, stem, &e.title, &e.artist, e.duration_sec) {
                         let _ = tx.send(WorkerMsg::LyricsFetched(file, true));
                     }
                 });
@@ -2586,6 +2988,38 @@ impl App {
         });
     }
 
+    pub fn eq_fade_ms(&self) -> u16 {
+        self.lib.eq_fade_ms.unwrap_or(DEFAULT_EQ_FADE_MS).min(MAX_FADE_MS)
+    }
+
+    pub fn fx_fade_ms(&self) -> u16 {
+        self.lib.fx_fade_ms.unwrap_or(DEFAULT_FX_FADE_MS).min(MAX_FADE_MS)
+    }
+
+    /// Hands the saved transition times to the player.
+    fn apply_fade_times(&mut self) {
+        self.player.set_transition_ms(self.eq_fade_ms() as u32, self.fx_fade_ms() as u32);
+    }
+
+    /// Longer / shorter EQ (`eq` = true) or Audio FX transition, in steps of 100 ms.
+    fn fade_step(&mut self, eq: bool, delta: i8) {
+        let cur = if eq { self.eq_fade_ms() } else { self.fx_fade_ms() } as i32;
+        let v = (cur + delta as i32 * FADE_STEP_MS as i32).clamp(0, MAX_FADE_MS as i32) as u16;
+        self.edit(|lib| {
+            if eq {
+                lib.eq_fade_ms = Some(v);
+            } else {
+                lib.fx_fade_ms = Some(v);
+            }
+        });
+        self.apply_fade_times();
+        self.set_notice(format!(
+            "{} transition: {}",
+            if eq { "Equalizer" } else { "Audio FX" },
+            fade_label(v)
+        ));
+    }
+
     fn change_eq(&mut self, edit_eq: impl FnOnce(&mut eq::Equalizer)) {
         let eq = self.edit(|lib| {
             lib.eq = lib.eq.sanitized();
@@ -2621,9 +3055,7 @@ impl App {
             vibe.apply(&mut lib.dsp, &mut lib.tune, &mut lib.eq);
             (lib.dsp, lib.tune, lib.eq)
         });
-        let ok_af = self.player.set_eq_and_dsp(eq, dsp);
-        let ok_tune = self.player.set_tune(tune);
-        if ok_af && ok_tune {
+        if self.player.set_vibe(eq, dsp, tune) {
             self.set_notice(format!("Audio vibe: {}", vibe.label()));
         } else {
             self.set_notice(format!("Audio vibe '{}' partially applied", vibe.label()));
@@ -2773,6 +3205,20 @@ impl App {
             format!("Stereo Space: cycle (now {})", self.lib.dsp.stereo.label()),
             ButtonAction::CycleStereo,
         ));
+        for (d, word) in [(1i8, "less"), (-1, "more")] {
+            all.push((
+                "DSP".into(),
+                format!("Underwater: {word} muffled (cutoff now {} Hz)", self.lib.dsp.uw_cutoff_hz),
+                ButtonAction::UwCutoff(d),
+            ));
+        }
+        for (d, word) in [(1i8, "more"), (-1, "less")] {
+            all.push((
+                "DSP".into(),
+                format!("Underwater: {word} warmth (now +{} dB)", self.lib.dsp.uw_warmth_db),
+                ButtonAction::UwWarmth(d),
+            ));
+        }
         all.push((
             "DSP".into(),
             format!("Tone Filter: cycle (now {})", self.lib.dsp.tone.label()),
@@ -2795,6 +3241,52 @@ impl App {
             ButtonAction::ToggleNormalize,
         ));
         all.push(("DSP".into(), "Reset Audio DSP Effects".into(), ButtonAction::DspReset));
+        all.push((
+            "DSP".into(),
+            format!("EQ transition: longer (now {})", fade_label(self.eq_fade_ms())),
+            ButtonAction::EqFadeStep(1),
+        ));
+        all.push((
+            "DSP".into(),
+            format!("EQ transition: shorter (now {})", fade_label(self.eq_fade_ms())),
+            ButtonAction::EqFadeStep(-1),
+        ));
+        all.push((
+            "DSP".into(),
+            format!("Audio FX transition: longer (now {})", fade_label(self.fx_fade_ms())),
+            ButtonAction::FxFadeStep(1),
+        ));
+        all.push((
+            "DSP".into(),
+            format!("Audio FX transition: shorter (now {})", fade_label(self.fx_fade_ms())),
+            ButtonAction::FxFadeStep(-1),
+        ));
+        all.push((
+            "QOL".into(),
+            format!("Crossfade: longer (now {})", self.crossfade_label()),
+            ButtonAction::CrossfadeStep(1),
+        ));
+        all.push((
+            "QOL".into(),
+            format!("Crossfade: shorter (now {})", self.crossfade_label()),
+            ButtonAction::CrossfadeStep(-1),
+        ));
+        all.push((
+            "QOL".into(),
+            format!(
+                "Crossfade smart mix (beat, key, intro/outro): toggle (now {})",
+                if self.crossfade_smart() { "ON" } else { "OFF" }
+            ),
+            ButtonAction::ToggleCrossfadeSmart,
+        ));
+        all.push((
+            "QOL".into(),
+            format!(
+                "Crossfade beatmatch (sync tempo, swap bass): toggle (now {})",
+                if self.crossfade_beatmatch() { "ON" } else { "OFF" }
+            ),
+            ButtonAction::ToggleCrossfadeBeatmatch,
+        ));
 
         // 3. QoL Controls
         all.push((
@@ -3320,6 +3812,7 @@ impl App {
         if self.pb.active && self.loaded_at.elapsed() > Duration::from_millis(400) {
             self.seen_active = true;
         }
+        self.maybe_crossfade();
         // mpv can still report "idle" right after a load; don't skip the song for that.
         let settled = self.seen_active || self.loaded_at.elapsed() > Duration::from_secs(3);
         if self.was_playing_file && self.pb.idle && settled {
@@ -3361,8 +3854,16 @@ impl App {
                             .filter(|r| !r.thumbnail.is_empty())
                             .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone()))
                             .collect();
+                        let search_artists: Vec<String> = list
+                            .iter()
+                            .take(12)
+                            .map(|r| r.song_name().1)
+                            .collect();
                         self.search_results = list;
                         self.prime_thumbs(jobs);
+                        for ar in search_artists {
+                            self.request_artist_streams(&ar, None, true);
+                        }
                         if !self.search_results.is_empty() {
                             self.search_state.select(Some(0));
                         } else if !self.search_albums_list.is_empty() {
@@ -3417,7 +3918,10 @@ impl App {
                 }
                 WorkerMsg::SearchAlbumsDone(_, _, Err(_)) => {}
                 WorkerMsg::DownloadDone(job, res) => {
-                    self.active_job = None;
+                    let active_queue_next = self
+                        .active_job
+                        .take()
+                        .is_some_and(|a| a.id == job.id && a.queue_next);
                     match res {
                         Ok((fname, info)) => {
                             if job.liked {
@@ -3428,11 +3932,17 @@ impl App {
                                 });
                             }
                             self.reload_library();
+                            self.prime_library_streams();
                             self.set_notice(info);
                             if self.play_when_ready == Some(job.id) {
                                 self.play_filename(&fname, true);
-                            } else if sync::available() && sync::needs_alignment(&self.dir, &fname) {
-                                self.aligner.request(&fname);
+                            } else {
+                                if job.queue_next || active_queue_next {
+                                    self.queue_play_next_file(&fname);
+                                }
+                                if sync::available() && sync::needs_alignment(&self.dir, &fname) {
+                                    self.aligner.request(&fname);
+                                }
                             }
                         }
                         Err(e) => self.set_notice(format!("Download failed: {e}")),
@@ -3476,7 +3986,7 @@ impl App {
                             self.lrc_file = None;
                             self.refresh_lyrics_for(&file);
                         } else {
-                            self.set_notice("No matching synced lyrics found");
+                            self.set_notice("No lyrics found online for this song");
                         }
                     }
                 }
@@ -3739,6 +4249,25 @@ impl App {
                     } else if let Some(err) = res.errors.first() {
                         self.last_scrobble_note = format!("Queued offline ({err})");
                     }
+                }
+                WorkerMsg::KworbIndexLoaded(idx) => {
+                    self.stream_kworb_inflight = false;
+                    if let Some(map) = idx {
+                        self.meta_cache.put_kworb_index(&self.dir, map);
+                    }
+                    self.pump_stream_queues();
+                }
+                WorkerMsg::ArtistStreamsLoaded(artist_key, resolved_id, catalog) => {
+                    self.stream_artists_inflight.remove(&artist_key);
+                    self.meta_cache
+                        .put_artist_streams(&self.dir, artist_key, resolved_id, catalog);
+                    self.prime_visible_fallbacks();
+                    self.pump_stream_queues();
+                }
+                WorkerMsg::TrackStreamsLoaded(track_key, info) => {
+                    self.stream_tracks_inflight.remove(&track_key);
+                    self.meta_cache.put_track_streams(&self.dir, track_key, info);
+                    self.pump_stream_queues();
                 }
             }
         }
@@ -4284,6 +4813,15 @@ impl App {
                 }
                 self.input_mode = InputMode::SearchResults;
                 self.prime_thumbs(jobs);
+                let search_artists: Vec<String> = self
+                    .search_results
+                    .iter()
+                    .take(12)
+                    .map(|r| r.song_name().1)
+                    .collect();
+                for ar in search_artists {
+                    self.request_artist_streams(&ar, None, true);
+                }
                 self.set_notice(format!(
                     "{} songs, {} releases for '{}'",
                     self.search_results.len(),
@@ -4639,6 +5177,11 @@ impl App {
                 }
             }
             ButtonAction::ToggleSurround51 => self.toggle_surround_51(),
+            ButtonAction::CrossfadeStep(d) => self.crossfade_step(d),
+            ButtonAction::EqFadeStep(d) => self.fade_step(true, d),
+            ButtonAction::FxFadeStep(d) => self.fade_step(false, d),
+            ButtonAction::ToggleCrossfadeSmart => self.toggle_crossfade_smart(),
+            ButtonAction::ToggleCrossfadeBeatmatch => self.toggle_crossfade_beatmatch(),
             ButtonAction::SetupSurround51 => self.start_surround_setup(),
             ButtonAction::ArtistImportAll => self.start_artist_import_all(),
             ButtonAction::ArtistTab(tab) => {
@@ -4676,7 +5219,6 @@ impl App {
                     }
                 }
             }
-            ButtonAction::OpenCurrentArtist => self.open_selected_or_playing_artist(),
             ButtonAction::CycleReverb => {
                 let next = self.lib.dsp.reverb.next();
                 self.change_dsp(|d| d.reverb = next, format!("Reverb: {}", next.label()));
@@ -4691,6 +5233,28 @@ impl App {
             ButtonAction::CycleStereo => {
                 let next = self.lib.dsp.stereo.next();
                 self.change_dsp(|d| d.stereo = next, format!("Stereo: {}", next.label()));
+            }
+            ButtonAction::UwCutoff(d) => {
+                self.change_dsp(
+                    |x| {
+                        x.step_uw_cutoff(d);
+                        x.tone = dsp::ToneFilter::Underwater;
+                    },
+                    "Underwater muffle",
+                );
+                let c = self.lib.dsp.uw_cutoff_hz;
+                self.set_notice(format!("Underwater muffle: low-pass at {c} Hz"));
+            }
+            ButtonAction::UwWarmth(d) => {
+                self.change_dsp(
+                    |x| {
+                        x.step_uw_warmth(d);
+                        x.tone = dsp::ToneFilter::Underwater;
+                    },
+                    "Underwater warmth",
+                );
+                let w = self.lib.dsp.uw_warmth_db;
+                self.set_notice(format!("Underwater warmth: +{w} dB"));
             }
             ButtonAction::CycleToneFilter => {
                 let next = self.lib.dsp.tone.next();
@@ -4787,7 +5351,6 @@ impl App {
                 self.set_notice("Sleep timer: end of track");
             }
             ButtonAction::JumpToPlaying => self.jump_to_playing(),
-            ButtonAction::OpenCommandPalette => self.open_command_palette(),
             ButtonAction::ToggleHelp => {
                 self.show_help = !self.show_help;
                 if self.show_help {
@@ -5094,6 +5657,17 @@ impl App {
                     }
                 }
 
+                // 3a. Per-track hamburger "add next to queue" buttons
+                if self.hits.modal.is_empty() {
+                    let q_btns = self.hits.queue_next_btns.clone();
+                    for (r, target) in q_btns {
+                        if rect_contains(r, col, row) {
+                            self.queue_next_target(target);
+                            return;
+                        }
+                    }
+                }
+
                 // 3b. Graphic EQ vertical sliders
                 let sliders = self.hits.eq_sliders.clone();
                 for (r, band) in sliders {
@@ -5126,7 +5700,7 @@ impl App {
                     }
                 }
 
-                // 6. Click underlined Artist or Album links anywhere in Song Browser / Search / Artist!
+                // 6. Click underlined Artist, Album, or Song-release links anywhere in the UI!
                 let artist_links = self.hits.artist_links.clone();
                 for (r, artist_name) in artist_links {
                     if rect_contains(r, col, row) {
@@ -5134,10 +5708,24 @@ impl App {
                         return;
                     }
                 }
+                let album_id_links = self.hits.album_id_links.clone();
+                for (r, album_id, album_title) in album_id_links {
+                    if rect_contains(r, col, row) {
+                        self.open_album_by_id(album_id, &album_title);
+                        return;
+                    }
+                }
                 let album_links = self.hits.album_links.clone();
                 for (r, artist_name, album_name) in album_links {
                     if rect_contains(r, col, row) {
                         self.open_album_by_name(&artist_name, &album_name);
+                        return;
+                    }
+                }
+                let track_album_links = self.hits.track_album_links.clone();
+                for (r, artist_name, track_title, known_album) in track_album_links {
+                    if rect_contains(r, col, row) {
+                        self.open_track_release(&artist_name, &track_title, &known_album);
                         return;
                     }
                 }
@@ -5671,14 +6259,289 @@ impl Drop for HighResTimer {
     }
 }
 
+#[cfg(unix)]
+static QUIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_quit_signal(_sig: i32) {
+    QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGHUP: i32 = 1;
+    const SIGTERM: i32 = 15;
+    unsafe {
+        signal(SIGHUP, handle_quit_signal);
+        signal(SIGTERM, handle_quit_signal);
+    }
+    // Backstop: if the main thread ever gets stuck after a quit signal, don't linger.
+    std::thread::spawn(|| {
+        while !QUIT_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        std::process::exit(1);
+    });
+}
+
+/// The fd crossterm reads input from: stdin if it's a tty, else `/dev/tty`.
+#[cfg(unix)]
+fn input_fd() -> i32 {
+    use std::os::unix::io::IntoRawFd;
+    static FD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *FD.get_or_init(|| {
+        extern "C" {
+            fn isatty(fd: i32) -> i32;
+        }
+        if unsafe { isatty(0) } == 1 {
+            0
+        } else {
+            fs::OpenOptions::new()
+                .read(true)
+                .open("/dev/tty")
+                .map(|f| f.into_raw_fd())
+                .unwrap_or(-1)
+        }
+    })
+}
+
+/// `event::poll` replacement. crossterm 0.28 spins forever re-reading a hung-up tty
+/// (EOF/EIO is neither WouldBlock nor Interrupted), pegging a core after the terminal
+/// window closes. So wait on the tty ourselves and treat hangup as a quit request.
+#[cfg(unix)]
+fn input_poll(timeout: Duration) -> io::Result<bool> {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: std::os::raw::c_ulong, timeout: i32) -> i32;
+    }
+    const POLLIN: i16 = 0x1;
+    const POLLERR: i16 = 0x8;
+    const POLLHUP: i16 = 0x10;
+    const POLLNVAL: i16 = 0x20;
+    let quit = || QUIT_REQUESTED.load(std::sync::atomic::Ordering::Relaxed);
+    if quit() {
+        return Ok(false);
+    }
+    let mut pfd = PollFd {
+        fd: input_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    let n = unsafe { poll(&mut pfd, 1, ms) };
+    if n > 0 && pfd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+        QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        return Ok(false);
+    }
+    if quit() {
+        return Ok(false);
+    }
+    // Zero-timeout pass also drains crossterm's SIGWINCH pipe (resize events).
+    event::poll(Duration::ZERO)
+}
+
+#[cfg(not(unix))]
+fn input_poll(timeout: Duration) -> io::Result<bool> {
+    event::poll(timeout)
+}
+
+/// Disables GPU overlay/debug layers (e.g. global `MANGOHUD=1`) before any threads or
+/// Vulkan/wgpu instances are created so they don't inject overhead or log into the TUI.
+fn suppress_gpu_overlays() {
+    env::set_var("MANGOHUD", "0");
+    env::set_var("DISABLE_MANGOHUD", "1");
+    env::set_var("ENABLE_VKBASALT", "0");
+    env::set_var("VK_LOADER_DEBUG", "none");
+    env::set_var("MESA_DEBUG", "silent");
+}
+
+/// Redirects fd 2 (`stderr`) to `/dev/null` while the TUI owns the alternate screen so
+/// C/C++ libraries (Vulkan, NVIDIA/Mesa drivers, MangoHud, PipeWire, etc.) can never
+/// write stray lines over the playbar or desync ratatui's screen buffer.
+#[cfg(unix)]
+struct StderrGuard {
+    saved_fd: i32,
+}
+
+#[cfg(unix)]
+impl StderrGuard {
+    fn suppress() -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn dup(oldfd: i32) -> i32;
+            fn dup2(oldfd: i32, newfd: i32) -> i32;
+            fn close(fd: i32) -> i32;
+        }
+        let devnull = fs::OpenOptions::new().write(true).open("/dev/null").ok()?;
+        unsafe {
+            let saved_fd = dup(2);
+            if saved_fd < 0 {
+                return None;
+            }
+            if dup2(devnull.as_raw_fd(), 2) < 0 {
+                close(saved_fd);
+                return None;
+            }
+            Some(Self { saved_fd })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StderrGuard {
+    fn drop(&mut self) {
+        extern "C" {
+            fn dup2(oldfd: i32, newfd: i32) -> i32;
+            fn close(fd: i32) -> i32;
+        }
+        unsafe {
+            dup2(self.saved_fd, 2);
+            close(self.saved_fd);
+        }
+    }
+}
+
+/// Temporarily hides the tmux status bar while `itmp` runs inside tmux (unless
+/// `ITMP_KEEP_TMUX_BAR=1`), and restores the previous session setting on exit.
+#[cfg(unix)]
+struct TmuxStatusGuard {
+    pane: Option<String>,
+    prev_status: String,
+    changed: bool,
+}
+
+#[cfg(unix)]
+impl TmuxStatusGuard {
+    fn enter() -> Option<Self> {
+        use std::process::{Command, Stdio};
+        env::var_os("TMUX")?;
+        if env::var("ITMP_KEEP_TMUX_BAR").ok().as_deref() == Some("1") {
+            return None;
+        }
+        let pane = env::var("TMUX_PANE").ok().filter(|s| !s.is_empty());
+        let mut q = Command::new("tmux");
+        q.arg("show-option");
+        if let Some(ref p) = pane {
+            q.args(["-t", p]);
+        }
+        q.args(["-qv", "status"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let prev_status = q
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if prev_status == "off" {
+            return Some(Self {
+                pane,
+                prev_status,
+                changed: false,
+            });
+        }
+        let mut set = Command::new("tmux");
+        set.arg("set-option");
+        if let Some(ref p) = pane {
+            set.args(["-t", p]);
+        }
+        set.args(["status", "off"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let changed = set.status().is_ok_and(|s| s.success());
+        Some(Self {
+            pane,
+            prev_status,
+            changed,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TmuxStatusGuard {
+    fn drop(&mut self) {
+        use std::process::{Command, Stdio};
+        if !self.changed {
+            return;
+        }
+        let mut cmd = Command::new("tmux");
+        cmd.arg("set-option");
+        if self.prev_status.is_empty() {
+            cmd.arg("-u");
+        }
+        if let Some(ref p) = self.pane {
+            cmd.args(["-t", p]);
+        }
+        if self.prev_status.is_empty() {
+            cmd.arg("status");
+        } else {
+            cmd.args(["status", &self.prev_status]);
+        }
+        let _ = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Wraps a buffered writer so `terminal.draw()` and `art.present()` can't flush mid-frame
+/// inside a DEC Mode 2026 (`\x1b[?2026h` .. `\x1b[?2026l`) synchronized update block.
+struct FrameWriter<W: io::Write> {
+    inner: W,
+    defer_flush: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<W: io::Write> FrameWriter<W> {
+    fn new(inner: W, defer_flush: std::rc::Rc<std::cell::Cell<bool>>) -> Self {
+        Self { inner, defer_flush }
+    }
+}
+
+impl<W: io::Write> io::Write for FrameWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.defer_flush.get() {
+            Ok(())
+        } else {
+            self.inner.flush()
+        }
+    }
+}
+
 fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
     use std::io::Write as _;
 
     #[cfg(windows)]
     let _high_res_timer = HighResTimer::acquire();
 
+    #[cfg(unix)]
+    install_signal_handlers();
+
+    #[cfg(unix)]
+    let _stderr_guard = StderrGuard::suppress();
+
+    #[cfg(unix)]
+    let _tmux_guard = TmuxStatusGuard::enter();
+
     enable_raw_mode()?;
-    let mut stdout = io::BufWriter::with_capacity(256 * 1024, io::stdout());
+    let defer_flush = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut stdout = FrameWriter::new(
+        io::BufWriter::with_capacity(256 * 1024, io::stdout()),
+        defer_flush.clone(),
+    );
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
@@ -5687,17 +6550,60 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
     let mut app = App::new(env_max_mb);
     app.art = Art::detect(app.theme.bg);
 
+    let mut last_size = terminal.size().unwrap_or_default();
+    let mut need_clear = false;
+    let mut resize_settle_at: Option<Instant> = None;
+    // `ITMP_PROFILE=<file>` logs each frame's draw time in microseconds.
+    let mut profile_log = env::var_os("ITMP_PROFILE")
+        .and_then(|p| std::fs::File::create(p).ok())
+        .map(io::BufWriter::new);
+
     'tui: loop {
+        #[cfg(unix)]
+        if QUIT_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+            break 'tui;
+        }
+
         app.poll_worker();
         app.tick_playback();
 
+        if let Ok(cur_size) = terminal.size() {
+            if cur_size != last_size {
+                last_size = cur_size;
+                need_clear = true;
+                resize_settle_at = Some(Instant::now() + Duration::from_millis(180));
+            }
+        }
+        if resize_settle_at.is_some_and(|t| Instant::now() >= t) {
+            resize_settle_at = None;
+            need_clear = true;
+        }
+
         // Atomic synchronized frame write (DEC Mode 2026) into a 256 KB BufWriter:
-        // eliminates ConPTY tearing and cuts per-frame stdout syscalls by ~100x.
+        // defers internal ratatui/art flushes so `\x1b[?2026h` .. `\x1b[?2026l` is
+        // emitted in a single flush, eliminating resize/tmux desync and tearing.
+        let frame_start = Instant::now();
+        defer_flush.set(true);
         let _ = terminal.backend_mut().write_all(b"\x1b[?2026h");
-        terminal.draw(|f| ui::draw(f, &mut app))?;
-        app.art.present(terminal.backend_mut())?;
+        let frame_res: io::Result<()> = (|| {
+            if need_clear {
+                need_clear = false;
+                app.art.repaint();
+                terminal.clear()?;
+            }
+            terminal.draw(|f| ui::draw(f, &mut app))?;
+            app.art.present(terminal.backend_mut())?;
+            Ok(())
+        })();
         let _ = terminal.backend_mut().write_all(b"\x1b[?2026l");
-        let _ = terminal.backend_mut().flush();
+        defer_flush.set(false);
+        let flush_res = terminal.backend_mut().flush();
+        frame_res?;
+        flush_res?;
+        if let Some(log) = profile_log.as_mut() {
+            let _ = writeln!(log, "{}", frame_start.elapsed().as_micros());
+            let _ = log.flush();
+        }
         let last_draw = Instant::now();
 
         let frame_budget = if app.pb.active && !app.pb.paused {
@@ -5707,26 +6613,47 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
         };
 
         // Drain queued input events without triggering 500 fps mouse-move redraw storms.
+        let mut coalesced = 0u32;
         loop {
+            #[cfg(unix)]
+            if QUIT_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                break 'tui;
+            }
             let remaining = frame_budget.saturating_sub(last_draw.elapsed());
-            if remaining.is_zero() || !event::poll(remaining)? {
+            if remaining.is_zero() || !input_poll(remaining)? {
                 break;
             }
             match event::read()? {
                 Event::Mouse(me) => {
-                    let is_move = matches!(me.kind, crossterm::event::MouseEventKind::Moved);
+                    use crossterm::event::MouseEventKind as K;
+                    let is_move = matches!(me.kind, K::Moved);
+                    let is_wheel = matches!(me.kind, K::ScrollUp | K::ScrollDown);
                     app.handle_mouse(me.kind, me.column, me.row);
-                    if !is_move {
+                    // A fast wheel sends dozens of events: apply them all, then draw once.
+                    coalesced += 1;
+                    if !is_move && !(is_wheel && coalesced < 32 && input_poll(Duration::ZERO)?) {
                         break;
                     }
                 }
-                Event::Resize(_, _) => break,
+                Event::Resize(_, _) => {
+                    need_clear = true;
+                    resize_settle_at = Some(Instant::now() + Duration::from_millis(180));
+                    // Coalesce bursts of resize events during WM fullscreen animations
+                    // instead of painting dozens of stale intermediate sizes.
+                    if !input_poll(Duration::from_millis(8))? {
+                        break;
+                    }
+                }
                 Event::Key(key) => {
                     if key.kind != KeyEventKind::Press {
                         continue;
                     }
                     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                         break 'tui;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l') {
+                        need_clear = true;
+                        break;
                     }
                     if key.modifiers.contains(KeyModifiers::CONTROL)
                         && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('k'))
@@ -6082,17 +7009,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             }
                             KeyCode::Char('W') => {
                                 if let Some(fname) = app.selected_track() {
-                                    app.queue.push_front(fname.clone());
-                                    let t = app
-                                        .lib
-                                        .entries
-                                        .get(&fname)
-                                        .map(|e| e.title.clone())
-                                        .unwrap_or(fname);
-                                    if matches!(app.view, View::Queue) {
-                                        app.rebuild_track_list();
-                                    }
-                                    app.set_notice(format!("Play next: {t}"));
+                                    app.queue_play_next_file(&fname);
                                 }
                             }
                             KeyCode::Char('C') if app.queue_is_focused() => {
@@ -6299,6 +7216,18 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             }
                             KeyCode::Char('x') if matches!(app.view, View::Settings) && app.settings_tab == SettingsTab::General => {
                                 app.trigger_button(ButtonAction::ToggleCensor);
+                            }
+                            KeyCode::Char('f') if matches!(app.view, View::Settings) => {
+                                // Longer by a second; wraps from 12 s back to off.
+                                let d = if app.crossfade_secs() >= crate::xfade::MAX_SECS { -(crate::xfade::MAX_SECS as i8) } else { 1 };
+                                app.trigger_button(ButtonAction::CrossfadeStep(d));
+                            }
+                            KeyCode::Char(c @ ('e' | 'w')) if matches!(app.view, View::Settings) => {
+                                // Longer by 100 ms; wraps from the maximum back to instant.
+                                let eq = c == 'e';
+                                let cur = if eq { app.eq_fade_ms() } else { app.fx_fade_ms() };
+                                let d = if cur >= MAX_FADE_MS { -((MAX_FADE_MS / FADE_STEP_MS) as i8) } else { 1 };
+                                app.trigger_button(if eq { ButtonAction::EqFadeStep(d) } else { ButtonAction::FxFadeStep(d) });
                             }
                             KeyCode::Char('v') if matches!(app.view, View::Settings) && app.settings_tab == SettingsTab::General => {
                                 app.trigger_button(ButtonAction::CensorStyle);
@@ -6541,7 +7470,15 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             _ => {}
                         },
                     }
-                    break;
+                    // Held arrow keys: apply the whole burst, then draw once.
+                    let nav = matches!(
+                        key.code,
+                        KeyCode::Up | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('k') | KeyCode::PageUp | KeyCode::PageDown
+                    );
+                    coalesced += 1;
+                    if !(nav && coalesced < 32 && input_poll(Duration::ZERO)?) {
+                        break;
+                    }
                 }
                 _ => {}
             }
@@ -6550,6 +7487,8 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
 
     app.flush_listening_session(true);
     app.player.stop();
+    defer_flush.set(false);
+    let _ = terminal.backend_mut().write_all(b"\x1b[?2026l");
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -6562,6 +7501,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
 }
 
 fn main() {
+    suppress_gpu_overlays();
     let args: Vec<String> = env::args().skip(1).collect();
     let env_max_mb: Option<u64> = env::var("ITMP_CACHE_MB").ok().and_then(|v| v.parse().ok());
     let dir = audio_dir();

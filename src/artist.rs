@@ -499,6 +499,99 @@ pub fn find_and_fetch_album_by_name(artist: &str, album: &str) -> Result<AlbumDe
     fetch_album_detail(picked.id)
 }
 
+/// Picks the best matching Deezer album ID from `/search/track` JSON items.
+fn pick_track_album_id(items: &[Value], artist: &str, track_title: &str) -> Option<u64> {
+    let target_t = norm_key(track_title);
+    let target_tk = crate::names::title_key(track_title, artist);
+    let target_ar = norm_key(&clean_artist_name(artist));
+
+    let mut best: Option<(i32, u64)> = None;
+    for item in items {
+        let Some(al_id) = item.pointer("/album/id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let t_title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let t_artist = item
+            .pointer("/artist/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let al_title = item
+            .pointer("/album/title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let artist_ok = target_ar.is_empty() || crate::names::same_artist(t_artist, artist);
+        let nt = norm_key(t_title);
+        let ntk = crate::names::title_key(t_title, t_artist);
+
+        let mut score = 0i32;
+        if artist_ok {
+            score += 100;
+        }
+        if !target_tk.is_empty() && ntk == target_tk {
+            score += 80;
+        } else if !target_t.is_empty() && nt == target_t {
+            score += 70;
+        } else if !target_t.is_empty() && (nt.starts_with(&target_t) || target_t.starts_with(&nt))
+        {
+            score += 40;
+        } else if !target_t.is_empty() && nt.contains(&target_t) {
+            score += 20;
+        }
+        // Slight penalty for generic compilations so studio albums/EPs/singles win ties.
+        let al_low = al_title.to_ascii_lowercase();
+        if al_low.contains("greatest hits")
+            || al_low.contains("compilation")
+            || al_low.contains("now that's what i call")
+        {
+            score -= 15;
+        }
+
+        if score >= 120 || (target_ar.is_empty() && score >= 40) {
+            if best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, al_id));
+            }
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Resolves the Album, EP, or Single containing a track. Tries `known_album` first,
+/// then falls back to Deezer track search so songs without album metadata still jump
+/// straight to their official release.
+pub fn find_and_fetch_album_for_track(
+    artist: &str,
+    track_title: &str,
+    known_album: &str,
+) -> Result<AlbumDetail, String> {
+    if !known_album.trim().is_empty() {
+        if let Ok(det) = find_and_fetch_album_by_name(artist, known_album) {
+            return Ok(det);
+        }
+    }
+    let clean_ar = clean_artist_name(artist);
+    let q = if clean_ar.is_empty() {
+        track_title.trim().to_string()
+    } else {
+        format!("{} {}", track_title.trim(), clean_ar)
+    };
+    let enc = url_encode_query(&q);
+    if !enc.is_empty() {
+        if let Some(raw) =
+            curl_get_text(&format!("https://api.deezer.com/search/track?q={enc}&limit=15"), 7)
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(items) = val.get("data").and_then(|v| v.as_array()) {
+                    if let Some(al_id) = pick_track_album_id(items, artist, track_title) {
+                        return fetch_album_detail(al_id);
+                    }
+                }
+            }
+        }
+    }
+    find_and_fetch_album_by_name(artist, track_title)
+        .map_err(|_| format!("Release for '{track_title}' not found"))
+}
+
 /// Loads an Artist Profile from Spotify (official embed avatar + Top Tracks)
 /// and enriches with full Discography (Albums, EPs, Singles), per-track covers & fan count.
 pub fn fetch_artist_profile(
@@ -569,4 +662,32 @@ pub fn fetch_artist_profile(
     }
 
     Err(format!("Could not find profile for '{primary_name}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pick_track_album_id_prefers_exact_artist_and_studio_release() {
+        let items = vec![
+            json!({
+                "title": "wat u want",
+                "artist": { "name": "Some Cover Band" },
+                "album": { "id": 111, "title": "Covers" }
+            }),
+            json!({
+                "title": "wat ü want",
+                "artist": { "name": "Yeat" },
+                "album": { "id": 222, "title": "Greatest Hits Compilation" }
+            }),
+            json!({
+                "title": "wat ü want",
+                "artist": { "name": "Yeat" },
+                "album": { "id": 333, "title": "2 Alivë" }
+            }),
+        ];
+        assert_eq!(pick_track_album_id(&items, "yeat", "wat ü want"), Some(333));
+    }
 }

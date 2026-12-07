@@ -43,14 +43,19 @@ fn bold(c: Color) -> Style {
 
 fn pill(t: &Theme, on: bool, color: Color) -> Style {
     if on {
-        Style::default().fg(t.bg).bg(color).add_modifier(Modifier::BOLD)
+        Style::default().fg(color).bg(t.select).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(t.text).bg(t.panel)
+        fg(t.dim)
     }
 }
 
+/// Border colour of a panel that does not have focus: barely there.
+fn quiet_border(t: &Theme) -> Color {
+    mix(t.faint, t.bg, 0.45)
+}
+
 fn panel<'a>(t: &Theme, title: impl Into<String>, focused: bool) -> Block<'a> {
-    panel_colored(t, title, focused, if focused { t.accent } else { t.faint })
+    panel_colored(t, title, focused, if focused { t.accent } else { quiet_border(t) })
 }
 
 fn panel_colored<'a>(
@@ -77,7 +82,7 @@ fn panel_colored<'a>(
 /// Panel block that subtly pulses its border with sub-bass when Beat Borders is enabled.
 fn panel_fx<'a>(app: &App, title: impl Into<String>, focused: bool) -> Block<'a> {
     let t = &app.theme;
-    let base = if focused { t.accent } else { t.faint };
+    let base = if focused { t.accent } else { quiet_border(t) };
     let border = if app.lib.effects.beat_borders && app.pb.active && !app.pb.paused {
         let bass = app.viz.bass as f64;
         if app.lib.effects.rainbow_spectrum {
@@ -179,11 +184,14 @@ struct Row {
     lead: (String, Style),
     title: String,
     title_color: Color,
+    title_album_id: Option<u64>,
     artist: String,
     album: String,
     meta: String,
+    plays: (String, Style),
     right: (String, Style),
     badge: (String, Style),
+    queue_next: Option<QueueNextTarget>,
 }
 
 impl Row {
@@ -193,11 +201,14 @@ impl Row {
             lead: (String::new(), fg(t.dim)),
             title,
             title_color: t.bright,
+            title_album_id: None,
             artist: String::new(),
             album: String::new(),
             meta: String::new(),
+            plays: (String::new(), fg(t.dim)),
             right: (String::new(), fg(t.dim)),
             badge: (String::new(), fg(t.accent)),
+            queue_next: None,
         }
     }
 
@@ -211,9 +222,7 @@ impl Row {
         hits: &mut HitAreas,
         art: &mut Art,
     ) -> ListItem<'static> {
-        const LEFT: usize = 4 + 2 + 4; // art, gap, lead
         let total = (area.width as usize).saturating_sub(2 + 2 + 1);
-        let text_w = |right: &str| total.saturating_sub(LEFT + width(right) + 2);
 
         let mut l1 = Vec::new();
         let mut l2 = Vec::new();
@@ -231,27 +240,73 @@ impl Row {
         }
         l1.push(Span::raw("  "));
         l2.push(Span::raw("  "));
-        l1.push(Span::styled(format!("{:<4}", self.lead.0), self.lead.1));
-        l2.push(Span::raw("    "));
+        let lead_str = format!("{:<4}", self.lead.0);
+        let lead_w = width(&lead_str);
+        let left_w = 4 + 2 + lead_w;
+        l1.push(Span::styled(lead_str, self.lead.1));
+        l2.push(Span::raw(" ".repeat(lead_w)));
 
-        let w1 = text_w(&self.right.0);
+        let right_w = width(&self.right.0);
+        let has_queue_next = self.queue_next.is_some();
+        let q_gap = if has_queue_next && right_w > 0 { 1 } else { 0 };
+        let q_w = if has_queue_next { 3 } else { 0 }; // " ≡ "
+        let show_plays = !self.plays.0.is_empty() && total >= 46;
+        let plays_w = if show_plays { width(&self.plays.0) } else { 0 };
+        let plays_gap = if show_plays && right_w > 0 { 2 } else { 0 };
+        let w1 = total.saturating_sub(left_w + plays_w + plays_gap + right_w + q_gap + q_w + 2);
         let title = fit(&self.title, w1);
-        let pad = w1.saturating_sub(width(&title)) + 2;
-        l1.push(Span::styled(title, bold(self.title_color)));
+        let title_w = width(&title);
+        let pad = w1.saturating_sub(title_w) + 2;
+        let mut title_style = bold(self.title_color);
+        if let Some(album_id) = self.title_album_id {
+            title_style = title_style.add_modifier(Modifier::UNDERLINED);
+            if let Some(y2) = y {
+                let r = Rect::new(area.x + 3 + left_w as u16, y2.saturating_sub(1), title_w as u16, 1);
+                if rect_contains(r, mouse.0, mouse.1) {
+                    title_style = bold(t.accent).add_modifier(Modifier::UNDERLINED);
+                }
+                hits.album_id_links.push((r, album_id, self.title.clone()));
+            }
+        }
+        l1.push(Span::styled(title, title_style));
         l1.push(Span::raw(" ".repeat(pad)));
+        if show_plays {
+            l1.push(Span::styled(self.plays.0, self.plays.1));
+            if plays_gap > 0 {
+                l1.push(Span::raw("  "));
+            }
+        }
         l1.push(Span::styled(self.right.0, self.right.1));
+        if let Some(target) = self.queue_next {
+            if q_gap > 0 {
+                l1.push(Span::raw(" "));
+            }
+            let btn_x = area.x + 3 + (left_w + title_w + pad + plays_w + plays_gap + right_w + q_gap) as u16;
+            let mut btn_style = fg(t.dim);
+            if let Some(y2) = y {
+                let btn_r = Rect::new(btn_x, y2.saturating_sub(1), q_w as u16, 1);
+                if btn_r.right() <= area.right().saturating_sub(1) {
+                    if rect_contains(btn_r, mouse.0, mouse.1) {
+                        btn_style = pill(t, true, t.accent);
+                    }
+                    hits.queue_next_btns.push((btn_r, target));
+                }
+            }
+            l1.push(Span::styled(" ≡ ", btn_style));
+        }
 
-        let w2 = text_w(&self.badge.0);
+        let q_trail = usize::from(has_queue_next && !self.badge.0.is_empty());
+        let w2 = total.saturating_sub(left_w + width(&self.badge.0) + q_trail + 2);
         let mut used = 0;
-        let mut x = area.x + 3 + LEFT as u16;
+        let mut x = area.x + 3 + left_w as u16;
         if !self.artist.is_empty() {
             let shown = fit(&self.artist, w2);
             let w = width(&shown);
-            let mut style = fg(t.warm);
+            let mut style = fg(t.warm).add_modifier(Modifier::UNDERLINED);
             if let Some(y) = y {
                 let r = Rect::new(x, y, w as u16, 1);
                 if rect_contains(r, mouse.0, mouse.1) {
-                    style = style.add_modifier(Modifier::UNDERLINED);
+                    style = fg(t.bright).add_modifier(Modifier::UNDERLINED);
                 }
                 hits.artist_links.push((r, self.artist.clone()));
             }
@@ -266,11 +321,11 @@ impl Row {
             x += width(sep) as u16;
             let shown = fit(&self.album, w2 - used);
             let w = width(&shown);
-            let mut style = fg(t.dim);
+            let mut style = fg(t.dim).add_modifier(Modifier::UNDERLINED);
             if let Some(y) = y {
                 let r = Rect::new(x, y, w as u16, 1);
                 if rect_contains(r, mouse.0, mouse.1) {
-                    style = style.add_modifier(Modifier::UNDERLINED);
+                    style = fg(t.bright).add_modifier(Modifier::UNDERLINED);
                 }
                 hits.album_links
                     .push((r, self.artist.clone(), self.album.clone()));
@@ -286,6 +341,9 @@ impl Row {
         }
         l2.push(Span::raw(" ".repeat(w2.saturating_sub(used) + 2)));
         l2.push(Span::styled(self.badge.0, self.badge.1));
+        if q_trail > 0 {
+            l2.push(Span::raw(" "));
+        }
 
         ListItem::new(vec![Line::from(l1), Line::from(l2)])
     }
@@ -296,6 +354,40 @@ fn second_line(area: Rect, offset: usize, i: usize) -> Option<u16> {
     let rel = i.checked_sub(offset)?;
     let y = area.y as usize + 2 + rel * 2;
     (y + 1 < area.bottom() as usize).then_some(y as u16)
+}
+
+/// Scrolls `state` so its selection is on screen and returns the rows of a
+/// two-line list in `area` (a bordered block) that need building.
+fn window(state: &mut ListState, len: usize, area: Rect) -> std::ops::Range<usize> {
+    let visible = (inner(area).height as usize / 2).max(1);
+    let mut off = state.offset().min(len.saturating_sub(visible));
+    if let Some(sel) = state.selected().map(|s| s.min(len.saturating_sub(1))) {
+        if sel < off {
+            off = sel;
+        } else if sel >= off + visible {
+            off = sel + 1 - visible;
+        }
+    }
+    *state.offset_mut() = off;
+    off..(off + visible).min(len)
+}
+
+/// Draws the rows `range` built from a longer list, highlighting `state`'s selection.
+fn render_window(
+    f: &mut Frame,
+    t: &Theme,
+    items: Vec<ListItem<'static>>,
+    block: Block<'static>,
+    area: Rect,
+    state: &ListState,
+    range: std::ops::Range<usize>,
+) {
+    let selected = state
+        .selected()
+        .and_then(|s| s.checked_sub(range.start))
+        .filter(|&s| s < range.len());
+    let mut local = ListState::default().with_selected(selected);
+    f.render_stateful_widget(list(t, items, block), area, &mut local);
 }
 
 fn duration(secs: u64) -> String {
@@ -311,15 +403,17 @@ fn spec_rows(
     app: &mut App,
     area: Rect,
     tracks: &[SpotifyTrackSpec],
-    offset: usize,
+    range: std::ops::Range<usize>,
     shared_cover: Option<&str>,
     show_album: bool,
 ) -> Vec<ListItem<'static>> {
     let t = app.theme;
-    tracks
+    let offset = range.start;
+    tracks[range]
         .iter()
         .enumerate()
-        .map(|(i, tr)| {
+        .map(|(k, tr)| {
+            let i = offset + k;
             let mut row = Row::new(&t, tr.title.clone());
             row.thumb = shared_cover
                 .or(tr.cover_url.as_deref())
@@ -330,10 +424,22 @@ fn spec_rows(
             if show_album {
                 row.album = tr.album.clone();
             }
+            if let Some(st) = app.song_streams_for(&tr.title, &tr.artist, None) {
+                let exact = area.width >= 76;
+                let lbl = streams::fmt_row_plays(&st, exact);
+                if !lbl.is_empty() {
+                    let style = match st.source {
+                        streams::StreamSource::Spotify => fg(t.dim),
+                        streams::StreamSource::YouTubeMusic => fg(t.faint),
+                    };
+                    row.plays = (lbl, style);
+                }
+            }
             row.right = (duration(tr.duration_sec), fg(t.dim));
             if app.is_saved(&tr.title, &tr.artist, tr.duration_sec) {
                 row.badge = ("* saved".into(), fg(t.accent));
             }
+            row.queue_next = Some(QueueNextTarget::Job(Box::new(Job::from_spec(tr, shared_cover))));
             row.build(&t, area, second_line(area, offset, i), app.mouse_pos, &mut app.hits, &mut app.art)
         })
         .collect()
@@ -343,14 +449,17 @@ fn release_rows(
     app: &mut App,
     area: Rect,
     albums: &[AlbumSummary],
-    offset: usize,
+    range: std::ops::Range<usize>,
 ) -> Vec<ListItem<'static>> {
     let t = app.theme;
-    albums
+    let offset = range.start;
+    albums[range]
         .iter()
         .enumerate()
-        .map(|(i, al)| {
+        .map(|(k, al)| {
+            let i = offset + k;
             let mut row = Row::new(&t, al.title.clone());
+            row.title_album_id = Some(al.id);
             row.thumb = al
                 .cover_url
                 .as_ref()
@@ -386,7 +495,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(1),
             Constraint::Min(10),
             Constraint::Length(4),
         ])
@@ -413,6 +522,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let queue_drawer_on = app.show_queue_pane && !matches!(app.view, View::Queue | View::Cinema);
         let lyrics_on = !queue_drawer_on
             && app.show_lyrics_pane
+            && app.player.current_file.is_some()
             && !matches!(app.view, View::Settings | View::Stats)
             && !(matches!(app.view, View::Visualizer) && body[1].width < 110);
         let (main, right_pane) = if queue_drawer_on {
@@ -495,6 +605,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         app.censor
             .scrub(f.buffer_mut(), &[app.hits.search_box, app.hits.modal]);
     }
+    quiet_links(f, app);
     let covered: Vec<Rect> = [app.hits.dl_dropdown, app.hits.modal, app.hits.popup_rect]
         .into_iter()
         .filter(|r| !r.is_empty())
@@ -502,11 +613,38 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.art.flush(f, &covered);
 }
 
+/// Links are drawn underlined; keep the underline only on the one under the
+/// pointer, so lists read as text instead of a wall of links.
+fn quiet_links(f: &mut Frame, app: &App) {
+    let (mx, my) = app.mouse_pos;
+    let h = &app.hits;
+    let hovered = h
+        .artist_links
+        .iter()
+        .map(|l| l.0)
+        .chain(h.album_links.iter().map(|l| l.0))
+        .chain(h.album_id_links.iter().map(|l| l.0))
+        .chain(h.track_album_links.iter().map(|l| l.0))
+        .find(|r| rect_contains(*r, mx, my));
+    let buf = f.buffer_mut();
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if hovered.is_some_and(|r| rect_contains(r, x, y)) {
+                continue;
+            }
+            let cell = &mut buf[(x, y)];
+            if cell.modifier.contains(Modifier::UNDERLINED) {
+                cell.modifier.remove(Modifier::UNDERLINED);
+            }
+        }
+    }
+}
+
 fn header(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
     let searching = matches!(app.input_mode, InputMode::Search);
-    f.render_widget(panel_fx(app, "", searching), area);
-    let row = inner(area);
+    let row = Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), 1);
 
     let home = matches!(
         app.view,
@@ -518,8 +656,8 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         &mut app.hits.buttons,
         x,
         row.y,
-        " > itmp ",
-        pill(&t, home, t.accent),
+        " itmp ",
+        if home { bold(t.accent).bg(t.select) } else { bold(t.accent) },
         ButtonAction::Home,
     ) + 2;
 
@@ -527,7 +665,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
     let dl_label = if dl_count > 0 {
         format!(" ↓ {dl_count} ")
     } else {
-        " ↓ Downloads ".to_string()
+        " ↓ ".to_string()
     };
     let eq_dsp_label = if let Some(fx) = app.lib.dsp.badge() {
         format!(" FX · {} ", fit(&fx, 14))
@@ -537,27 +675,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         " EQ & Viz ".to_string()
     };
     let eq_dsp_active = app.lib.eq.is_active() || app.lib.dsp.is_active();
-    let mut buttons = vec![
-        (
-            " Search ".to_string(),
-            pill(&t, searching || matches!(app.view, View::Search), t.accent),
-            ButtonAction::SearchBtn,
-        ),
-        (
-            " : Cmd ".to_string(),
-            pill(&t, matches!(app.input_mode, InputMode::CommandPalette), t.gold),
-            ButtonAction::OpenCommandPalette,
-        ),
-        (
-            dl_label,
-            if dl_count > 0 && !app.show_downloads_menu {
-                Style::default().fg(t.gold).bg(t.panel).add_modifier(Modifier::BOLD)
-            } else {
-                pill(&t, app.show_downloads_menu, t.gold)
-            },
-            ButtonAction::ToggleDownloads,
-        ),
-    ];
+    let mut buttons = Vec::new();
     if row.width >= 104 {
         buttons.push((
             " Stats ".to_string(),
@@ -576,7 +694,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
             if matches!(app.view, View::Visualizer) {
                 pill(&t, true, t.accent)
             } else if eq_dsp_active {
-                Style::default().fg(t.accent).bg(t.panel).add_modifier(Modifier::BOLD)
+                fg(t.accent)
             } else {
                 pill(&t, false, t.accent)
             },
@@ -587,16 +705,33 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
             pill(&t, matches!(app.view, View::Settings), t.warm),
             ButtonAction::Settings,
         ),
+        (
+            dl_label,
+            if app.show_downloads_menu {
+                pill(&t, true, t.gold)
+            } else if dl_count > 0 {
+                bold(t.gold)
+            } else {
+                fg(t.dim)
+            },
+            ButtonAction::ToggleDownloads,
+        ),
     ]);
     let total: u16 = buttons.iter().map(|(l, _, _)| width(l) as u16 + 1).sum();
-    let mut bx = row.right().saturating_sub(total);
-    app.hits.search_box = Rect::new(x, row.y, bx.saturating_sub(x + 1), 1);
+    let mut bx = row.right().saturating_sub(total).max(x);
+    // The search field stays a comfortable width instead of spanning the whole bar.
+    let search_w = bx.saturating_sub(x + 2).min(72);
+    app.hits.search_box = Rect::new(x, row.y, search_w, 1);
     for (label, style, action) in buttons {
+        let lw = width(&label) as u16;
+        if bx.saturating_add(lw) > row.right() {
+            break;
+        }
         let w = button(f, &mut app.hits.buttons, bx, row.y, &label, style, action);
         if matches!(action, ButtonAction::ToggleDownloads) {
             app.hits.dl_btn = Rect::new(bx, row.y, w, 1);
         }
-        bx += w + 1;
+        bx = bx.saturating_add(w + 1);
     }
 
     let sw = app.hits.search_box.width as usize;
@@ -611,8 +746,8 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         (format!(" / {}", app.last_search_query), fg(t.text))
     } else {
         (
-            " /  Search songs, artists, albums or paste a link".to_string(),
-            fg(t.dim),
+            " /  Search, or paste a link".to_string(),
+            fg(t.faint),
         )
     };
     f.render_widget(
@@ -624,7 +759,18 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
 fn sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
     // The art box is square: two columns per row.
-    let art_h = (area.width.saturating_sub(2) / 2 + 2).min(area.height.saturating_sub(9));
+    let has_cover = app
+        .player
+        .current_file
+        .clone()
+        .or_else(|| app.selected_track())
+        .and_then(|f| app.cover_path_for(&f))
+        .is_some();
+    let art_h = if has_cover {
+        (area.width.saturating_sub(2) / 2 + 2).min(area.height.saturating_sub(9))
+    } else {
+        0
+    };
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(8), Constraint::Length(art_h)])
@@ -636,6 +782,18 @@ fn sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         .sidebar_rows()
         .into_iter()
         .map(|(label, entry)| {
+            if matches!(entry, SidebarEntry::Artist(_)) {
+                let fitted = fit(&label, w);
+                let trimmed = fitted.trim_start();
+                let pad_len = fitted.len() - trimmed.len();
+                return ListItem::new(Line::from(vec![
+                    Span::raw(fitted[..pad_len].to_string()),
+                    Span::styled(
+                        trimmed.to_string(),
+                        fg(t.warm).add_modifier(Modifier::UNDERLINED),
+                    ),
+                ]));
+            }
             let style = match entry {
                 SidebarEntry::Header => bold(t.faint),
                 SidebarEntry::Stats => {
@@ -645,7 +803,7 @@ fn sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                         fg(t.gold)
                     }
                 }
-                SidebarEntry::Artist(_) => fg(t.warm),
+                SidebarEntry::Artist(_) => fg(t.warm).add_modifier(Modifier::UNDERLINED),
                 SidebarEntry::NewPlaylist => fg(t.accent),
                 _ => fg(t.text),
             };
@@ -656,13 +814,14 @@ fn sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let widget = list(&t, items, panel_fx(app, "Library", focused));
     f.render_stateful_widget(widget, parts[0], &mut app.sidebar_state);
 
-    if parts[1].height >= 6 {
-        let album = app
-            .current_track_entry()
+    if has_cover && parts[1].height >= 6 {
+        let cur_entry = app.current_track_entry().cloned();
+        let album = cur_entry
+            .as_ref()
             .map(|e| e.album.clone())
             .unwrap_or_default();
         let art = inner(parts[1]);
-        let title_str = if app.lib.effects.vinyl_spin && app.pb.active {
+        let (prefix, fitted) = if app.lib.effects.vinyl_spin && app.pb.active {
             const SPIN: [&str; 4] = ["|", "/", "-", "\\"];
             let frame = if app.pb.paused {
                 0
@@ -671,14 +830,40 @@ fn sidebar(f: &mut Frame, app: &mut App, area: Rect) {
             };
             let fitted = fit(&album, art.width.saturating_sub(4) as usize);
             if fitted.is_empty() {
-                format!("{} vinyl", SPIN[frame])
+                (format!("{} ", SPIN[frame]), "vinyl".to_string())
             } else {
-                format!("{} {fitted}", SPIN[frame])
+                (format!("{} ", SPIN[frame]), fitted)
             }
         } else {
-            fit(&album, art.width.saturating_sub(2) as usize)
+            (String::new(), fit(&album, art.width.saturating_sub(2) as usize))
         };
-        let block = panel_fx(app, title_str, false);
+        let mut block = panel_fx(app, "", false);
+        if !fitted.is_empty() {
+            let has_link = cur_entry.is_some() && !album.is_empty();
+            let link_x = parts[1].x + 2 + width(&prefix) as u16;
+            let link_r = Rect::new(link_x, parts[1].y, width(&fitted) as u16, 1);
+            let mut st = fg(t.dim);
+            if has_link {
+                st = if rect_contains(link_r, app.mouse_pos.0, app.mouse_pos.1) {
+                    fg(t.bright).add_modifier(Modifier::UNDERLINED)
+                } else {
+                    fg(t.dim).add_modifier(Modifier::UNDERLINED)
+                };
+                if let Some(ref e) = cur_entry {
+                    app.hits.track_album_links.push((
+                        link_r,
+                        clean_artist_name(&e.artist),
+                        e.title.clone(),
+                        e.album.clone(),
+                    ));
+                }
+            }
+            block = block.title(Line::from(vec![
+                Span::styled(format!(" {prefix}"), fg(t.dim)),
+                Span::styled(fitted, st),
+                Span::raw(" "),
+            ]));
+        }
         let file = app.player.current_file.clone().or_else(|| app.selected_track());
         match file.and_then(|f| app.cover_path_for(&f)) {
             Some(path) => {
@@ -818,13 +1003,15 @@ fn library_view(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let offset = app.track_state.offset();
+    let range = window(&mut app.track_state, app.track_list.len(), list_area);
+    let offset = range.start;
     let show_plays = app.lib.sort_order == crate::qol::SortOrder::MostPlayed;
-    let files = app.track_list.clone();
+    let files = app.track_list[range.clone()].to_vec();
     let items: Vec<ListItem> = files
         .iter()
         .enumerate()
-        .filter_map(|(i, file)| {
+        .filter_map(|(k, file)| {
+            let i = offset + k;
             let e = app.lib.entries.get(file)?.clone();
             let playing = app.player.current_file.as_deref() == Some(file.as_str());
             let mut row = Row::new(&t, e.title.clone());
@@ -848,6 +1035,20 @@ fn library_view(f: &mut Frame, app: &mut App, area: Rect) {
             if row.artist.is_empty() {
                 row.meta = "unknown artist".into();
             }
+            if let Some(st) = app.song_streams_for(&e.title, &e.artist, e.source_id.as_deref()) {
+                let exact = list_area.width >= 88;
+                let lbl = streams::fmt_row_plays(&st, exact);
+                if !lbl.is_empty() {
+                    let style = if playing {
+                        fg(t.text)
+                    } else if st.source == streams::StreamSource::Spotify {
+                        fg(t.dim)
+                    } else {
+                        fg(t.faint)
+                    };
+                    row.plays = (lbl, style);
+                }
+            }
             row.right = (duration(e.duration_sec), fg(t.dim));
             let mut badge = String::new();
             if show_plays && e.play_count > 0 {
@@ -865,10 +1066,11 @@ fn library_view(f: &mut Frame, app: &mut App, area: Rect) {
                 badge.push('♥');
             }
             row.badge = (badge, fg(t.gold));
+            row.queue_next = Some(QueueNextTarget::File(file.clone()));
             Some(row.build(&t, list_area, second_line(list_area, offset, i), app.mouse_pos, &mut app.hits, &mut app.art))
         })
         .collect();
-    f.render_stateful_widget(list(&t, items, block), list_area, &mut app.track_state);
+    render_window(f, &t, items, block, list_area, &app.track_state, range);
 }
 
 enum QueueVisualItem {
@@ -888,6 +1090,7 @@ enum QueueVisualItem {
         liked: bool,
         is_now_playing: bool,
         removable: Option<ButtonAction>,
+        queue_next: Option<QueueNextTarget>,
         dragging: bool,
     },
 }
@@ -1064,6 +1267,7 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                         liked: e.liked,
                         is_now_playing: true,
                         removable: None,
+                        queue_next: None,
                         dragging: false,
                     });
                     sel_counter += 1;
@@ -1101,6 +1305,7 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                             liked: e.liked,
                             is_now_playing: false,
                             removable: Some(ButtonAction::RemoveManualQueue(q_idx)),
+                            queue_next: None,
                             dragging,
                         });
                         sel_counter += 1;
@@ -1141,6 +1346,7 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                             liked: e.liked,
                             is_now_playing: false,
                             removable: Some(ButtonAction::RemoveUpcoming(u_idx)),
+                            queue_next: None,
                             dragging,
                         });
                         sel_counter += 1;
@@ -1158,6 +1364,21 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                     .and_then(|f| app.lib.entries.get(f))
                     .map(|e| e.liked)
                     .unwrap_or(false);
+                let q_target = match rec
+                    .file
+                    .as_ref()
+                    .filter(|f| app.lib.entries.contains_key(*f))
+                {
+                    Some(f) => QueueNextTarget::File(f.clone()),
+                    None => QueueNextTarget::Job(Box::new(Job {
+                        source: "audiosearch:".into(),
+                        title: rec.title.clone(),
+                        artist: rec.artist.clone(),
+                        album: rec.album.clone(),
+                        duration_sec: rec.duration_sec,
+                        ..Job::default()
+                    })),
+                };
                 items.push(QueueVisualItem::TrackRow {
                     sel_idx: sel_counter,
                     display_num: num_counter,
@@ -1170,6 +1391,7 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                     liked,
                     is_now_playing: false,
                     removable: None,
+                    queue_next: Some(q_target),
                     dragging: false,
                 });
                 sel_counter += 1;
@@ -1345,6 +1567,7 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                 liked,
                 is_now_playing,
                 removable,
+                queue_next,
                 dragging,
             } => {
                 let line0_vis = vy >= scroll && vy < scroll + view_h;
@@ -1499,8 +1722,24 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                     // Line 0: Title, Album, Heart, Duration, Remove [x]
                     if let Some(y) = y0 {
                         let t_shown = fit(&title, title_w);
+                        let t_w = width(&t_shown) as u16;
+                        let mut t_style = with_bg(bold(title_color));
+                        if is_now_playing {
+                            let tr_r = Rect::new(text_x, y, t_w, 1);
+                            t_style = if rect_contains(tr_r, mouse.0, mouse.1) {
+                                with_bg(bold(t.gold).add_modifier(Modifier::UNDERLINED))
+                            } else {
+                                with_bg(bold(title_color).add_modifier(Modifier::UNDERLINED))
+                            };
+                            app.hits.track_album_links.push((
+                                tr_r,
+                                artist.clone(),
+                                title.clone(),
+                                album.clone(),
+                            ));
+                        }
                         f.render_widget(
-                            Paragraph::new(Span::styled(t_shown, with_bg(bold(title_color)))),
+                            Paragraph::new(Span::styled(t_shown, t_style)),
                             Rect::new(text_x, y, title_w as u16, 1),
                         );
 
@@ -1508,10 +1747,11 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                             let al_shown = fit(&album, album_w);
                             let al_w = width(&al_shown) as u16;
                             let al_r = Rect::new(album_x, y, al_w, 1);
-                            let mut al_style = with_bg(fg(t.dim));
-                            if rect_contains(al_r, mouse.0, mouse.1) {
-                                al_style = with_bg(fg(t.bright).add_modifier(Modifier::UNDERLINED));
-                            }
+                            let al_style = if rect_contains(al_r, mouse.0, mouse.1) {
+                                with_bg(fg(t.bright).add_modifier(Modifier::UNDERLINED))
+                            } else {
+                                with_bg(fg(t.dim).add_modifier(Modifier::UNDERLINED))
+                            };
                             f.render_widget(Paragraph::new(Span::styled(al_shown, al_style)), al_r);
                             app.hits
                                 .album_links
@@ -1545,6 +1785,16 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                                 f.render_widget(Paragraph::new(Span::styled(" × ", rm_style)), rm_r);
                                 app.hits.buttons.push((rm_r, rm_act));
                             }
+                        } else if let Some(q_target) = queue_next {
+                            let q_r = Rect::new(rm_x, y, rm_w, 1);
+                            let q_hover = rect_contains(q_r, mouse.0, mouse.1);
+                            let q_style = if q_hover {
+                                with_bg(bold(t.accent))
+                            } else {
+                                with_bg(fg(t.dim))
+                            };
+                            f.render_widget(Paragraph::new(Span::styled(" ≡ ", q_style)), q_r);
+                            app.hits.queue_next_btns.push((q_r, q_target));
                         }
                     }
 
@@ -1558,10 +1808,13 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                         let ar_shown = fit(&ar_text, title_w);
                         let ar_w = width(&ar_shown) as u16;
                         let ar_r = Rect::new(text_x, y, ar_w, 1);
-                        let mut ar_style = with_bg(fg(t.dim));
-                        if !artist.is_empty() && rect_contains(ar_r, mouse.0, mouse.1) {
-                            ar_style = with_bg(fg(t.bright).add_modifier(Modifier::UNDERLINED));
-                        }
+                        let ar_style = if artist.is_empty() {
+                            with_bg(fg(t.dim))
+                        } else if rect_contains(ar_r, mouse.0, mouse.1) {
+                            with_bg(fg(t.bright).add_modifier(Modifier::UNDERLINED))
+                        } else {
+                            with_bg(fg(t.warm).add_modifier(Modifier::UNDERLINED))
+                        };
                         f.render_widget(Paragraph::new(Span::styled(ar_shown, ar_style)), ar_r);
                         if !artist.is_empty() {
                             app.hits.artist_links.push((ar_r, artist.clone()));
@@ -1573,8 +1826,9 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                     let art_x = row_r.x + 1;
                     let text_x = art_x + 5;
                     let show_remove = (is_hovered || is_selected) && removable.is_some();
-                    let show_dur = !show_remove && row_r.width >= 32;
-                    let right_w: u16 = if show_remove {
+                    let show_queue_next = !show_remove && queue_next.is_some();
+                    let show_dur = !show_remove && !show_queue_next && row_r.width >= 32;
+                    let right_w: u16 = if show_remove || show_queue_next {
                         3
                     } else if show_dur {
                         6
@@ -1627,10 +1881,22 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                             let eq_prefix = format!("{eq_glyph} ");
                             let eq_w = width(&eq_prefix);
                             let t_shown = fit(&title, text_w.saturating_sub(eq_w));
+                            let tr_r = Rect::new(text_x + eq_w as u16, y, width(&t_shown) as u16, 1);
+                            let t_st = if rect_contains(tr_r, mouse.0, mouse.1) {
+                                with_bg(bold(t.gold).add_modifier(Modifier::UNDERLINED))
+                            } else {
+                                with_bg(bold(t.accent).add_modifier(Modifier::UNDERLINED))
+                            };
+                            app.hits.track_album_links.push((
+                                tr_r,
+                                artist.clone(),
+                                title.clone(),
+                                album.clone(),
+                            ));
                             f.render_widget(
                                 Paragraph::new(Line::from(vec![
                                     Span::styled(eq_prefix, with_bg(bold(t.accent))),
-                                    Span::styled(t_shown, with_bg(bold(t.accent))),
+                                    Span::styled(t_shown, t_st),
                                 ])),
                                 Rect::new(text_x, y, text_w as u16, 1),
                             );
@@ -1654,6 +1920,16 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                                 f.render_widget(Paragraph::new(Span::styled(" × ", rm_style)), rm_r);
                                 app.hits.buttons.push((rm_r, rm_act));
                             }
+                        } else if let Some(q_target) = queue_next {
+                            let q_r = Rect::new(row_r.right().saturating_sub(3), y, 3, 1);
+                            let q_hover = rect_contains(q_r, mouse.0, mouse.1);
+                            let q_style = if q_hover {
+                                with_bg(bold(t.accent))
+                            } else {
+                                with_bg(fg(t.dim))
+                            };
+                            f.render_widget(Paragraph::new(Span::styled(" ≡ ", q_style)), q_r);
+                            app.hits.queue_next_btns.push((q_r, q_target));
                         } else if show_dur {
                             f.render_widget(
                                 Paragraph::new(Span::styled(
@@ -1675,10 +1951,13 @@ fn queue_view(f: &mut Frame, app: &mut App, area: Rect, is_drawer: bool) {
                         let ar_shown = fit(&ar_text, text_w);
                         let ar_w = width(&ar_shown) as u16;
                         let ar_r = Rect::new(text_x, y, ar_w, 1);
-                        let mut ar_style = with_bg(fg(t.dim));
-                        if !artist.is_empty() && rect_contains(ar_r, mouse.0, mouse.1) {
-                            ar_style = with_bg(fg(t.bright).add_modifier(Modifier::UNDERLINED));
-                        }
+                        let ar_style = if artist.is_empty() {
+                            with_bg(fg(t.dim))
+                        } else if rect_contains(ar_r, mouse.0, mouse.1) {
+                            with_bg(fg(t.bright).add_modifier(Modifier::UNDERLINED))
+                        } else {
+                            with_bg(fg(t.warm).add_modifier(Modifier::UNDERLINED))
+                        };
                         f.render_widget(Paragraph::new(Span::styled(ar_shown, ar_style)), ar_r);
                         if !artist.is_empty() {
                             app.hits.artist_links.push((ar_r, artist.clone()));
@@ -2046,10 +2325,13 @@ fn stats_overview_body(
                 let hovered = rect_contains(link_rect, app.mouse_pos.0, app.mouse_pos.1);
                 app.hits.artist_links.push((link_rect, ar.name.clone()));
 
-                let mut name_style = if i == 0 { bold(t.gold) } else { fg(t.warm) };
-                if hovered {
-                    name_style = name_style.add_modifier(Modifier::UNDERLINED);
-                }
+                let name_style = if hovered {
+                    bold(t.bright).add_modifier(Modifier::UNDERLINED)
+                } else if i == 0 {
+                    bold(t.gold).add_modifier(Modifier::UNDERLINED)
+                } else {
+                    fg(t.warm).add_modifier(Modifier::UNDERLINED)
+                };
                 let mut spans = vec![
                     Span::styled(format!(" {:>2} ", i + 1), fg(if i < 3 { t.accent } else { t.dim })),
                     Span::styled(name_shown, name_style),
@@ -2110,9 +2392,21 @@ fn stats_overview_body(
                 };
                 let title_shown = fit(&tr.title, title_budget);
                 let mut used = width(&title_shown);
+                let title_r = Rect::new(r.x + 4, y, used as u16, 1);
+                let title_style = if rect_contains(title_r, app.mouse_pos.0, app.mouse_pos.1) {
+                    bold(t.accent).add_modifier(Modifier::UNDERLINED)
+                } else {
+                    bold(if i == 0 { t.bright } else { t.text }).add_modifier(Modifier::UNDERLINED)
+                };
+                app.hits.track_album_links.push((
+                    title_r,
+                    tr.artist.clone(),
+                    tr.title.clone(),
+                    tr.album.clone(),
+                ));
                 let mut spans = vec![
                     Span::styled(format!(" {:>2} ", i + 1), fg(if i < 3 { t.accent } else { t.dim })),
-                    Span::styled(title_shown, bold(if i == 0 { t.bright } else { t.text })),
+                    Span::styled(title_shown, title_style),
                 ];
                 if !tr.artist.is_empty() && used + 4 < avail {
                     spans.push(Span::styled(" · ", fg(t.faint)));
@@ -2121,10 +2415,11 @@ fn stats_overview_body(
                     let ar_w = width(&ar_shown);
                     let ar_x = r.x + 4 + used as u16;
                     let link_rect = Rect::new(ar_x, y, ar_w as u16, 1);
-                    let mut ar_style = fg(t.warm);
-                    if rect_contains(link_rect, app.mouse_pos.0, app.mouse_pos.1) {
-                        ar_style = ar_style.add_modifier(Modifier::UNDERLINED);
-                    }
+                    let ar_style = if rect_contains(link_rect, app.mouse_pos.0, app.mouse_pos.1) {
+                        fg(t.bright).add_modifier(Modifier::UNDERLINED)
+                    } else {
+                        fg(t.warm).add_modifier(Modifier::UNDERLINED)
+                    };
                     app.hits.artist_links.push((link_rect, tr.artist.clone()));
                     spans.push(Span::styled(ar_shown, ar_style));
                     used += ar_w;
@@ -2251,27 +2546,63 @@ fn stats_overview_body(
                     fg(t.dim),
                 )));
             } else {
-                for ev in sum.recent_events.iter().take((r.height as usize).saturating_sub(2)) {
+                for (row_i, ev) in sum
+                    .recent_events
+                    .iter()
+                    .take((r.height as usize).saturating_sub(2))
+                    .enumerate()
+                {
+                    let row_y = r.y + 2 + row_i as u16;
                     let ago = stats::fmt_relative_ts(ev.started_at, now);
                     let span = stats::fmt_span(ev.listened_secs);
                     let right = format!("{span} · {ago}");
                     let left_w = w.saturating_sub(width(&right) + 4);
-                    let label = if ev.artist.is_empty() {
-                        ev.title.clone()
+                    let title_budget = if ev.artist.is_empty() {
+                        left_w
                     } else {
-                        format!("{} — {}", ev.title, ev.artist)
+                        (left_w * 3 / 5).max(8)
                     };
-                    let shown = fit(&label, left_w);
-                    let pad = left_w.saturating_sub(width(&shown)) + 1;
-                    lines.push(Line::from(vec![
+                    let t_shown = fit(&ev.title, title_budget);
+                    let t_w = width(&t_shown);
+                    let mut used = t_w;
+                    let t_r = Rect::new(r.x + 3, row_y, t_w as u16, 1);
+                    let t_st = if rect_contains(t_r, app.mouse_pos.0, app.mouse_pos.1) {
+                        fg(t.accent).add_modifier(Modifier::UNDERLINED)
+                    } else {
+                        fg(t.text).add_modifier(Modifier::UNDERLINED)
+                    };
+                    app.hits.track_album_links.push((
+                        t_r,
+                        ev.artist.clone(),
+                        ev.title.clone(),
+                        ev.album.clone(),
+                    ));
+                    let mut row_spans = vec![
                         Span::styled(
                             if ev.counted_play { " ● " } else { " · " },
                             fg(if ev.counted_play { t.accent } else { t.dim }),
                         ),
-                        Span::styled(shown, fg(t.text)),
-                        Span::raw(" ".repeat(pad)),
-                        Span::styled(right, fg(t.dim)),
-                    ]));
+                        Span::styled(t_shown, t_st),
+                    ];
+                    if !ev.artist.is_empty() && used + 4 < left_w {
+                        row_spans.push(Span::styled(" — ", fg(t.faint)));
+                        used += 3;
+                        let ar_shown = fit(&ev.artist, left_w.saturating_sub(used));
+                        let ar_w = width(&ar_shown);
+                        let ar_r = Rect::new(r.x + 3 + used as u16, row_y, ar_w as u16, 1);
+                        let ar_st = if rect_contains(ar_r, app.mouse_pos.0, app.mouse_pos.1) {
+                            fg(t.bright).add_modifier(Modifier::UNDERLINED)
+                        } else {
+                            fg(t.warm).add_modifier(Modifier::UNDERLINED)
+                        };
+                        app.hits.artist_links.push((ar_r, ev.artist.clone()));
+                        row_spans.push(Span::styled(ar_shown, ar_st));
+                        used += ar_w;
+                    }
+                    let pad = left_w.saturating_sub(used) + 1;
+                    row_spans.push(Span::raw(" ".repeat(pad)));
+                    row_spans.push(Span::styled(right, fg(t.dim)));
+                    lines.push(Line::from(row_spans));
                 }
             }
             f.render_widget(Paragraph::new(lines), r);
@@ -2358,9 +2689,23 @@ fn stats_artists_list(
                 ar.unique_tracks,
                 if ar.unique_tracks == 1 { "" } else { "s" }
             );
+            let name_actual = width(&name);
+            let mut name_style = bold(if i == 0 { t.gold } else { t.bright }).add_modifier(Modifier::UNDERLINED);
+            if let Some(y2) = second_line(area, offset, i) {
+                let r = Rect::new(
+                    area.x + 3 + width(&lead) as u16,
+                    y2.saturating_sub(1),
+                    name_actual as u16,
+                    1,
+                );
+                if rect_contains(r, app.mouse_pos.0, app.mouse_pos.1) {
+                    name_style = bold(t.accent).add_modifier(Modifier::UNDERLINED);
+                }
+                app.hits.artist_links.push((r, ar.name.clone()));
+            }
             let l1 = Line::from(vec![
                 Span::styled(lead, bold(if i < 3 { t.accent } else { t.dim })),
-                Span::styled(name, bold(if i == 0 { t.gold } else { t.bright })),
+                Span::styled(name, name_style),
                 Span::raw(" ".repeat(pad1)),
                 Span::styled(right1, fg(t.text)),
             ]);
@@ -2370,7 +2715,6 @@ fn stats_artists_list(
                 Span::styled(empty, fg(t.faint)),
                 Span::styled(fit(&meta2, total_w.saturating_sub(5 + bar_w)), fg(t.dim)),
             ]);
-            let _ = second_line(area, offset, i);
             ListItem::new(vec![l1, l2])
         })
         .collect();
@@ -2446,6 +2790,17 @@ fn stats_tracks_list(
             } else {
                 ("archived".into(), fg(t.dim))
             };
+            row.queue_next = Some(match cached_file {
+                Some(f) => QueueNextTarget::File(f),
+                None => QueueNextTarget::Job(Box::new(Job {
+                    source: "audiosearch:".into(),
+                    title: tr.title.clone(),
+                    artist: tr.artist.clone(),
+                    album: tr.album.clone(),
+                    duration_sec: tr.duration_sec,
+                    ..Job::default()
+                })),
+            });
             row.build(
                 &t,
                 area,
@@ -2521,9 +2876,27 @@ fn stats_albums_list(
             let ar_w = 24usize.min(total_w / 2);
             let ar_shown = fit(&al.artist, ar_w);
             let ar_actual = width(&ar_shown);
+            let title_actual = width(&title);
+            let mut title_style = bold(if i == 0 { t.gold } else { t.bright }).add_modifier(Modifier::UNDERLINED);
+            let mut ar_style = fg(t.warm).add_modifier(Modifier::UNDERLINED);
             if let Some(y) = second_line(area, offset, i) {
+                let tr = Rect::new(
+                    area.x + 3 + width(&lead) as u16,
+                    y.saturating_sub(1),
+                    title_actual as u16,
+                    1,
+                );
+                if rect_contains(tr, app.mouse_pos.0, app.mouse_pos.1) {
+                    title_style = bold(t.accent).add_modifier(Modifier::UNDERLINED);
+                }
+                app.hits
+                    .album_links
+                    .push((tr, al.artist.clone(), al.album.clone()));
                 if !ar_shown.is_empty() {
                     let r = Rect::new(area.x + 8, y, ar_actual as u16, 1);
+                    if rect_contains(r, app.mouse_pos.0, app.mouse_pos.1) {
+                        ar_style = fg(t.bright).add_modifier(Modifier::UNDERLINED);
+                    }
                     app.hits.artist_links.push((r, al.artist.clone()));
                 }
             }
@@ -2532,13 +2905,13 @@ fn stats_albums_list(
 
             let l1 = Line::from(vec![
                 Span::styled(lead, bold(if i < 3 { t.accent } else { t.dim })),
-                Span::styled(title, bold(if i == 0 { t.gold } else { t.bright })),
+                Span::styled(title, title_style),
                 Span::raw(" ".repeat(pad1)),
                 Span::styled(right1, fg(t.text)),
             ]);
             let l2 = Line::from(vec![
                 Span::raw("     "),
-                Span::styled(ar_shown, fg(t.warm)),
+                Span::styled(ar_shown, ar_style),
                 Span::raw(" ".repeat(ar_w.saturating_sub(ar_actual) + 2)),
                 Span::styled(fill, fg(if i < 3 { t.accent } else { mix(t.accent, t.dim, 0.4) })),
                 Span::styled(empty, fg(t.faint)),
@@ -2608,6 +2981,17 @@ fn stats_history_list(
             } else {
                 (format!("{} partial", stats::fmt_span(ev.listened_secs)), fg(t.dim))
             };
+            row.queue_next = Some(match cached_file {
+                Some(f) => QueueNextTarget::File(f),
+                None => QueueNextTarget::Job(Box::new(Job {
+                    source: "audiosearch:".into(),
+                    title: ev.title.clone(),
+                    artist: ev.artist.clone(),
+                    album: ev.album.clone(),
+                    duration_sec: ev.duration_sec,
+                    ..Job::default()
+                })),
+            });
             row.build(
                 &t,
                 area,
@@ -2674,37 +3058,62 @@ fn search_view(f: &mut Frame, app: &mut App, area: Rect) {
         if app.search_results.is_empty() {
             return empty(f, block);
         }
-        let offset = app.search_state.offset();
-        let results = app.search_results.clone();
+        let range = window(&mut app.search_state, app.search_results.len(), area);
+        let offset = range.start;
+        let results = app.search_results[range.clone()].to_vec();
         let items: Vec<ListItem> = results
             .iter()
             .enumerate()
-            .map(|(i, r)| {
+            .map(|(k, r)| {
+                let i = offset + k;
                 let (title, artist) = r.song_name();
                 let saved = app.saved_ids.contains(&r.id) || app.is_saved(&title, &artist, r.seconds());
+                let row_artist = if artist.is_empty() { r.uploader.clone() } else { artist };
+                let stream_info = app
+                    .song_streams_for(&title, &row_artist, Some(&r.id))
+                    .or_else(|| {
+                        (r.plays > 0).then_some(streams::SongStreams {
+                            plays: r.plays,
+                            daily: None,
+                            source: streams::StreamSource::YouTubeMusic,
+                            fetched_at: 0,
+                        })
+                    });
                 let mut row = Row::new(&t, title);
                 row.thumb = app.thumbs.get(&format!("yt:{}", r.id)).cloned();
-                row.artist = if artist.is_empty() { r.uploader.clone() } else { artist };
+                row.artist = row_artist;
                 row.album = r.album.clone();
                 if let Some(src) = r.source_label() {
                     row.meta = src.into();
+                }
+                if let Some(st) = stream_info {
+                    let exact = area.width >= 84;
+                    let lbl = streams::fmt_row_plays(&st, exact);
+                    if !lbl.is_empty() {
+                        let style = match st.source {
+                            streams::StreamSource::Spotify => fg(t.dim),
+                            streams::StreamSource::YouTubeMusic => fg(t.faint),
+                        };
+                        row.plays = (lbl, style);
+                    }
                 }
                 row.right = (r.duration.clone(), fg(t.dim));
                 if saved {
                     row.badge = ("* saved".into(), fg(t.accent));
                 }
+                row.queue_next = Some(QueueNextTarget::Job(Box::new(Job::from_upload(r))));
                 row.build(&t, area, second_line(area, offset, i), app.mouse_pos, &mut app.hits, &mut app.art)
             })
             .collect();
-        f.render_stateful_widget(list(&t, items, block), area, &mut app.search_state);
+        render_window(f, &t, items, block, area, &app.search_state, range);
     } else {
         let albums = app.filtered_search_albums();
         if albums.is_empty() {
             return empty(f, block);
         }
-        let offset = app.search_album_state.offset();
-        let items = release_rows(app, area, &albums, offset);
-        f.render_stateful_widget(list(&t, items, block), area, &mut app.search_album_state);
+        let range = window(&mut app.search_album_state, albums.len(), area);
+        let items = release_rows(app, area, &albums, range.clone());
+        render_window(f, &t, items, block, area, &app.search_album_state, range);
     }
 }
 
@@ -2716,6 +3125,7 @@ fn hero(
     art: Option<PathBuf>,
     title: String,
     details: Vec<(String, Color)>,
+    first_detail_artist_link: Option<String>,
     buttons: Vec<(String, Style, Option<ButtonAction>)>,
 ) {
     let t = app.theme;
@@ -2730,11 +3140,24 @@ fn hero(
     }
     let w = cols[2].width as usize;
     let mut lines = vec![Line::from(Span::styled(fit(&title, w), bold(t.bright)))];
-    lines.extend(
-        details
-            .into_iter()
-            .map(|(s, c)| Line::from(Span::styled(fit(&s, w), fg(c)))),
-    );
+    for (idx, (s, c)) in details.into_iter().enumerate() {
+        let shown = fit(&s, w);
+        let mut st = fg(c);
+        if idx == 0 {
+            if let Some(ref artist_name) = first_detail_artist_link {
+                if !artist_name.is_empty() && !shown.is_empty() {
+                    let link_r = Rect::new(cols[2].x, cols[2].y + 1, width(&shown) as u16, 1);
+                    st = if rect_contains(link_r, app.mouse_pos.0, app.mouse_pos.1) {
+                        fg(t.bright).add_modifier(Modifier::UNDERLINED)
+                    } else {
+                        fg(c).add_modifier(Modifier::UNDERLINED)
+                    };
+                    app.hits.artist_links.push((link_r, artist_name.clone()));
+                }
+            }
+        }
+        lines.push(Line::from(Span::styled(shown, st)));
+    }
     f.render_widget(Paragraph::new(lines), cols[2]);
     let by = Rect::new(cols[2].x, cols[2].bottom().saturating_sub(1), cols[2].width, 1);
     button_row(f, &mut app.hits.buttons, by, buttons);
@@ -2776,8 +3199,21 @@ fn artist_view(f: &mut Frame, app: &mut App, area: Rect) {
             t.accent,
         ));
     }
-    if let Some(fans) = prof.fans {
-        details.push((fmt_fans(fans), t.dim));
+    let total_streams = app.meta_cache.artist_total_streams(&prof.name);
+    match (total_streams, prof.fans) {
+        (Some(s), Some(fans)) => {
+            details.push((
+                format!("{} · {}", streams::fmt_artist_total_streams(s), fmt_fans(fans)),
+                t.dim,
+            ));
+        }
+        (Some(s), None) => {
+            details.push((streams::fmt_artist_total_streams(s), t.dim));
+        }
+        (None, Some(fans)) => {
+            details.push((fmt_fans(fans), t.dim));
+        }
+        (None, None) => {}
     }
     details.push((prof.source.clone(), t.faint));
     let art = app.artist_avatar_path.clone();
@@ -2788,6 +3224,7 @@ fn artist_view(f: &mut Frame, app: &mut App, area: Rect) {
         art,
         prof.name.clone(),
         details,
+        None,
         vec![
             (
                 if liked { " ♥ Following " } else { " ♥ Follow " }.into(),
@@ -2830,10 +3267,10 @@ fn artist_view(f: &mut Frame, app: &mut App, area: Rect) {
     app.hits.track_list = area;
     let focused = app.focus == Focus::Main;
     if app.artist_tab == ArtistTab::TopTracks {
-        let offset = app.artist_track_state.offset();
-        let items = spec_rows(app, area, &prof.top_tracks, offset, None, true);
-        let widget = list(&t, items, panel(&t, "Top tracks", focused));
-        f.render_stateful_widget(widget, area, &mut app.artist_track_state);
+        let range = window(&mut app.artist_track_state, prof.top_tracks.len(), area);
+        let items = spec_rows(app, area, &prof.top_tracks, range.clone(), None, true);
+        let block = panel(&t, "Top tracks", focused);
+        render_window(f, &t, items, block, area, &app.artist_track_state, range);
     } else {
         let albums = app.filtered_artist_albums();
         let block = panel(&t, "Discography", focused);
@@ -2841,9 +3278,9 @@ fn artist_view(f: &mut Frame, app: &mut App, area: Rect) {
             empty_state(f, &t, area, block, "No releases", "Nothing in this category");
             return;
         }
-        let offset = app.artist_album_state.offset();
-        let items = release_rows(app, area, &albums, offset);
-        f.render_stateful_widget(list(&t, items, block), area, &mut app.artist_album_state);
+        let range = window(&mut app.artist_album_state, albums.len(), area);
+        let items = release_rows(app, area, &albums, range.clone());
+        render_window(f, &t, items, block, area, &app.artist_album_state, range);
     }
 }
 
@@ -2871,6 +3308,24 @@ fn album_view(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .filter(|tr| app.is_saved(&tr.title, &tr.artist, tr.duration_sec))
         .count();
+    let album_streams: u64 = det
+        .tracks
+        .iter()
+        .filter_map(|tr| app.song_streams_for(&tr.title, &tr.artist, None))
+        .filter(|s| s.source == streams::StreamSource::Spotify)
+        .map(|s| s.plays)
+        .sum();
+    let album_meta = if album_streams > 0 {
+        format!(
+            "{} · {} · {} tracks · {} Spotify streams",
+            det.type_badge(),
+            det.release_date,
+            det.tracks.len(),
+            streams::fmt_plays_compact(album_streams)
+        )
+    } else {
+        format!("{} · {} · {} tracks", det.type_badge(), det.release_date, det.tracks.len())
+    };
     let art = app.album_cover_path.clone();
     hero(
         f,
@@ -2880,12 +3335,10 @@ fn album_view(f: &mut Frame, app: &mut App, area: Rect) {
         det.title.clone(),
         vec![
             (det.artist.clone(), t.warm),
-            (
-                format!("{} · {} · {} tracks", det.type_badge(), det.release_date, det.tracks.len()),
-                t.dim,
-            ),
+            (album_meta, t.dim),
             (format!("{saved} / {} downloaded", det.tracks.len()), t.text),
         ],
+        Some(det.artist.clone()),
         vec![
             (" ↓ Download all ".into(), pill(&t, false, t.accent), Some(ButtonAction::AlbumImportAll)),
             (" Artist ".into(), pill(&t, false, t.accent), Some(ButtonAction::OpenAlbumArtist)),
@@ -2895,10 +3348,10 @@ fn album_view(f: &mut Frame, app: &mut App, area: Rect) {
 
     let area = rows[1];
     app.hits.track_list = area;
-    let offset = app.album_track_state.offset();
-    let items = spec_rows(app, area, &det.tracks, offset, det.cover_url.as_deref(), false);
-    let widget = list(&t, items, panel(&t, "Tracklist", app.focus == Focus::Main));
-    f.render_stateful_widget(widget, area, &mut app.album_track_state);
+    let range = window(&mut app.album_track_state, det.tracks.len(), area);
+    let items = spec_rows(app, area, &det.tracks, range.clone(), det.cover_url.as_deref(), false);
+    let block = panel(&t, "Tracklist", app.focus == Focus::Main);
+    render_window(f, &t, items, block, area, &app.album_track_state, range);
 }
 
 fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
@@ -2948,7 +3401,7 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(7),
-                Constraint::Length(5),
+                Constraint::Length(7),
                 Constraint::Length(4),
                 Constraint::Length(3),
                 Constraint::Min(5),
@@ -3015,6 +3468,14 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
         let body = inner(rows[1]);
         let on = app.lib.censor;
         let sur_on = app.lib.surround_51;
+        let (xf_secs, xf_smart) = (app.crossfade_secs() as usize, app.crossfade_smart());
+        let xf_beat = app.crossfade_beatmatch();
+        let xf_label = format!(
+            " Crossfade {}●{} {} ",
+            "━".repeat(xf_secs / 2),
+            "─".repeat((crate::xfade::MAX_SECS as usize - xf_secs) / 2),
+            app.crossfade_label()
+        );
         button_row(
             f,
             &mut app.hits.buttons,
@@ -3049,6 +3510,40 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
                 ),
             ],
         );
+        button_row(
+            f,
+            &mut app.hits.buttons,
+            Rect::new(body.x + 1, body.y + 2, body.width.saturating_sub(2), 1),
+            vec![
+                (" − ".into(), pill(&t, false, t.accent), Some(ButtonAction::CrossfadeStep(-1))),
+                (xf_label, pill(&t, xf_secs > 0, t.accent), None),
+                (" + ".into(), pill(&t, false, t.accent), Some(ButtonAction::CrossfadeStep(1))),
+                (
+                    if xf_smart { " Smart: ON " } else { " Smart: OFF " }.into(),
+                    pill(&t, xf_smart, t.gold),
+                    Some(ButtonAction::ToggleCrossfadeSmart),
+                ),
+                (
+                    if xf_beat { " Beatmatch: ON " } else { " Beatmatch: OFF " }.into(),
+                    pill(&t, xf_beat && xf_smart, t.gold),
+                    Some(ButtonAction::ToggleCrossfadeBeatmatch),
+                ),
+            ],
+        );
+        let (eq_ms, fx_ms) = (app.eq_fade_ms(), app.fx_fade_ms());
+        button_row(
+            f,
+            &mut app.hits.buttons,
+            Rect::new(body.x + 1, body.y + 3, body.width.saturating_sub(2), 1),
+            vec![
+                (" − ".into(), pill(&t, false, t.accent), Some(ButtonAction::EqFadeStep(-1))),
+                (format!(" EQ fade {} ", crate::fade_label(eq_ms)), pill(&t, eq_ms > 0, t.accent), None),
+                (" + ".into(), pill(&t, false, t.accent), Some(ButtonAction::EqFadeStep(1))),
+                (" − ".into(), pill(&t, false, t.accent), Some(ButtonAction::FxFadeStep(-1))),
+                (format!(" FX fade {} ", crate::fade_label(fx_ms)), pill(&t, fx_ms > 0, t.gold), None),
+                (" + ".into(), pill(&t, false, t.accent), Some(ButtonAction::FxFadeStep(1))),
+            ],
+        );
         let hyper_state = if app.lib.hyper_auto_off {
             String::new()
         } else if let Some(f) = &app.hyper_running {
@@ -3059,7 +3554,7 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
         let images = format!(" Images: {}{hyper_state}", app.art.describe());
         f.render_widget(
             Paragraph::new(Span::styled(fit(&images, body.width as usize), fg(t.dim))),
-            Rect::new(body.x, body.y + 2, body.width, 1),
+            Rect::new(body.x, body.y + 4, body.width, 1),
         );
 
         // Scrobbling (Last.fm & ListenBrainz)
@@ -3263,6 +3758,7 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
                 ("t  0", "link / reset speed+pitch"),
                 ("g  G", "A-B loop step / clear"),
                 ("T", "sleep timer (fade-out)"),
+                ("f  e  w", "crossfade / EQ fade / FX fade time (Settings)"),
                 ("z  r", "shuffle / repeat"),
                 ("V  E", "Audio FX, EQ & Visualizer"),
                 ("K  v", "Cinema / cycle visualizer"),
@@ -3793,18 +4289,7 @@ fn lyric_rows(app: &App, idx: usize, active: Option<usize>, pos: f64, w: usize) 
 fn cinema_view(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
     let current = app.player.current_file.clone();
-    let title_meta = app
-        .current_track_entry()
-        .map(|e| {
-            let ar = clean_artist_name(&e.artist);
-            if ar.is_empty() {
-                e.title.clone()
-            } else {
-                format!("{} — {}", e.title, ar)
-            }
-        })
-        .unwrap_or_else(|| "Play a song with lyrics".into());
-
+    let cur_entry = app.current_track_entry().cloned();
     let sync_tag = if let (Some(file), false) = (&current, app.lrc_lines.is_empty()) {
         if app.lrc_lines.iter().any(|l| l.aligned) {
             ("● synced", t.accent)
@@ -3821,13 +4306,59 @@ fn cinema_view(f: &mut Frame, app: &mut App, area: Rect) {
 
     let mut block = panel_fx(app, "Cinema", true);
     if !sync_tag.0.is_empty() {
-        block = block.title(
-            Line::from(vec![
-                Span::styled(format!(" {}  ", fit(&title_meta, area.width.saturating_sub(36) as usize)), fg(t.dim)),
-                Span::styled(format!("{} ", sync_tag.0), fg(sync_tag.1)),
-            ])
-            .right_aligned(),
-        );
+        let sync_str = format!("{} ", sync_tag.0);
+        let budget = area.width.saturating_sub(36) as usize;
+        if let Some(ref e) = cur_entry {
+            let ar = clean_artist_name(&e.artist);
+            let (t_shown, a_shown) = if ar.is_empty() {
+                (fit(&e.title, budget), String::new())
+            } else {
+                let t_max = (budget * 3 / 5).max(8);
+                let ts = fit(&e.title, t_max);
+                let rem = budget.saturating_sub(width(&ts) + 3);
+                (ts, if rem >= 3 { fit(&ar, rem) } else { String::new() })
+            };
+            let tw = width(&t_shown) as u16;
+            let aw = width(&a_shown) as u16;
+            let sep_w: u16 = if aw > 0 { 3 } else { 0 };
+            let total_right_w = 1 + tw + sep_w + aw + 2 + width(&sync_str) as u16;
+            let start_x = area.right().saturating_sub(1 + total_right_w);
+            let title_r = Rect::new(start_x + 1, area.y, tw, 1);
+            let t_st = if rect_contains(title_r, app.mouse_pos.0, app.mouse_pos.1) {
+                fg(t.accent).add_modifier(Modifier::UNDERLINED)
+            } else {
+                fg(t.text).add_modifier(Modifier::UNDERLINED)
+            };
+            app.hits.track_album_links.push((
+                title_r,
+                ar.clone(),
+                e.title.clone(),
+                e.album.clone(),
+            ));
+            let mut title_spans = vec![Span::raw(" "), Span::styled(t_shown, t_st)];
+            if aw > 0 {
+                let artist_r = Rect::new(start_x + 1 + tw + sep_w, area.y, aw, 1);
+                let a_st = if rect_contains(artist_r, app.mouse_pos.0, app.mouse_pos.1) {
+                    fg(t.bright).add_modifier(Modifier::UNDERLINED)
+                } else {
+                    fg(t.warm).add_modifier(Modifier::UNDERLINED)
+                };
+                app.hits.artist_links.push((artist_r, ar));
+                title_spans.push(Span::styled(" — ", fg(t.faint)));
+                title_spans.push(Span::styled(a_shown, a_st));
+            }
+            title_spans.push(Span::raw("  "));
+            title_spans.push(Span::styled(sync_str, fg(sync_tag.1)));
+            block = block.title(Line::from(title_spans).right_aligned());
+        } else {
+            block = block.title(
+                Line::from(vec![
+                    Span::styled(format!(" {}  ", fit("Play a song with lyrics", budget)), fg(t.dim)),
+                    Span::styled(sync_str, fg(sync_tag.1)),
+                ])
+                .right_aligned(),
+            );
+        }
     }
 
     if app.lrc_lines.is_empty() {
@@ -4055,7 +4586,8 @@ fn hyper_info_panel(f: &mut Frame, app: &mut App, body: Rect) {
 
 fn visualizer_view(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
-    let dsp_h = if area.height >= 24 { 4 } else { 0 };
+    let uw_row = area.height >= 26 && app.lib.dsp.tone == crate::dsp::ToneFilter::Underwater;
+    let dsp_h = if area.height >= 24 { 4 + uw_row as u16 } else { 0 };
     let eq_h = if area.height >= 30 {
         15
     } else if area.height >= 22 {
@@ -4205,6 +4737,23 @@ fn visualizer_view(f: &mut Frame, app: &mut App, area: Rect) {
                     ),
                 ],
             );
+            if uw_row && d_in.height >= 3 {
+                // Row 2: Underwater controls
+                button_row(
+                    f,
+                    &mut app.hits.buttons,
+                    Rect::new(d_in.x + 1, d_in.y + 2, d_in.width.saturating_sub(2), 1),
+                    vec![
+                        ("Underwater: ".into(), fg(t.dim), None),
+                        (" − ".into(), pill(&t, false, t.accent), Some(ButtonAction::UwCutoff(-1))),
+                        (format!(" Muffle {} Hz ", dsp.uw_cutoff_hz), pill(&t, true, t.warm), None),
+                        (" + ".into(), pill(&t, false, t.accent), Some(ButtonAction::UwCutoff(1))),
+                        (" − ".into(), pill(&t, false, t.accent), Some(ButtonAction::UwWarmth(-1))),
+                        (format!(" Warmth +{} dB ", dsp.uw_warmth_db), pill(&t, dsp.uw_warmth_db > 0, t.warm), None),
+                        (" + ".into(), pill(&t, false, t.accent), Some(ButtonAction::UwWarmth(1))),
+                    ],
+                );
+            }
             // Row 1: One-click Audio Vibes
             let mut vibe_btns: Vec<(String, Style, Option<ButtonAction>)> =
                 vec![("Vibes: ".into(), fg(t.dim), None)];
@@ -4676,6 +5225,18 @@ fn player_bar(f: &mut Frame, app: &mut App, area: Rect) {
     if area.width >= 56 {
         let playing = app.pb.active && !app.pb.paused;
         let mut right_spans: Vec<Span<'static>> = Vec::new();
+        if let Some(cur) = app.current_track_entry() {
+            if let Some(st) = app.song_streams_for(&cur.title, &cur.artist, cur.source_id.as_deref()) {
+                let lbl = streams::fmt_now_playing(&st, area.width >= 104);
+                if !lbl.is_empty() {
+                    let color = match st.source {
+                        streams::StreamSource::Spotify => t.accent,
+                        streams::StreamSource::YouTubeMusic => t.dim,
+                    };
+                    right_spans.push(Span::styled(format!(" {lbl} "), fg(color)));
+                }
+            }
+        }
         if let Some(ab) = app.ab_loop.badge() {
             right_spans.push(Span::styled(format!(" {ab} "), bold(t.gold)));
         }
@@ -4695,7 +5256,7 @@ fn player_bar(f: &mut Frame, app: &mut App, area: Rect) {
                 right_spans.push(Span::styled(format!(" ● {adj} BPM "), pulse));
             }
         }
-        if app.lib.effects.vu_meter {
+        if app.lib.effects.vu_meter && app.pb.active {
             let energy: f32 = if playing {
                 let avg = app.viz.levels.iter().sum::<f32>() / app.viz.levels.len() as f32;
                 (avg * 0.65 + app.viz.bass * 0.55).clamp(0.0, 1.0)
@@ -4755,7 +5316,7 @@ fn player_bar(f: &mut Frame, app: &mut App, area: Rect) {
         (" << ", fg(t.text), ButtonAction::Prev),
         (
             if playing { "  ||  " } else { "  >   " },
-            pill(&t, true, t.accent),
+            Style::default().fg(t.bg).bg(t.accent).add_modifier(Modifier::BOLD),
             ButtonAction::PlayPause,
         ),
         (" >> ", fg(t.text), ButtonAction::Next),
@@ -4772,9 +5333,6 @@ fn player_bar(f: &mut Frame, app: &mut App, area: Rect) {
         Some(ButtonAction::Like),
     )];
     let queue_active = app.show_queue_pane || matches!(app.view, View::Queue);
-    if wide {
-        extras.push((" Artist ".into(), fg(t.dim), Some(ButtonAction::OpenCurrentArtist)));
-    }
     if row.width >= 104 {
         extras.push((
             " ≡ Queue ".into(),
@@ -4804,29 +5362,37 @@ fn player_bar(f: &mut Frame, app: &mut App, area: Rect) {
     let e_w: u16 = extras.iter().map(|(l, _, _)| width(l) as u16).sum();
 
     let centre = row.x + row.width.saturating_sub(t_w) / 2;
-    let right = row.right().saturating_sub(e_w);
-    let tx = centre.min(right.saturating_sub(t_w + 1));
+    let right = row.right().saturating_sub(e_w).max(row.x);
+    let tx = centre.min(right.saturating_sub(t_w + 1)).max(row.x);
     let mut x = tx;
     for (label, style, action) in transport {
-        x += button(f, &mut app.hits.buttons, x, row.y, label, style, action) + 1;
+        let lw = width(label) as u16;
+        if x.saturating_add(lw) > right {
+            break;
+        }
+        x = x.saturating_add(button(f, &mut app.hits.buttons, x, row.y, label, style, action) + 1);
     }
     let mut x = right;
     for (label, style, action) in extras {
         let w = width(&label) as u16;
+        if x.saturating_add(w) > row.right() {
+            break;
+        }
         match action {
             Some(a) => {
                 button(f, &mut app.hits.buttons, x, row.y, &label, style, a);
             }
             None => f.render_widget(Paragraph::new(Span::styled(label, style)), Rect::new(x, row.y, w, 1)),
         }
-        x += w;
+        x = x.saturating_add(w);
     }
 
-    // Now playing, left.
+    // Now playing, left (song title clicks straight to its Album/EP/Single; artist clicks to Artist).
     let space = tx.saturating_sub(row.x + 2) as usize;
     // Keep room for the censor tag.
     let room = space.saturating_sub(if app.lib.censor { 12 } else { 0 });
-    let line = match app.current_track_entry() {
+    let cur_playing = app.current_track_entry().cloned();
+    let line = match cur_playing {
         Some(e) => {
             let vinyl = if app.lib.effects.vinyl_spin {
                 const SPIN: [&str; 4] = ["| ", "/ ", "- ", "\\ "];
@@ -4839,14 +5405,50 @@ fn player_bar(f: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 ""
             };
-            let title_room = room.saturating_sub(width(vinyl));
+            let vinyl_w = width(vinyl);
+            let title_room = room.saturating_sub(vinyl_w);
             let title = fit(&e.title, title_room);
-            let left = title_room.saturating_sub(width(&title) + 2);
-            let artist = if left > 3 {
-                fit(&clean_artist_name(&e.artist), left)
+            let title_w = width(&title);
+            let clean_ar = clean_artist_name(&e.artist);
+            let left = title_room.saturating_sub(title_w + 2);
+            let artist = if left > 3 && !clean_ar.is_empty() {
+                fit(&clean_ar, left)
             } else {
                 String::new()
             };
+            let artist_w = width(&artist);
+
+            let title_x = row.x + vinyl_w as u16;
+            let title_r = Rect::new(title_x, row.y, title_w as u16, 1);
+            let title_style = if title_w > 0 {
+                app.hits.track_album_links.push((
+                    title_r,
+                    clean_ar.clone(),
+                    e.title.clone(),
+                    e.album.clone(),
+                ));
+                if rect_contains(title_r, app.mouse_pos.0, app.mouse_pos.1) {
+                    bold(t.accent).add_modifier(Modifier::UNDERLINED)
+                } else {
+                    bold(t.bright).add_modifier(Modifier::UNDERLINED)
+                }
+            } else {
+                bold(t.bright)
+            };
+
+            let artist_style = if artist_w > 0 {
+                let artist_x = title_x + title_w as u16 + 2;
+                let artist_r = Rect::new(artist_x, row.y, artist_w as u16, 1);
+                app.hits.artist_links.push((artist_r, clean_ar));
+                if rect_contains(artist_r, app.mouse_pos.0, app.mouse_pos.1) {
+                    fg(t.bright).add_modifier(Modifier::UNDERLINED)
+                } else {
+                    fg(t.warm).add_modifier(Modifier::UNDERLINED)
+                }
+            } else {
+                fg(t.warm)
+            };
+
             let tag = match (app.lib.censor, app.lrc_lines.is_empty()) {
                 (false, _) => Span::raw(""),
                 (true, false) => Span::styled("  clean", fg(t.accent)),
@@ -4854,9 +5456,9 @@ fn player_bar(f: &mut Frame, app: &mut App, area: Rect) {
             };
             Line::from(vec![
                 Span::styled(vinyl, bold(t.accent)),
-                Span::styled(title, bold(t.bright)),
+                Span::styled(title, title_style),
                 Span::raw("  "),
-                Span::styled(artist, fg(t.warm)),
+                Span::styled(artist, artist_style),
                 tag,
             ])
         }
@@ -5015,23 +5617,29 @@ fn tune_row(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
     let tune = app.lib.tune;
     let value = |changed: bool| if changed { bold(t.accent) } else { fg(t.dim) };
-    let defs = [
-        (" speed ".to_string(), fg(t.dim), None),
-        (" − ".into(), fg(t.text), Some(ButtonAction::Speed(false))),
+    let tuned = tune.speed != 1.0 || tune.semitones != 0.0;
+    let step = fg(t.faint);
+    let mut defs: Vec<(String, Style, Option<ButtonAction>)> = vec![
+        (" − ".into(), step, Some(ButtonAction::Speed(false))),
         (tune.speed_label(), value(tune.speed != 1.0), None),
-        (" + ".into(), fg(t.text), Some(ButtonAction::Speed(true))),
-        ("  pitch ".into(), fg(t.dim), None),
-        (" − ".into(), fg(t.text), Some(ButtonAction::Pitch(false))),
-        (format!("{:^8}", tune.pitch_label()), value(tune.semitones != 0.0), None),
-        (" + ".into(), fg(t.text), Some(ButtonAction::Pitch(true))),
+        (" + ".into(), step, Some(ButtonAction::Speed(true))),
         (" ".into(), fg(t.dim), None),
-        (
-            if tune.linked { " linked " } else { " unlinked " }.into(),
-            pill(&t, tune.linked, t.accent),
-            Some(ButtonAction::ToggleTuneLink),
-        ),
-        (" reset ".into(), fg(t.text), Some(ButtonAction::ResetTune)),
-        ("  ".into(), fg(t.dim), None),
+        (" − ".into(), step, Some(ButtonAction::Pitch(false))),
+        (tune.pitch_label(), value(tune.semitones != 0.0), None),
+        (" + ".into(), step, Some(ButtonAction::Pitch(true))),
+    ];
+    if tuned {
+        defs.extend([
+            (
+                if tune.linked { " linked " } else { " unlinked " }.into(),
+                fg(if tune.linked { t.dim } else { t.gold }),
+                Some(ButtonAction::ToggleTuneLink),
+            ),
+            (" reset ".into(), fg(t.dim), Some(ButtonAction::ResetTune)),
+        ]);
+    }
+    defs.push(("  ·  ".into(), fg(t.faint), None));
+    let defs_tail = [
         (
             if let Some(fx) = app.lib.dsp.badge() {
                 format!(" FX: {} ", fit(&fx, 14))
@@ -5090,6 +5698,7 @@ fn tune_row(f: &mut Frame, app: &mut App, area: Rect) {
             Some(ButtonAction::CycleSleepTimer),
         ),
     ];
+    defs.extend(defs_tail);
     let total: u16 = defs.iter().map(|(l, _, _)| width(l) as u16).sum();
     if area.height < 4 || total + 2 > area.width {
         return;
@@ -5480,6 +6089,7 @@ fn help_popup(f: &mut Frame, app: &mut App) {
                 ("+ -  M", "Volume / mute toggle"),
                 ("g  G", "A-B loop step / clear"),
                 ("T", "Sleep timer (5s fade)"),
+                ("f  e  w", "Crossfade, EQ fade & FX fade times (in Settings; also :palette)"),
                 ("z  r", "Shuffle / repeat"),
                 ("< > { }", "Speed & pitch control"),
                 ("t  0", "Link / reset tune"),
@@ -5542,4 +6152,117 @@ fn help_popup(f: &mut Frame, app: &mut App) {
 
     f.render_widget(Paragraph::new(build_col(left_groups)), cols[0]);
     f.render_widget(Paragraph::new(build_col(right_groups)), cols[1]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn row_hamburger_button_aligns_with_rendered_cells_and_highlights_on_hover() {
+        let t = Theme::for_preset(theme::ThemePreset::default());
+        let area = Rect::new(4, 2, 72, 10);
+        let mut hits = HitAreas::default();
+        let mut art = Art::default();
+
+        let make_row = |i: usize, title: &str, dur: &str, file: &str, mouse: (u16, u16), h: &mut HitAreas, a: &mut Art| {
+            let mut row = Row::new(&t, title.to_string());
+            row.lead = (format!("{:>2}", i + 1), fg(t.faint));
+            row.artist = "Artist Name".into();
+            row.album = "Album Name".into();
+            row.right = (dur.into(), fg(t.dim));
+            row.badge = ("♥".into(), fg(t.gold));
+            row.queue_next = Some(QueueNextTarget::File(file.into()));
+            row.build(&t, area, second_line(area, 0, i), mouse, h, a)
+        };
+
+        let items = vec![
+            make_row(0, "Short Song", "3:20", "a.opus", (0, 0), &mut hits, &mut art),
+            make_row(
+                1,
+                "A Very Long Song Title That Needs Truncation Inside The Track Row",
+                "12:04",
+                "b.opus",
+                (0, 0),
+                &mut hits,
+                &mut art,
+            ),
+        ];
+
+        assert_eq!(hits.queue_next_btns.len(), 2);
+        let (btn0, target0) = &hits.queue_next_btns[0];
+        let (btn1, target1) = &hits.queue_next_btns[1];
+        assert!(matches!(target0, QueueNextTarget::File(f) if f == "a.opus"));
+        assert!(matches!(target1, QueueNextTarget::File(f) if f == "b.opus"));
+        // Both hamburger buttons line up in the exact same column regardless of duration width.
+        assert_eq!(btn0.x, btn1.x);
+        assert_eq!(btn0.width, 3);
+        assert_eq!(btn1.width, 3);
+        assert_eq!(btn0.y, area.y + 1);
+        assert_eq!(btn1.y, area.y + 3);
+
+        // Render via ratatui TestBackend and verify exact cells inside each hitbox.
+        let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        let mut state = ListState::default().with_selected(Some(0));
+        term.draw(|f| {
+            f.render_stateful_widget(list(&t, items, panel(&t, "All Tracks", true)), area, &mut state);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        for &(r, _) in &hits.queue_next_btns {
+            let text: String = (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect();
+            assert_eq!(text, " ≡ ", "hitbox {:?} did not match rendered hamburger glyph", r);
+        }
+
+        // Hovering over row 1's hamburger button highlights it with accent color + bold.
+        let hover_pos = (btn1.x + 1, btn1.y);
+        let mut hover_hits = HitAreas::default();
+        let hovered_item = make_row(1, "Hovered Song", "3:20", "b.opus", hover_pos, &mut hover_hits, &mut art);
+        let mut term2 = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        let mut state2 = ListState::default().with_selected(Some(0));
+        term2
+            .draw(|f| {
+                f.render_stateful_widget(
+                    list(&t, vec![ListItem::new(vec![Line::raw(""), Line::raw("")]), hovered_item], panel(&t, "All Tracks", true)),
+                    area,
+                    &mut state2,
+                );
+            })
+            .unwrap();
+        let cell = &term2.backend().buffer()[(btn1.x + 1, btn1.y)];
+        assert_eq!(cell.symbol(), "≡");
+        assert_eq!(cell.fg, t.accent);
+        assert!(cell.modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn row_renders_song_plays_before_duration_and_keeps_hamburger_aligned() {
+        let t = Theme::for_preset(theme::ThemePreset::default());
+        let area = Rect::new(2, 1, 78, 8);
+        let mut hits = HitAreas::default();
+        let mut art = Art::default();
+
+        let mut row = Row::new(&t, "Monëy so big".into());
+        row.lead = (" 1".into(), fg(t.faint));
+        row.artist = "Yeat".into();
+        row.album = "Up 2 Më".into();
+        row.plays = ("529,086,345".into(), fg(t.dim));
+        row.right = ("2:40".into(), fg(t.dim));
+        row.queue_next = Some(QueueNextTarget::File("money.webm".into()));
+        let item = row.build(&t, area, second_line(area, 0, 0), (0, 0), &mut hits, &mut art);
+
+        let mut term = Terminal::new(TestBackend::new(84, 10)).unwrap();
+        let mut state = ListState::default().with_selected(Some(0));
+        term.draw(|f| {
+            f.render_stateful_widget(list(&t, vec![item], panel(&t, "All Tracks", true)), area, &mut state);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let line0: String = (area.x..area.right()).map(|x| buf[(x, area.y + 1)].symbol()).collect();
+        assert!(line0.contains("529,086,345  2:40"), "expected plays before duration in row: {line0}");
+        let &(btn, _) = &hits.queue_next_btns[0];
+        let btn_text: String = (btn.x..btn.right()).map(|x| buf[(x, btn.y)].symbol()).collect();
+        assert_eq!(btn_text, " ≡ ", "hamburger hitbox misaligned when plays are shown");
+    }
 }

@@ -142,32 +142,35 @@ impl Equalizer {
         self.gains = [0.0; BANDS];
     }
 
-    /// FFmpeg `lavfi` filter chain implementing the 10-band octave EQ.
-    /// Automatically applies gentle headroom attenuation when boosting to avoid clipping.
-    pub fn filter_graph(&self) -> Option<String> {
-        if !self.is_active() {
-            return None;
-        }
-        let mut parts: Vec<String> = Vec::with_capacity(BANDS + 1);
-        let max_boost = self
-            .gains
-            .iter()
-            .copied()
-            .fold(0.0f64, f64::max);
-        if max_boost > 0.5 {
-            let preamp = (max_boost * 0.65).min(9.0);
-            parts.push(format!("volume=-{preamp:.1}dB"));
-        }
-        for (freq, &gain) in FREQS.iter().zip(self.gains.iter()) {
-            if gain.abs() >= 0.05 {
-                parts.push(format!("equalizer=f={freq}:t=o:w=1.0:g={gain:.1}"));
-            }
-        }
-        if parts.is_empty() {
-            None
+    /// Gains the filter should have right now: the real ones, or all flat when the EQ is off.
+    pub fn target_gains(&self) -> [f64; BANDS] {
+        if self.enabled {
+            self.gains
         } else {
-            Some(parts.join(","))
+            [0.0; BANDS]
         }
+    }
+
+    /// Headroom attenuation (dB, <= 0) for a set of gains; continuous so it can be morphed.
+    pub fn preamp_db(gains: &[f64; BANDS]) -> f64 {
+        let max_boost = gains.iter().copied().fold(0.0f64, f64::max);
+        0.0 - (max_boost * 0.65).min(9.0)
+    }
+
+    /// Label of the filter instance for `band` (target of `af-command`).
+    pub fn band_target(band: usize) -> String {
+        format!("equalizer@b{band}")
+    }
+
+    /// FFmpeg `lavfi` graph of the 10-band octave EQ, with headroom attenuation when boosting.
+    /// Fixed-shape (preamp + all ten bands, flat bands at 0 dB) whose gains can be
+    /// changed live with `af-command`, so fading the EQ never rebuilds the filter chain.
+    pub fn morph_graph(gains: &[f64; BANDS]) -> String {
+        let mut parts = vec![format!("volume@pre=volume={:.2}dB", Self::preamp_db(gains))];
+        for (i, (freq, gain)) in FREQS.iter().zip(gains.iter()).enumerate() {
+            parts.push(format!("equalizer@b{i}=f={freq}:t=o:w=1.0:g={gain:.2}"));
+        }
+        parts.join(",")
     }
 
     /// Approximate linear visual gain multiplier at normalized frequency position `u` in `0.0..=1.0`.
@@ -190,18 +193,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flat_eq_emits_no_filter_and_presets_generate_valid_graphs() {
+    fn morph_graph_has_fixed_shape_and_presets_generate_valid_graphs() {
         let mut eq = Equalizer::default();
-        assert!(eq.filter_graph().is_none());
+        let flat = Equalizer::morph_graph(&eq.target_gains());
+        assert!(flat.contains("volume@pre=volume=0.00dB"));
+        assert_eq!(flat.matches("equalizer@b").count(), BANDS);
         assert_eq!(eq.active_preset_name(), "Flat");
 
         eq.apply_preset(1); // Bass Boost
-        let graph = eq.filter_graph().expect("bass boost should produce graph");
-        assert!(graph.contains("volume=-"));
-        assert!(graph.contains("equalizer=f=31:t=o:w=1.0:g=7.0"));
+        let graph = Equalizer::morph_graph(&eq.target_gains());
+        assert!(graph.contains("volume@pre=volume=-4.55dB"));
+        assert!(graph.contains("equalizer@b0=f=31:t=o:w=1.0:g=7.00"));
+        assert_eq!(graph.matches("equalizer@b").count(), BANDS);
 
         eq.enabled = false;
-        assert!(eq.filter_graph().is_none());
+        assert_eq!(eq.target_gains(), [0.0; BANDS]);
     }
 
     #[test]

@@ -2,42 +2,80 @@
 //! ghostty, wezterm) get real pixels; others get 2x3 "sextant" block characters.
 
 use crate::cache::{audio_dir, sanitize_slug};
-use image::{imageops::FilterType, DynamicImage, ImageReader};
 use crossterm::{cursor::MoveTo, queue, style::Print};
-use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
-    style::{Color, Style},
-    text::{Line, Span},
-    widgets::{Paragraph, Widget},
-    Frame,
-};
+use image::{imageops::FilterType, DynamicImage, ImageReader};
+use ratatui::{buffer::Buffer, layout::Rect, style::Color, widgets::Widget, Frame};
 use ratatui_image::{
     picker::{Picker, ProtocolType},
     protocol::Protocol,
     Image, Resize,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        mpsc::{self, Receiver},
+        Arc, Condvar, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 enum Rendered {
     Pixels(Protocol),
-    Blocks(Vec<Line<'static>>),
+    /// One row of `(glyph, fg, bg)` cells per text row.
+    Blocks(Vec<Vec<(char, Color, Color)>>),
 }
+
+/// A picture of one file at one cell size.
+type Key = (PathBuf, u16, u16);
+
+struct Slot {
+    rendered: Option<Rendered>,
+    last_used: u64,
+}
+
+struct Job {
+    key: Key,
+    generation: u64,
+}
+
+/// Work shared with the decoder threads: a newest-first stack, so the rows the
+/// user just scrolled to are decoded before ones already scrolled past.
+#[derive(Default)]
+struct Queue {
+    jobs: Mutex<Vec<Job>>,
+    ready: Condvar,
+}
+
+/// Decoded pictures kept in memory; the least recently drawn go first.
+const MAX_SLOTS: usize = 384;
+/// Decoder threads.
+const WORKERS: usize = 3;
+/// Jobs older than this many newer requests are dropped (scrolled away).
+const MAX_JOBS: usize = 48;
+/// Time per frame that may be spent decoding small pictures inline, so
+/// already-thumbnailed covers appear without a placeholder frame.
+const INLINE_BUDGET: Duration = Duration::from_millis(6);
 
 #[derive(Default)]
 pub struct Art {
     picker: Option<Picker>,
-    cache: HashMap<(PathBuf, u16, u16), Option<Rendered>>,
+    cache: HashMap<Key, Slot>,
+    pending: HashSet<Key>,
+    queue: Option<Arc<Queue>>,
+    done: Option<Receiver<(Key, u64, Option<Rendered>)>>,
+    generation: u64,
+    frame: u64,
+    /// What each picture area showed last, kept up while its new picture decodes.
+    last_in_area: HashMap<Rect, Key>,
     queued: Vec<(PathBuf, Rect)>,
     /// Pixel pictures wanted in this frame, and those already on the terminal.
-    placed: Vec<(PathBuf, Rect)>,
-    shown: Vec<(PathBuf, Rect)>,
+    placed: Vec<(Key, Rect)>,
+    shown: Vec<(Key, Rect)>,
     screen: Rect,
 }
 
@@ -67,10 +105,41 @@ impl Art {
                 }
                 p
             });
-        Art {
+        let mut art = Art {
             picker,
             ..Art::default()
+        };
+        art.start_workers();
+        thread::spawn(prune_minis);
+        art
+    }
+
+    fn start_workers(&mut self) {
+        let queue = Arc::new(Queue::default());
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..WORKERS {
+            let queue = queue.clone();
+            let tx = tx.clone();
+            let picker = self.picker.clone();
+            thread::spawn(move || loop {
+                let job = {
+                    let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(job) = jobs.pop() {
+                            break job;
+                        }
+                        jobs = queue.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let (path, cols, rows) = &job.key;
+                let rendered = render(path, *cols, *rows, picker.as_ref());
+                if tx.send((job.key, job.generation, rendered)).is_err() {
+                    return;
+                }
+            });
         }
+        self.queue = Some(queue);
+        self.done = Some(rx);
     }
 
     pub fn describe(&self) -> &'static str {
@@ -89,50 +158,153 @@ impl Art {
 
     /// Forget decoded pictures (their files changed).
     pub fn forget(&mut self) {
+        self.generation += 1;
         self.cache.clear();
+        self.pending.clear();
+        self.last_in_area.clear();
         self.shown.clear();
+        if let Some(q) = &self.queue {
+            q.jobs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    /// The terminal was wiped: send pixel pictures again, but keep them decoded.
+    pub fn repaint(&mut self) {
+        self.shown.clear();
+    }
+
+    /// Takes in pictures the decoder threads have finished.
+    fn collect(&mut self) {
+        let Some(done) = &self.done else { return };
+        while let Ok((key, generation, rendered)) = done.try_recv() {
+            if generation != self.generation {
+                continue;
+            }
+            self.pending.remove(&key);
+            self.cache.insert(
+                key,
+                Slot {
+                    rendered,
+                    last_used: self.frame,
+                },
+            );
+        }
+    }
+
+    fn request(&mut self, key: Key) {
+        let Some(q) = &self.queue else { return };
+        if !self.pending.insert(key.clone()) {
+            return;
+        }
+        let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.len() >= MAX_JOBS {
+            let stale = jobs.len() + 1 - MAX_JOBS;
+            for old in jobs.drain(..stale) {
+                self.pending.remove(&old.key);
+            }
+        }
+        jobs.push(Job {
+            key,
+            generation: self.generation,
+        });
+        q.ready.notify_one();
+    }
+
+    /// Drops the least recently drawn pictures once the cache is full.
+    fn evict(&mut self) {
+        if self.cache.len() <= MAX_SLOTS {
+            return;
+        }
+        let mut ages: Vec<u64> = self.cache.values().map(|s| s.last_used).collect();
+        ages.sort_unstable();
+        let cutoff = ages[self.cache.len() - MAX_SLOTS * 3 / 4];
+        let frame = self.frame;
+        self.cache
+            .retain(|_, s| s.last_used >= cutoff || s.last_used == frame);
     }
 
     /// Lays out the queued pictures, skipping any hidden under a popup. Block
     /// pictures are drawn here; pixel ones only reserve their cells (see `present`).
+    /// Pictures not decoded yet are handed to the decoder threads; small ones whose
+    /// thumbnail is already on disk are decoded right away, within a time budget.
     pub fn flush(&mut self, f: &mut Frame, covered: &[Rect]) {
+        self.frame += 1;
+        self.collect();
         self.placed.clear();
         if self.screen != f.area() {
             // A resize wipes the terminal.
             self.screen = f.area();
             self.shown.clear();
+            self.last_in_area.clear();
         }
+        let started = Instant::now();
+        let font = self.picker.as_ref().map(Picker::font_size);
         for (path, area) in std::mem::take(&mut self.queued) {
             let area = area.intersection(f.area());
             if area.is_empty() || covered.iter().any(|c| c.intersects(area)) {
                 continue;
             }
-            let font = self.picker.as_ref().map(Picker::font_size);
             let (cols, rows) = square(area, font);
             if cols == 0 || rows == 0 {
                 continue;
             }
-            let picker = self.picker.as_ref();
-            let entry = self
-                .cache
-                .entry((path.clone(), cols, rows))
-                .or_insert_with(|| render(&path, cols, rows, picker));
+            let key: Key = (path, cols, rows);
+            if !self.cache.contains_key(&key) && !self.pending.contains(&key) {
+                let small = fits_mini(cols, rows, font);
+                if small && started.elapsed() < INLINE_BUDGET && mini_path(&key.0).is_some_and(|m| m.is_file()) {
+                    let rendered = render(&key.0, cols, rows, self.picker.as_ref());
+                    self.cache.insert(
+                        key.clone(),
+                        Slot {
+                            rendered,
+                            last_used: self.frame,
+                        },
+                    );
+                } else {
+                    self.request(key.clone());
+                }
+            }
+            // While a new picture decodes, keep showing the old one in its place.
+            let shown_key = if self.cache.contains_key(&key) {
+                self.last_in_area.insert(area, key.clone());
+                key
+            } else {
+                match self.last_in_area.get(&area) {
+                    Some(old) if self.cache.contains_key(old) => old.clone(),
+                    _ => continue,
+                }
+            };
+            let frame = self.frame;
+            let Some(slot) = self.cache.get_mut(&shown_key) else { continue };
+            slot.last_used = frame;
             let at = Rect::new(area.x + (area.width - cols) / 2, area.y, cols, rows);
-            match entry {
+            match &slot.rendered {
                 Some(Rendered::Pixels(_)) => {
+                    let buf = f.buffer_mut();
                     for y in at.top()..at.bottom() {
                         for x in at.left()..at.right() {
-                            let cell = &mut f.buffer_mut()[(x, y)];
+                            let cell = &mut buf[(x, y)];
                             cell.reset();
                             cell.set_skip(true);
                         }
                     }
-                    self.placed.push((path, at));
+                    self.placed.push((shown_key, at));
                 }
-                Some(Rendered::Blocks(lines)) => f.render_widget(Paragraph::new(lines.clone()), at),
+                Some(Rendered::Blocks(rows)) => {
+                    let buf = f.buffer_mut();
+                    for (dy, row) in rows.iter().enumerate() {
+                        for (dx, &(ch, fg, bg)) in row.iter().enumerate() {
+                            let (x, y) = (at.x + dx as u16, at.y + dy as u16);
+                            if x < at.right() && y < at.bottom() {
+                                buf[(x, y)].set_char(ch).set_fg(fg).set_bg(bg);
+                            }
+                        }
+                    }
+                }
                 None => {}
             }
         }
+        self.evict();
     }
 
     /// Sends new pixel pictures to the terminal, after the text has been drawn.
@@ -142,9 +314,12 @@ impl Art {
             if self.shown.contains(place) {
                 continue;
             }
-            let (path, at) = place;
-            let key = (path.clone(), at.width, at.height);
-            let Some(Some(Rendered::Pixels(picture))) = self.cache.get(&key) else {
+            let (key, at) = place;
+            let Some(Slot {
+                rendered: Some(Rendered::Pixels(picture)),
+                ..
+            }) = self.cache.get(key)
+            else {
                 continue;
             };
             let mut scratch = Buffer::empty(*at);
@@ -176,29 +351,128 @@ fn square(area: Rect, font: Option<(u16, u16)>) -> (u16, u16) {
     }
 }
 
-fn render(path: &Path, cols: u16, rows: u16, picker: Option<&Picker>) -> Option<Rendered> {
+// ---------------------------------------------------------------------------
+// Mini thumbnails: a small square copy of every cover, kept on disk, so list
+// rows never decode and shrink a full-size picture again.
+// ---------------------------------------------------------------------------
+
+/// Side of a mini thumbnail in pixels.
+const MINI: u32 = 160;
+/// Mini thumbnails kept on disk before the oldest are removed.
+const MAX_MINIS: usize = 3000;
+
+fn mini_dir() -> PathBuf {
+    audio_dir().join(".meta_cache").join("mini")
+}
+
+/// Pixel size of a picture `cols` x `rows` cells big.
+fn target_px(cols: u16, rows: u16, font: Option<(u16, u16)>) -> (u32, u32) {
+    match font {
+        Some((fw, fh)) => (cols as u32 * fw as u32, rows as u32 * fh as u32),
+        None => (cols as u32 * 2, rows as u32 * 3),
+    }
+}
+
+fn fits_mini(cols: u16, rows: u16, font: Option<(u16, u16)>) -> bool {
+    let (w, h) = target_px(cols, rows, font);
+    w <= MINI && h <= MINI
+}
+
+/// Where the mini thumbnail of `path` lives; it changes when the file does.
+fn mini_path(path: &Path) -> Option<PathBuf> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    // FNV-1a: stable across builds, unlike std's hasher.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let s = path.to_string_lossy();
+    for b in s
+        .as_bytes()
+        .iter()
+        .chain(&mtime.to_le_bytes())
+        .chain(&meta.len().to_le_bytes())
+    {
+        h = (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(mini_dir().join(format!("{h:016x}.png")))
+}
+
+/// The square, centre-cropped picture to scale from: the mini thumbnail when it is
+/// big enough, else the full file (writing the mini thumbnail on the way).
+fn source_square(path: &Path, want: (u32, u32)) -> Option<DynamicImage> {
+    let mini = mini_path(path);
+    let small = want.0 <= MINI && want.1 <= MINI;
+    if small {
+        if let Some(img) = mini.as_deref().and_then(open_image) {
+            return Some(img);
+        }
+    }
     let img = open_image(path)?;
     // Centre-crop wide video thumbnails to a square instead of squashing them.
     let side = img.width().min(img.height());
     let img = img.crop_imm((img.width() - side) / 2, (img.height() - side) / 2, side, side);
+    if let Some(mini) = mini {
+        if !mini.is_file() {
+            let thumb = if side > MINI {
+                shrink(&img, MINI, MINI)
+            } else {
+                img.clone()
+            };
+            let _ = fs::create_dir_all(mini_dir());
+            let tmp = mini.with_extension(format!("{}.tmp", std::process::id()));
+            if thumb.to_rgb8().save_with_format(&tmp, image::ImageFormat::Png).is_ok() {
+                let _ = fs::rename(&tmp, &mini);
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+    Some(img)
+}
+
+/// High-quality downscale that stays fast for big reductions: a cheap box
+/// pre-shrink to about twice the target, then Lanczos for the last step.
+fn shrink(img: &DynamicImage, w: u32, h: u32) -> DynamicImage {
+    let img = if img.width() > w * 3 && img.height() > h * 3 {
+        img.thumbnail(w * 2, h * 2)
+    } else {
+        img.clone()
+    };
+    img.resize_to_fill(w, h, FilterType::Lanczos3)
+}
+
+/// Removes the oldest mini thumbnails once there are too many.
+fn prune_minis() {
+    let Ok(dir) = fs::read_dir(mini_dir()) else { return };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = dir
+        .flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    if files.len() <= MAX_MINIS {
+        return;
+    }
+    files.sort();
+    let extra = files.len() - MAX_MINIS * 9 / 10;
+    for (_, path) in files.into_iter().take(extra) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn render(path: &Path, cols: u16, rows: u16, picker: Option<&Picker>) -> Option<Rendered> {
+    let font = picker.map(Picker::font_size);
+    let (w, h) = target_px(cols, rows, font);
+    let img = source_square(path, (w, h))?;
     match picker {
         Some(p) => {
-            let (fw, fh) = p.font_size();
-            let img = img.resize_to_fill(
-                cols as u32 * fw as u32,
-                rows as u32 * fh as u32,
-                FilterType::Lanczos3,
-            );
+            let img = shrink(&img, w, h);
             p.new_protocol(img, Rect::new(0, 0, cols, rows), Resize::Fit(None))
                 .ok()
                 .map(Rendered::Pixels)
         }
-        None => Some(Rendered::Blocks(
-            sextant_rows(&img, cols as u32, rows as u32)
-                .into_iter()
-                .map(Line::from)
-                .collect(),
-        )),
+        None => Some(Rendered::Blocks(sextant_rows(&img, cols as u32, rows as u32))),
     }
 }
 
@@ -214,11 +488,8 @@ fn sextant(mask: u32) -> char {
 }
 
 /// Each cell gets the two colours that best split its six pixels.
-fn sextant_rows(img: &DynamicImage, cols: u32, rows: u32) -> Vec<Vec<Span<'static>>> {
-    let px = img
-        .resize_exact(cols * 2, rows * 3, FilterType::Lanczos3)
-        .unsharpen(0.6, 2)
-        .to_rgb8();
+fn sextant_rows(img: &DynamicImage, cols: u32, rows: u32) -> Vec<Vec<(char, Color, Color)>> {
+    let px = shrink(img, cols * 2, rows * 3).unsharpen(0.6, 2).to_rgb8();
     let dist = |a: [u8; 3], b: [u8; 3]| -> i32 {
         (0..3).map(|i| (a[i] as i32 - b[i] as i32).pow(2)).sum()
     };
@@ -258,7 +529,7 @@ fn sextant_rows(img: &DynamicImage, cols: u32, rows: u32) -> Vec<Vec<Span<'stati
                     };
                     let fg = avg(sum[1]);
                     let bg = if sum[0][3] == 0 { fg } else { avg(sum[0]) };
-                    Span::styled(sextant(mask).to_string(), Style::default().fg(fg).bg(bg))
+                    (sextant(mask), fg, bg)
                 })
                 .collect()
         })

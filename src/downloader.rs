@@ -986,54 +986,257 @@ fn lrclib(endpoint: &str, params: &[(&str, &str)]) -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
-/// Synced lyrics from an LRCLIB record, only if it really is this song.
-fn lyrics_if_match<'a>(item: &'a Value, title: &str, artist: &str, dur: u64) -> Option<(u64, &'a str)> {
-    let text = item.get("syncedLyrics")?.as_str()?;
-    if text.trim().is_empty() {
-        return None;
+/// Words in a bracketed tag that mark an edit of the song, not a different song: the lyrics
+/// of the original still apply to it.
+const EDIT_TAGS: &[&str] = &[
+    "slowed", "sped", "speed", "nightcore", "reverb", "bass boost", "8d", "mix", "version",
+    "edit", "remaster", "official", "lyric", "audio", "hd", "hq", "visualizer", "clean",
+    "explicit", "extended", "radio", "live",
+];
+/// The tags among those that change the song's speed (so its lyrics' timing too).
+const SPEED_TAGS: &[&str] = &["slowed", "sped", "speed", "nightcore"];
+
+/// The song's title without edit tags, and whether it is a speed-changed edit.
+fn lyric_title(title: &str, artist: &str) -> (String, bool) {
+    let cleaned = names::clean_title(title, artist);
+    let (mut out, mut group, mut depth, mut speed) = (String::new(), String::new(), 0usize, false);
+    let flush = |group: &mut String, out: &mut String, speed: &mut bool| {
+        let low = group.to_lowercase();
+        if EDIT_TAGS.iter().any(|t| low.contains(t)) {
+            *speed |= SPEED_TAGS.iter().any(|t| low.contains(t));
+        } else {
+            out.push_str(group);
+        }
+        group.clear();
+    };
+    for c in cleaned.chars() {
+        match c {
+            '(' | '[' => {
+                depth += 1;
+                group.push(c);
+            }
+            ')' | ']' if depth > 0 => {
+                group.push(c);
+                depth -= 1;
+                if depth == 0 {
+                    flush(&mut group, &mut out, &mut speed);
+                }
+            }
+            _ if depth > 0 => group.push(c),
+            _ => out.push(c),
+        }
     }
-    let name = item.get("trackName").and_then(|v| v.as_str())?;
-    let by = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("");
-    if names::title_key(name, by) != names::title_key(title, artist) {
-        return None;
+    if !group.is_empty() {
+        flush(&mut group, &mut out, &mut speed);
     }
-    if !artist.trim().is_empty() && !names::same_artist(by, artist) {
-        return None;
-    }
-    let length = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-    let gap = if dur > 0 && length > 0 { dur.abs_diff(length) } else { 3 };
-    (gap <= 8).then_some((gap, text))
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    (if out.is_empty() { cleaned } else { out }, speed)
 }
 
+/// Does this LRCLIB record look like the wanted song? Looser than an exact title match:
+/// "Artist - Title HD Version" counts when the artist agrees.
+fn record_is_song(item: &Value, want_title: &str, artist: &str) -> bool {
+    let name = item.get("trackName").and_then(|v| v.as_str()).unwrap_or("");
+    let by = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("");
+    let (have, _) = lyric_title(name, by);
+    let (want, have_k) = (names::norm(want_title), names::norm(&have));
+    if want.is_empty() || have_k.is_empty() {
+        return false;
+    }
+    let title_ok = have_k == want || (want.len() >= 6 && have_k.contains(&want));
+    let artist_ok = artist.trim().is_empty()
+        || names::same_artist(by, artist)
+        || names::norm(name).contains(&names::norm(artist.split(',').next().unwrap_or(artist)));
+    title_ok && artist_ok
+}
+
+/// Multiplies every `[mm:ss.xx]` / `<mm:ss.xx>` stamp in an LRC by `k`.
+fn rescale_lrc(lrc: &str, k: f64) -> String {
+    let mut out = String::with_capacity(lrc.len());
+    let mut rest = lrc;
+    while let Some(i) = rest.find(['[', '<']) {
+        out.push_str(&rest[..i]);
+        let close = if rest.as_bytes()[i] == b'[' { ']' } else { '>' };
+        let tail = &rest[i + 1..];
+        match tail.find(close) {
+            Some(j) => {
+                let inner = &tail[..j];
+                let stamp = inner.split_once(':').and_then(|(m, s)| {
+                    Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
+                });
+                match stamp {
+                    Some(t) => {
+                        let t = t * k;
+                        let (open, close) = (&rest[i..i + 1], close);
+                        out.push_str(&format!("{open}{:02}:{:05.2}{close}", (t / 60.0) as u64, t % 60.0));
+                    }
+                    None => out.push_str(&rest[i..i + 1 + j + 1]),
+                }
+                rest = &tail[j + 1..];
+            }
+            None => {
+                out.push_str(&rest[i..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Turns plain lyrics into an LRC with estimated line times (spread over the song by
+/// length). The audio check in `load_lrc` and the Whisper aligner then refine them.
+fn plain_to_lrc(plain: &str, dur: f64) -> Option<String> {
+    let mut lines: Vec<(String, bool)> = Vec::new(); // (text, starts a new stanza)
+    let mut gap = false;
+    for raw in plain.lines().map(str::trim) {
+        let low = raw.to_lowercase();
+        if raw.is_empty() {
+            gap = true;
+            continue;
+        }
+        let header = (raw.starts_with('[') && raw.ends_with(']'))
+            || low.starts_with("producers:")
+            || low.starts_with("writers:")
+            || low.starts_with("paroles de");
+        if header {
+            gap = true;
+            continue;
+        }
+        lines.push((raw.to_string(), std::mem::take(&mut gap)));
+    }
+    if lines.len() < 4 {
+        return None;
+    }
+    let dur = if dur > 20.0 { dur } else { 180.0 };
+    let (start, end) = ((dur * 0.06).max(4.0), dur * 0.94);
+    let weight = |(text, gap): &(String, bool)| text.split_whitespace().count().max(2) as f64 + if *gap { 3.0 } else { 0.0 };
+    let total: f64 = lines.iter().map(weight).sum();
+    let mut t = start;
+    let mut out = String::from("[re:itmp estimated line times]\n");
+    for l in &lines {
+        t += if l.1 { 0.0 } else { 0.0 };
+        out.push_str(&format!("[{:02}:{:05.2}]{}\n", (t / 60.0) as u64, t % 60.0, l.0));
+        t += (end - start) * weight(l) / total;
+    }
+    Some(out)
+}
+
+fn lyrics_ovh(title: &str, artist: &str) -> Option<String> {
+    let enc = |s: &str| -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let out = Command::new("curl")
+        .args(["-sL", "--max-time", "8", "-A", "itmp/0.2"])
+        .arg(format!("https://api.lyrics.ovh/v1/{}/{}", enc(artist), enc(title)))
+        .output()
+        .ok()?;
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let text = v.get("lyrics")?.as_str()?.trim().to_string();
+    // Instrumental / empty / block-censored results are not worth showing.
+    (text.lines().count() >= 4).then_some(text)
+}
+
+/// Finds lyrics online and saves them as `<stem>.lrc`: synced lyrics from LRCLIB when it
+/// has the song (also for speed-changed edits, with the times rescaled), otherwise plain
+/// lyrics (LRCLIB, then lyrics.ovh) with estimated line times.
 pub fn fetch_synced_lrc(dir: &Path, stem: &str, title: &str, artist: &str, target_dur_sec: u64) -> bool {
     let lrc_path = dir.join(format!("{stem}.lrc"));
     if lrc_path.is_file() {
         return true;
     }
-    let q_title = names::clean_title(title, artist);
+    let (q_title, speed_edit) = lyric_title(title, artist);
     let q_artist = crate::cache::clean_artist_name(artist);
-    let first_artist = q_artist.split(',').next().unwrap_or("").trim();
+    let first_artist = q_artist.split(',').next().unwrap_or("").trim().to_string();
     let free = format!("{first_artist} {q_title}");
-    let queries: [&[(&str, &str)]; 3] = [
-        &[("track_name", &q_title), ("artist_name", first_artist)],
+    let dur = target_dur_sec as f64;
+    let dur_s = target_dur_sec.to_string();
+
+    // Exact lookup, then searches from precise to loose.
+    let mut records: Vec<Value> = Vec::new();
+    if !first_artist.is_empty() && target_dur_sec > 0 {
+        let p: &[(&str, &str)] = &[("track_name", &q_title), ("artist_name", &first_artist), ("duration", &dur_s)];
+        if let Some(v) = lrclib("get", p).filter(|v| v.get("trackName").is_some()) {
+            records.push(v);
+        }
+    }
+    let searches: [&[(&str, &str)]; 3] = [
+        &[("track_name", &q_title), ("artist_name", &first_artist)],
         &[("q", &free)],
         &[("track_name", &q_title)],
     ];
-    for params in queries {
-        let Some(found) = lrclib("search", params) else {
-            continue;
-        };
-        let best = found
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| lyrics_if_match(item, title, artist, target_dur_sec))
-            .min_by_key(|(gap, _)| *gap);
-        if let Some((_, lrc)) = best {
-            return fs::write(lrc_path, lrc).is_ok();
+    for params in searches {
+        if let Some(Value::Array(found)) = lrclib("search", params) {
+            records.extend(found);
         }
     }
-    false
+    let usable: Vec<&Value> = records.iter().filter(|r| record_is_song(r, &q_title, &first_artist)).collect();
+    let length = |r: &Value| r.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let gap = |r: &Value| if dur > 0.0 && length(r) > 0.0 { (dur - length(r)).abs() } else { 3.0 };
+    let text = |r: &Value, key: &str| r.get(key).and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()).map(str::to_string);
+
+    // 1. Synced lyrics. A speed-changed edit takes the original's lyrics, rescaled.
+    let mut best: Option<(f64, String, f64)> = None; // (score, lrc, scale)
+    for r in &usable {
+        let Some(lrc) = text(r, "syncedLyrics") else { continue };
+        let g = gap(r);
+        let ratio = if dur > 0.0 && length(r) > 0.0 { dur / length(r) } else { 1.0 };
+        let (score, scale) = if g <= 8.0 {
+            (g, 1.0)
+        } else if speed_edit && (0.6..=1.67).contains(&ratio) {
+            (50.0 + (ratio - 1.0).abs(), ratio)
+        } else if g <= 25.0 {
+            (30.0 + g, 1.0)
+        } else {
+            continue;
+        };
+        if best.as_ref().map_or(true, |b| score < b.0) {
+            best = Some((score, lrc, scale));
+        }
+    }
+    if let Some((_, lrc, scale)) = best {
+        let lrc = if (scale - 1.0).abs() > 0.005 { rescale_lrc(&lrc, scale) } else { lrc };
+        return fs::write(lrc_path, lrc).is_ok();
+    }
+
+    // 2. Plain lyrics, with line times spread over the song.
+    let plain = usable
+        .iter()
+        .filter(|r| speed_edit || gap(r) <= 40.0)
+        .find_map(|r| text(r, "plainLyrics"))
+        .or_else(|| lyrics_ovh(&q_title, &first_artist).filter(|_| !first_artist.is_empty()));
+    let orig_len = usable.iter().map(|r| length(r)).find(|l| *l > 0.0).unwrap_or(0.0);
+    let est_dur = if dur > 0.0 { dur } else { orig_len };
+    match plain.and_then(|p| plain_to_lrc(&p, est_dur)) {
+        Some(lrc) => fs::write(lrc_path, lrc).is_ok(),
+        None => false,
+    }
+}
+
+/// `fetch_synced_lrc` for playback: remembers a miss for three days so a song that has no
+/// lyrics online isn't searched again every time it plays.
+pub fn fetch_lyrics_auto(dir: &Path, stem: &str, title: &str, artist: &str, dur: u64) -> bool {
+    let miss = dir.join(format!("{stem}.nolyrics"));
+    let fresh = fs::metadata(&miss)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < std::time::Duration::from_secs(3 * 86_400));
+    if fresh {
+        return false;
+    }
+    if fetch_synced_lrc(dir, stem, title, artist, dur) {
+        let _ = fs::remove_file(&miss);
+        true
+    } else {
+        let _ = fs::write(&miss, "");
+        false
+    }
 }
 
 /// Higher is better; `None` means the track is not this song at all.
@@ -1576,6 +1779,46 @@ pub fn import_local_music(dir: &Path, raw_path: &str, max_bytes: u64) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyric_title_drops_edit_tags_and_flags_speed_edits() {
+        assert_eq!(lyric_title("rollin (slowed + reverb + bass boosted)", "yeat"), ("rollin".into(), true));
+        assert_eq!(lyric_title("Caramelldansen (Speedy Mixes)", "Caramella Girls"), ("Caramelldansen".into(), true));
+        assert_eq!(lyric_title("Song (Remix)", "A"), ("Song".into(), false));
+    }
+
+    #[test]
+    #[ignore = "network"]
+    fn live_lookup_for_variant_titles() {
+        let dir = std::env::temp_dir().join("itmp-lyric-live");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (stem, title, artist, dur) in [
+            ("a", "rollin (slowed + reverb + bass boosted)", "yeat", 257),
+            ("b", "Caramelldansen (Speedy Mixes)", "Caramella Girls", 175),
+            ("c", "Endless Fashion [OG] (No Nicki Minaj feature)", "VIDDI", 205),
+        ] {
+            let ok = fetch_synced_lrc(&dir, stem, title, artist, dur);
+            let head = fs::read_to_string(dir.join(format!("{stem}.lrc"))).unwrap_or_default();
+            eprintln!("{title}: {ok}\n{}", head.lines().take(4).collect::<Vec<_>>().join("\n"));
+        }
+    }
+
+    #[test]
+    fn rescales_lrc_stamps() {
+        let out = rescale_lrc("[00:10.00]hello <00:10.50>world\n[ar:x]\n[01:00.00]end", 1.5);
+        assert_eq!(out, "[00:15.00]hello <00:15.75>world\n[ar:x]\n[01:30.00]end");
+    }
+
+    #[test]
+    fn plain_lyrics_become_evenly_spread_lrc() {
+        let plain = "Producers: x\n[Verse]\nline one here\nline two here\n\nline three here\nline four here";
+        let lrc = plain_to_lrc(plain, 200.0).unwrap();
+        let stamps: Vec<&str> = lrc.lines().filter(|l| l.starts_with("[0")).collect();
+        assert_eq!(stamps.len(), 4);
+        assert!(stamps[0].starts_with("[00:12."), "{lrc}");
+        assert!(plain_to_lrc("only\ntwo", 200.0).is_none());
+    }
     use serde_json::json;
 
     fn make_song(

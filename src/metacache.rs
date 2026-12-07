@@ -11,6 +11,7 @@ use crate::{
     genius::GeniusSongAnnotations,
     names,
     spotify::{SpotifyCollection, SpotifyCollectionKind},
+    streams::{self, ArtistStreamCatalog, SongStreams},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,6 +21,9 @@ use std::{
 };
 
 const SEARCH_TTL_SECS: u64 = 24 * 60 * 60;
+const STREAMS_HIT_TTL_SECS: u64 = 24 * 60 * 60;
+const STREAMS_MISS_TTL_SECS: u64 = 6 * 60 * 60;
+const KWORB_INDEX_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_CACHED_SEARCHES: usize = 30;
 /// Bumped whenever the search backend changes so stale video-based entries refresh automatically.
 const SEARCH_CACHE_VERSION: u8 = 2;
@@ -57,6 +61,18 @@ pub struct MetaCache {
     genius: HashMap<String, Cached<GeniusSongAnnotations>>,
     #[serde(default)]
     searches: HashMap<String, CachedSearch>,
+    /// Cached Kworb Top-3000 Spotify artist index (`normalized_name -> spotify_id`).
+    #[serde(default)]
+    kworb_artist_index: Option<Cached<HashMap<String, String>>>,
+    /// Cached Spotify artist IDs resolved via MusicBrainz/Wikidata/Spotify.
+    #[serde(default)]
+    artist_spotify_ids: HashMap<String, Cached<Option<String>>>,
+    /// Per-artist Spotify song stream catalogs from Kworb (`artist_norm -> catalog`).
+    #[serde(default)]
+    artist_streams: HashMap<String, Cached<Option<ArtistStreamCatalog>>>,
+    /// Per-track fallback stream counts from YouTube Music (`yt:<id>` or `artist|title`).
+    #[serde(default)]
+    track_streams: HashMap<String, Cached<Option<SongStreams>>>,
 }
 
 fn cache_file(dir: &Path) -> PathBuf {
@@ -332,6 +348,209 @@ impl MetaCache {
             self.searches.remove(&k);
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Global song listen/stream counts (Spotify via Kworb + YouTube Music fallback)
+    // -----------------------------------------------------------------------
+
+    pub fn needs_kworb_index(&self) -> bool {
+        match &self.kworb_artist_index {
+            Some(entry) if !entry.data.is_empty() => {
+                now_ts().saturating_sub(entry.fetched_at) > KWORB_INDEX_TTL_SECS
+            }
+            _ => true,
+        }
+    }
+
+    pub fn put_kworb_index(&mut self, dir: &Path, index: HashMap<String, String>) {
+        if index.is_empty() {
+            return;
+        }
+        self.kworb_artist_index = Some(Cached {
+            fetched_at: now_ts(),
+            data: index,
+        });
+        self.save(dir);
+    }
+
+    pub fn kworb_artist_id(&self, artist: &str) -> Option<&str> {
+        let key = streams::artist_cache_key(artist);
+        if key.is_empty() {
+            return None;
+        }
+        self.kworb_artist_index
+            .as_ref()
+            .and_then(|c| c.data.get(&key))
+            .map(String::as_str)
+    }
+
+    pub fn cached_spotify_artist_id(&self, artist: &str) -> Option<&str> {
+        let key = streams::artist_cache_key(artist);
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(id) = self.get_artist(artist, None).and_then(|p| p.spotify_id.as_deref()) {
+            return Some(id);
+        }
+        if let Some(id) = self
+            .artist_spotify_ids
+            .get(&key)
+            .and_then(|c| c.data.as_deref())
+        {
+            return Some(id);
+        }
+        self.kworb_artist_id(artist)
+    }
+
+    /// True if this artist's Spotify stream catalog has not been fetched yet or has expired.
+    pub fn needs_artist_streams(&self, artist: &str) -> bool {
+        let key = streams::artist_cache_key(artist);
+        if key.is_empty() {
+            return false;
+        }
+        match self.artist_streams.get(&key) {
+            None => true,
+            Some(entry) => {
+                let ttl = if entry.data.is_some() {
+                    STREAMS_HIT_TTL_SECS
+                } else {
+                    STREAMS_MISS_TTL_SECS
+                };
+                now_ts().saturating_sub(entry.fetched_at) > ttl
+            }
+        }
+    }
+
+    /// True if we have already tried fetching Spotify streams for this artist (even if none existed).
+    pub fn has_attempted_artist_streams(&self, artist: &str) -> bool {
+        let key = streams::artist_cache_key(artist);
+        if key.is_empty() {
+            return true;
+        }
+        self.artist_streams.contains_key(&key)
+    }
+
+    pub fn put_artist_streams(
+        &mut self,
+        dir: &Path,
+        artist_key: String,
+        spotify_id: Option<String>,
+        catalog: Option<ArtistStreamCatalog>,
+    ) {
+        if artist_key.is_empty() {
+            return;
+        }
+        let ts = now_ts();
+        if let Some(id) = spotify_id {
+            self.artist_spotify_ids.insert(
+                artist_key.clone(),
+                Cached {
+                    fetched_at: ts,
+                    data: Some(id),
+                },
+            );
+        }
+        self.artist_streams.insert(
+            artist_key,
+            Cached {
+                fetched_at: ts,
+                data: catalog,
+            },
+        );
+        self.save(dir);
+    }
+
+    pub fn artist_total_streams(&self, artist: &str) -> Option<u64> {
+        let key = streams::artist_cache_key(artist);
+        self.artist_streams
+            .get(&key)
+            .and_then(|c| c.data.as_ref())
+            .and_then(|cat| cat.total_streams)
+    }
+
+    /// Looks up the most reliable global stream/listen count for a song:
+    /// 1. Spotify exact streams (from any credited artist's cached Kworb catalog)
+    /// 2. YouTube Music fallback (cached per-track)
+    pub fn lookup_song_streams(
+        &self,
+        title: &str,
+        artist: &str,
+        source_id: Option<&str>,
+    ) -> Option<SongStreams> {
+        // 1. Check all credited artists' Spotify catalogs (keeps highest match if collab appears on multiple).
+        let mut best_sp: Option<SongStreams> = None;
+        for ar in streams::candidate_artist_names(artist) {
+            let key = names::norm(&ar);
+            if let Some(cat) = self.artist_streams.get(&key).and_then(|c| c.data.as_ref()) {
+                if let Some(hit) = cat.lookup_track(title, artist) {
+                    if best_sp.as_ref().is_none_or(|b| hit.plays > b.plays) {
+                        best_sp = Some(hit.clone());
+                    }
+                }
+            }
+        }
+        if best_sp.is_some() {
+            return best_sp;
+        }
+
+        // 2. Fallback to cached YouTube Music count (by source_id first, then artist|title).
+        if let Some(id) = source_id.filter(|s| !s.trim().is_empty()) {
+            let k = format!("yt:{}", id.trim());
+            if let Some(hit) = self.track_streams.get(&k).and_then(|c| c.data.as_ref()) {
+                return Some(hit.clone());
+            }
+        }
+        let tk = streams::track_fallback_key(title, artist, None);
+        self.track_streams
+            .get(&tk)
+            .and_then(|c| c.data.as_ref())
+            .cloned()
+    }
+
+    pub fn needs_track_stream_fallback(
+        &self,
+        title: &str,
+        artist: &str,
+        source_id: Option<&str>,
+    ) -> bool {
+        if title.trim().is_empty() {
+            return false;
+        }
+        if self.lookup_song_streams(title, artist, source_id).is_some() {
+            return false;
+        }
+        let key = streams::track_fallback_key(title, artist, source_id);
+        match self.track_streams.get(&key) {
+            None => true,
+            Some(entry) => {
+                let ttl = if entry.data.is_some() {
+                    STREAMS_HIT_TTL_SECS
+                } else {
+                    STREAMS_MISS_TTL_SECS
+                };
+                now_ts().saturating_sub(entry.fetched_at) > ttl
+            }
+        }
+    }
+
+    pub fn put_track_streams(
+        &mut self,
+        dir: &Path,
+        key: String,
+        streams: Option<SongStreams>,
+    ) {
+        if key.is_empty() {
+            return;
+        }
+        self.track_streams.insert(
+            key,
+            Cached {
+                fetched_at: now_ts(),
+                data: streams,
+            },
+        );
+        self.save(dir);
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +601,60 @@ mod tests {
             reloaded.get_album_by_name("Yeat", "2093").unwrap().id,
             4242
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persists_stream_catalog_and_prefers_spotify_over_ytm_fallback() {
+        let dir = std::env::temp_dir().join(format!("itmp-streams-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cache = MetaCache::load(&dir);
+        let mut tracks = HashMap::new();
+        tracks.insert(
+            "moneysobig".to_string(),
+            SongStreams {
+                plays: 529_086_345,
+                daily: Some(258_977),
+                source: streams::StreamSource::Spotify,
+                fetched_at: now_ts(),
+            },
+        );
+        let cat = ArtistStreamCatalog {
+            spotify_id: "3qiHUAX7zY4Qnjx8TNUzVx".into(),
+            artist_name: "Yeat".into(),
+            total_streams: Some(10_991_086_880),
+            tracks,
+            fetched_at: now_ts(),
+        };
+        cache.put_artist_streams(&dir, "yeat".into(), Some("3qiHUAX7zY4Qnjx8TNUzVx".into()), Some(cat));
+        cache.put_track_streams(
+            &dir,
+            "yt:-eGScySZZmw".into(),
+            Some(SongStreams {
+                plays: 6_616_335,
+                daily: None,
+                source: streams::StreamSource::YouTubeMusic,
+                fetched_at: now_ts(),
+            }),
+        );
+
+        let reloaded = MetaCache::load(&dir);
+        let sp = reloaded
+            .lookup_song_streams("Monëy so big", "Yeat", Some("-eGScySZZmw"))
+            .unwrap();
+        assert_eq!(sp.source, streams::StreamSource::Spotify);
+        assert_eq!(sp.plays, 529_086_345);
+
+        let yt = reloaded
+            .lookup_song_streams("HeliMAn", "Yeat", Some("-eGScySZZmw"))
+            .unwrap();
+        assert_eq!(yt.source, streams::StreamSource::YouTubeMusic);
+        assert_eq!(yt.plays, 6_616_335);
+
+        assert_eq!(reloaded.artist_total_streams("Yeat"), Some(10_991_086_880));
 
         let _ = fs::remove_dir_all(&dir);
     }

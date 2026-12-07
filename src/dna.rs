@@ -1,0 +1,686 @@
+//! Song DNA: what a song's beginning and end look like (tempo, beat grid, intro and
+//! outro energy, key), and the planner that uses it to overlap two songs cleanly.
+//!
+//! The beat grid prefers the `.hyper.json` plan when one exists (it already has beats and
+//! downbeats); everything else comes from one ffmpeg decode, cached as `<song>.dna.json`.
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    f32::consts::PI,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+};
+
+const SR: usize = 22_050;
+const FFT_N: usize = 1024;
+const HOP: usize = 512;
+const HOP_SEC: f64 = HOP as f64 / SR as f64;
+/// A flux frame is stamped with its start, but the onset it reports sits near its centre.
+const ONSET_DELAY: f64 = FFT_N as f64 / 2.0 / SR as f64;
+const DNA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SongDna {
+    pub version: u32,
+    pub dur: f64,
+    pub bpm: Option<f64>,
+    /// Beat times in seconds.
+    pub beats: Vec<f64>,
+    /// Index into `beats` of a bar start (every 4th beat from there is a downbeat).
+    pub downbeat_offset: Option<usize>,
+    pub beat_conf: f32,
+    /// First moment the music is clearly audible.
+    pub lead_in: f64,
+    /// How long after `lead_in` it takes to reach full body level.
+    pub intro_ramp: f64,
+    /// Last moment the music is clearly audible.
+    pub music_end: f64,
+    /// Where the level falls away for good before `music_end`.
+    pub outro_start: f64,
+    /// Tonic pitch class 0..12 (C = 0) and whether it is a minor key.
+    pub key: Option<(u8, bool)>,
+}
+
+impl SongDna {
+    pub fn outro_len(&self) -> f64 {
+        (self.music_end - self.outro_start).max(0.0)
+    }
+
+    fn is_downbeat(&self, i: usize) -> bool {
+        self.downbeat_offset
+            .is_some_and(|o| i >= o && (i - o) % 4 == 0 || i < o && (o - i) % 4 == 0)
+    }
+}
+
+fn dna_path(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let stem = Path::new(filename).file_stem()?.to_str()?;
+    Some(dir.join(format!("{stem}.dna.json")))
+}
+
+/// Loads the cached DNA or analyzes the song (a few hundred ms to a few seconds).
+pub fn load_or_analyze(dir: &Path, filename: &str) -> Option<SongDna> {
+    let path = dna_path(dir, filename)?;
+    if let Some(d) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SongDna>(&raw).ok())
+        .filter(|d| d.version == DNA_VERSION)
+    {
+        return Some(d);
+    }
+    let pcm = decode(&dir.join(filename))?;
+    let mut dna = analyze(&pcm)?;
+    merge_hyper_plan(dir, filename, &mut dna);
+    if let Ok(raw) = serde_json::to_string(&dna) {
+        let _ = std::fs::write(&path, raw);
+    }
+    Some(dna)
+}
+
+fn decode(path: &Path) -> Option<Vec<f32>> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i", path.to_str()?, "-ac", "1", "-ar"])
+        .arg(SR.to_string())
+        .args(["-f", "s16le", "-"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < FFT_N * 4 {
+        return None;
+    }
+    Some(
+        out.stdout
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect(),
+    )
+}
+
+/// The hyper plan knows which beat starts a bar. Its beat times carry their own visual
+/// offset, so only the bar phase is taken, matched to our own (sample-accurate) beats.
+fn merge_hyper_plan(dir: &Path, filename: &str, dna: &mut SongDna) {
+    let Some(path) = crate::hyper::plan_path(dir, filename) else {
+        return;
+    };
+    let Some(v) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    else {
+        return;
+    };
+    let conf = v["beat_confidence"].as_f64().unwrap_or(0.0);
+    let hyper_beats: Vec<f64> = v["beats"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|b| b.as_f64()).collect())
+        .unwrap_or_default();
+    let Some(off) = v["downbeat_offset"].as_u64().map(|o| o as usize) else {
+        return;
+    };
+    let (Some(bpm), Some(&bar)) = (dna.bpm, hyper_beats.get(off)) else {
+        return;
+    };
+    if conf < 0.6 || dna.beats.len() < 16 || (v["bpm"].as_f64().unwrap_or(0.0) - bpm).abs() > bpm * 0.03 {
+        return;
+    }
+    let nearest = dna
+        .beats
+        .iter()
+        .enumerate()
+        .min_by(|x, y| (x.1 - bar).abs().total_cmp(&(y.1 - bar).abs()))
+        .map(|(i, _)| i);
+    dna.downbeat_offset = nearest.map(|i| i % 4);
+}
+
+// ---------------------------------------------------------------------------------------
+// Analysis
+
+fn fft(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let ang = -2.0 * PI / len as f32;
+        let (wr, wi) = (ang.cos(), ang.sin());
+        for start in (0..n).step_by(len) {
+            let (mut cr, mut ci) = (1.0f32, 0.0f32);
+            for k in 0..len / 2 {
+                let (a, b) = (start + k, start + k + len / 2);
+                let tr = re[b] * cr - im[b] * ci;
+                let ti = re[b] * ci + im[b] * cr;
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+                let nr = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = nr;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+pub fn analyze(pcm: &[f32]) -> Option<SongDna> {
+    if pcm.len() < FFT_N * 4 {
+        return None;
+    }
+    let dur = pcm.len() as f64 / SR as f64;
+    let frames = (pcm.len() - FFT_N) / HOP;
+    let window: Vec<f32> = (0..FFT_N)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_N - 1) as f32).cos()))
+        .collect();
+    let bin_hz = SR as f32 / FFT_N as f32;
+    // Onset flux over ~50 Hz..5 kHz; chroma from 80 Hz..2 kHz.
+    let (flux_lo, flux_hi) = ((50.0 / bin_hz) as usize, (5000.0 / bin_hz) as usize);
+    let chroma_bins: Vec<(usize, usize)> = ((80.0 / bin_hz).ceil() as usize
+        ..(2000.0 / bin_hz) as usize)
+        .map(|b| {
+            let hz = b as f32 * bin_hz;
+            let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+            (b, (midi.round() as i32).rem_euclid(12) as usize)
+        })
+        .collect();
+
+    let mut env = Vec::with_capacity(frames);
+    let mut flux = Vec::with_capacity(frames);
+    let mut chroma = [0.0f64; 12];
+    let mut prev = vec![0.0f32; FFT_N / 2];
+    let (mut re, mut im) = (vec![0.0f32; FFT_N], vec![0.0f32; FFT_N]);
+    for f in 0..frames {
+        let seg = &pcm[f * HOP..f * HOP + FFT_N];
+        let rms = (seg.iter().map(|s| s * s).sum::<f32>() / FFT_N as f32).sqrt();
+        env.push(rms);
+        for i in 0..FFT_N {
+            re[i] = seg[i] * window[i];
+            im[i] = 0.0;
+        }
+        fft(&mut re, &mut im);
+        let mag: Vec<f32> = (0..FFT_N / 2)
+            .map(|b| (1.0 + 20.0 * (re[b] * re[b] + im[b] * im[b]).sqrt()).ln())
+            .collect();
+        let mut fl = 0.0f32;
+        for b in flux_lo..flux_hi.min(FFT_N / 2) {
+            fl += (mag[b] - prev[b]).max(0.0);
+        }
+        flux.push(fl);
+        if rms > 0.01 {
+            for &(b, pc) in &chroma_bins {
+                chroma[pc] += mag[b] as f64;
+            }
+        }
+        prev = mag;
+    }
+
+    // --- Envelope: intro and outro --------------------------------------------------
+    let smooth = smooth_env(&env, 10);
+    let mut sorted: Vec<f32> = smooth.iter().copied().filter(|v| *v > 1e-4).collect();
+    if sorted.len() < 50 {
+        return None;
+    }
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let body = sorted[sorted.len() * 3 / 4];
+    let at = |i: usize| i as f64 * HOP_SEC;
+    let audible = body * 0.10;
+    let first = smooth.iter().position(|v| *v >= audible).unwrap_or(0);
+    let last = smooth.iter().rposition(|v| *v >= audible).unwrap_or(frames - 1);
+    let full_in = smooth[first..]
+        .iter()
+        .position(|v| *v >= body * 0.55)
+        .map_or(first, |p| first + p);
+    let full_out = smooth[..=last]
+        .iter()
+        .rposition(|v| *v >= body * 0.60)
+        .unwrap_or(last);
+    let lead_in = at(first);
+    let music_end = (at(last) + 0.25).min(dur);
+
+    // --- Tempo and beat grid --------------------------------------------------------
+    let (bpm, beats, conf) = beat_grid(&flux, first, last);
+
+    Some(SongDna {
+        version: DNA_VERSION,
+        dur,
+        bpm,
+        beats,
+        downbeat_offset: None,
+        beat_conf: conf,
+        lead_in,
+        intro_ramp: (at(full_in) - lead_in).max(0.0),
+        music_end,
+        outro_start: at(full_out).min(music_end),
+        key: detect_key(&chroma),
+    })
+}
+
+fn smooth_env(env: &[f32], half: usize) -> Vec<f32> {
+    let n = env.len();
+    let mut pre = vec![0.0f64; n + 1];
+    for i in 0..n {
+        pre[i + 1] = pre[i] + env[i] as f64;
+    }
+    (0..n)
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(half), (i + half + 1).min(n));
+            ((pre[b] - pre[a]) / (b - a) as f64) as f32
+        })
+        .collect()
+}
+
+/// Returns (bpm, beat times, confidence 0..1).
+fn beat_grid(flux: &[f32], first: usize, last: usize) -> (Option<f64>, Vec<f64>, f32) {
+    if last <= first + 400 {
+        return (None, Vec::new(), 0.0);
+    }
+    let seg = &flux[first..=last.min(flux.len() - 1)];
+    let mean = seg.iter().sum::<f32>() / seg.len() as f32;
+    let f: Vec<f32> = seg.iter().map(|v| (v - mean * 1.1).max(0.0)).collect();
+    let at = |t: f64| -> f32 {
+        // Linear interpolation of flux at a fractional frame.
+        let i = t.floor();
+        if i < 0.0 || i as usize + 1 >= f.len() {
+            return 0.0;
+        }
+        let fr = (t - i) as f32;
+        f[i as usize] * (1.0 - fr) + f[i as usize + 1] * fr
+    };
+    // Comb score of a tempo (period in frames) at its best phase.
+    let comb = |period: f64| -> (f32, f64) {
+        let mut best = (0.0f32, 0.0f64);
+        let steps = (period * 6.0).ceil() as usize;
+        for s in 0..steps {
+            let phase = period * s as f64 / steps as f64;
+            let mut sum = 0.0f32;
+            let mut k = 0.0;
+            while phase + k * period < f.len() as f64 - 1.0 {
+                sum += at(phase + k * period);
+                k += 1.0;
+            }
+            let score = sum / k.max(1.0) as f32;
+            if score > best.0 {
+                best = (score, phase);
+            }
+        }
+        best
+    };
+    let mut best = (0.0f32, 0.0f64, 0.0f64);
+    let mut sum_scores = 0.0f32;
+    let mut count = 0;
+    let mut bpm = 68.0;
+    while bpm <= 180.0 {
+        let period = 60.0 / bpm / HOP_SEC;
+        let (s, p) = comb(period);
+        // Mild prior toward common tempos so half/double ties resolve sensibly.
+        let s = s * (1.0 - (((bpm - 120.0) / 120.0) as f32).powi(2) * 0.1);
+        sum_scores += s;
+        count += 1;
+        if s > best.0 {
+            best = (s, bpm, p);
+        }
+        bpm += 1.0;
+    }
+    if best.0 <= 1e-4 {
+        return (None, Vec::new(), 0.0);
+    }
+    // Refine around the winner on a fine grid.
+    let mut fine = (0.0f32, best.1, best.2);
+    let mut b = best.1 - 1.0;
+    while b <= best.1 + 1.0 {
+        let (s, p) = comb(60.0 / b / HOP_SEC);
+        if s > fine.0 {
+            fine = (s, b, p);
+        }
+        b += 0.02;
+    }
+    let avg = sum_scores / count.max(1) as f32;
+    let conf = ((fine.0 / avg.max(1e-6) - 1.0) / 1.5).clamp(0.0, 1.0);
+    let period = 60.0 / fine.1 / HOP_SEC;
+    let mut grid = Vec::new();
+    let mut k = 0.0;
+    while fine.2 + k * period < f.len() as f64 {
+        grid.push(fine.2 + k * period);
+        k += 1.0;
+    }
+    // Follow slow tempo drift: re-fit each block of 8 beats around the global grid, so the
+    // beat times stay accurate at the very end of the song, where the crossfade happens.
+    let mut beats = Vec::with_capacity(grid.len());
+    for block in grid.chunks(8) {
+        let mut best_shift = (f32::MIN, 0.0f64);
+        let mut shift = -period * 0.3;
+        while shift <= period * 0.3 {
+            let score: f32 = block.iter().map(|t| at(t + shift)).sum();
+            // Prefer small corrections when scores tie.
+            let score = score - (shift.abs() / period) as f32 * 0.02 * block.len() as f32 * mean;
+            if score > best_shift.0 {
+                best_shift = (score, shift);
+            }
+            shift += 0.1;
+        }
+        for t in block {
+            beats.push((first as f64 + t + best_shift.1) * HOP_SEC + ONSET_DELAY);
+        }
+    }
+    (Some(fine.1), beats, conf)
+}
+
+fn detect_key(chroma: &[f64; 12]) -> Option<(u8, bool)> {
+    const MAJOR: [f64; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+    const MINOR: [f64; 12] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+    let total: f64 = chroma.iter().sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let corr = |profile: &[f64; 12], tonic: usize| -> f64 {
+        let xs: Vec<f64> = (0..12).map(|i| chroma[(i + tonic) % 12]).collect();
+        let (mx, my) = (xs.iter().sum::<f64>() / 12.0, profile.iter().sum::<f64>() / 12.0);
+        let (mut num, mut dx, mut dy) = (0.0, 0.0, 0.0);
+        for i in 0..12 {
+            num += (xs[i] - mx) * (profile[i] - my);
+            dx += (xs[i] - mx).powi(2);
+            dy += (profile[i] - my).powi(2);
+        }
+        num / (dx * dy).sqrt().max(1e-12)
+    };
+    let mut best = (f64::MIN, 0u8, false);
+    for t in 0..12 {
+        for (minor, prof) in [(false, &MAJOR), (true, &MINOR)] {
+            let c = corr(prof, t);
+            if c > best.0 {
+                best = (c, t as u8, minor);
+            }
+        }
+    }
+    (best.0 > 0.25).then_some((best.1, best.2))
+}
+
+/// 1.0 = same key / relative / neighbouring on the circle of fifths, 0.0 = clash.
+pub fn key_compat(a: Option<(u8, bool)>, b: Option<(u8, bool)>) -> f32 {
+    let (Some((ta, ma)), Some((tb, mb))) = (a, b) else {
+        return 0.6; // unknown: assume it is fine
+    };
+    // Put both on the major wheel (a minor key shares notes with the major 3 semitones up).
+    let ra = if ma { (ta + 3) % 12 } else { ta } as i32;
+    let rb = if mb { (tb + 3) % 12 } else { tb } as i32;
+    let d = (ra - rb).rem_euclid(12);
+    match d {
+        0 => 1.0,
+        5 | 7 => 0.85,
+        2 | 10 => 0.45,
+        _ => 0.15,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Store: DNA analyzed on background threads, shared with the UI thread.
+
+#[derive(Clone, Default)]
+pub struct Store {
+    done: Arc<Mutex<HashMap<String, Option<Arc<SongDna>>>>>,
+    busy: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Store {
+    /// The song's DNA once it has been analyzed; starts the analysis the first time.
+    pub fn get(&self, dir: &Path, filename: &str) -> Option<Arc<SongDna>> {
+        if let Some(found) = self.done.lock().ok()?.get(filename) {
+            return found.clone();
+        }
+        let mut busy = self.busy.lock().ok()?;
+        if busy.len() < 2 && busy.insert(filename.to_string()) {
+            let (store, dir, name) = (self.clone(), dir.to_path_buf(), filename.to_string());
+            thread::spawn(move || {
+                let dna = load_or_analyze(&dir, &name).map(Arc::new);
+                if let Ok(mut d) = store.done.lock() {
+                    d.insert(name.clone(), dna);
+                }
+                if let Ok(mut b) = store.busy.lock() {
+                    b.remove(&name);
+                }
+            });
+        }
+        None
+    }
+
+    /// True when the song was analyzed (or failed to be); false while still working.
+    pub fn settled(&self, filename: &str) -> bool {
+        self.done.lock().is_ok_and(|d| d.contains_key(filename))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Planner
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transition {
+    /// Position in the outgoing song (media seconds) where the incoming one starts.
+    pub fire_at: f64,
+    /// Length of the overlap in media seconds.
+    pub overlap: f64,
+    /// Where in the incoming song to start.
+    pub b_start: f64,
+    /// Beatmatch: (outgoing BPM, incoming BPM folded next to it). Both songs are time-stretched
+    /// onto a shared tempo that glides from the first to the second over the overlap.
+    pub tempo: Option<(f64, f64)>,
+    /// Swap the bass between the songs (incoming bass held back, then handed over).
+    pub bass_swap: bool,
+    pub note: String,
+}
+
+/// `secs` is the user's crossfade length (like Spotify's slider); `smart` lets the songs'
+/// DNA shorten it, snap it to the beat and skip silent intros.
+/// `beatmatch` additionally lets it change the songs' tempo (up to ~10 %) so they lock together.
+pub fn plan(
+    a_dur: f64,
+    a: Option<&SongDna>,
+    b: Option<&SongDna>,
+    secs: f64,
+    smart: bool,
+    beatmatch: bool,
+) -> Transition {
+    let plain = |note: &str| {
+        let l = secs.min(a_dur / 3.0).max(0.5);
+        Transition {
+            fire_at: (a_dur - l).max(0.0),
+            overlap: l,
+            b_start: 0.0,
+            tempo: None,
+            bass_swap: false,
+            note: note.into(),
+        }
+    };
+    let (true, Some(a), Some(b)) = (smart, a, b) else {
+        return plain("plain");
+    };
+    let end_a = a.music_end.min(a_dur).max(a_dur * 0.5);
+    let mut l = secs.min(end_a / 3.0);
+    let mut why = Vec::new();
+
+    // Tempo: fold half/double time, then see how close the songs are.
+    let tempo = match (a.bpm, b.bpm) {
+        (Some(x), Some(y)) if a.beat_conf >= 0.25 && b.beat_conf >= 0.25 => {
+            let mut r = y / x;
+            while r > 1.41 {
+                r /= 2.0;
+            }
+            while r < 0.707 {
+                r *= 2.0;
+            }
+            Some(r)
+        }
+        _ => None,
+    };
+    let diff = tempo.map(|r| (r - 1.0).abs());
+    let matched = diff.is_some_and(|d| d <= if beatmatch { 0.10 } else { 0.06 });
+    let mut tempo_sync = None;
+    let mut bass_swap = false;
+    let kc = key_compat(a.key, b.key);
+    if !matched {
+        l = l.min(if diff.is_some() { 4.0 } else { 5.0 });
+        why.push("tempos differ: short mix");
+    }
+    if kc < 0.3 {
+        l = l.min(4.0);
+        why.push("keys clash: short mix");
+    }
+    // Two full-level songs on top of each other only work when they lock together.
+    if !(matched && kc >= 0.45) && b.intro_ramp < 0.5 && a.outro_len() < 0.5 {
+        l = l.min(3.0);
+        why.push("hard in, hard out");
+    }
+    l = l.max(1.0).min(secs.max(1.0));
+
+    let mut fire = end_a - l;
+    let mut b_start = (b.lead_in - 0.05).max(0.0);
+    if matched && !a.beats.is_empty() && !b.beats.is_empty() {
+        // Land the incoming song's first beat on one of the outgoing song's beats.
+        let beat_a = a.bpm.map_or(0.5, |x| 60.0 / x);
+        let near = |beats: &[f64], t: f64| -> usize {
+            beats
+                .iter()
+                .enumerate()
+                .min_by(|x, y| (x.1 - t).abs().total_cmp(&(y.1 - t).abs()))
+                .map_or(0, |(i, _)| i)
+        };
+        let mut ia = near(&a.beats, fire);
+        // Prefer a bar line within one bar of the target.
+        if let Some(k) = (0..4).filter_map(|d| ia.checked_sub(d)).find(|&i| a.is_downbeat(i)) {
+            if a.beats[ia] - a.beats[k] < beat_a * 3.5 {
+                ia = k;
+            }
+        }
+        let first_b = b.beats.iter().position(|t| *t >= b.lead_in - 0.1).unwrap_or(0);
+        let ib = (first_b..(first_b + 8).min(b.beats.len()))
+            .find(|&i| b.is_downbeat(i))
+            .unwrap_or(first_b);
+        if a.beats[ia] > l * 0.5 && ib < b.beats.len() {
+            fire = a.beats[ia];
+            b_start = b.beats[ib];
+            // Two grids that are not exactly the same tempo drift apart; keep the overlap
+            // short enough that the drift stays under ~50 ms.
+            let d = diff.unwrap_or(0.0);
+            if beatmatch {
+                // Both songs run at one tempo that glides from A's to B's, so they stay locked.
+                bass_swap = true;
+                if let (Some(x), Some(r)) = (a.bpm, tempo) {
+                    if d > 0.004 {
+                        tempo_sync = Some((x, x * r));
+                        why.push("tempo-synced");
+                    }
+                }
+            } else if d > 0.001 {
+                l = l.min((0.05 / d).max(2.0));
+            }
+            why.push("beat-matched");
+        }
+    }
+    // The fade has to fit before the song ends.
+    let overlap = l.min((a_dur - fire).max(0.5));
+    Transition {
+        fire_at: fire.max(0.0),
+        overlap,
+        b_start,
+        tempo: tempo_sync,
+        bass_swap,
+        note: why.join(", "),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A click track at `bpm` with a silent head and a fading tail.
+    fn clicks(bpm: f64, secs: f64, silent_head: f64, fade_tail: f64) -> Vec<f32> {
+        let n = (secs * SR as f64) as usize;
+        let mut v = vec![0.0f32; n];
+        let period = 60.0 / bpm;
+        let mut t = silent_head;
+        while t < secs {
+            let s = (t * SR as f64) as usize;
+            for i in 0..2000.min(n.saturating_sub(s)) {
+                let env = (-(i as f32) / 300.0).exp();
+                v[s + i] += env * (2.0 * PI * 90.0 * i as f32 / SR as f32).sin() * 0.8
+                    + env * (2.0 * PI * 1800.0 * i as f32 / SR as f32).sin() * 0.2;
+            }
+            t += period;
+        }
+        for (i, s) in v.iter_mut().enumerate() {
+            let tt = i as f64 / SR as f64;
+            let tail = ((secs - tt) / fade_tail).clamp(0.0, 1.0) as f32;
+            *s *= tail;
+        }
+        v
+    }
+
+    #[test]
+    fn finds_tempo_phase_and_silence() {
+        let dna = analyze(&clicks(124.0, 60.0, 3.0, 8.0)).unwrap();
+        let bpm = dna.bpm.unwrap();
+        assert!((bpm - 124.0).abs() < 1.0, "bpm {bpm}");
+        assert!((dna.lead_in - 3.0).abs() < 0.3, "lead_in {}", dna.lead_in);
+        assert!(dna.outro_len() > 3.0, "outro {}", dna.outro_len());
+        // Every detected beat sits on the click grid (3.0 + k * period).
+        let period = 60.0 / 124.0;
+        let n = dna.beats.len();
+        for t in dna.beats.iter().skip(4).take(20).chain(dna.beats[n - 12..n - 4].iter()) {
+            let off = ((t - 3.0) / period).rem_euclid(1.0);
+            let off = off.min(1.0 - off) * period;
+            assert!(off < 0.02, "beat {t} is {off}s off the grid");
+        }
+    }
+
+    #[test]
+    fn plan_lines_up_beats() {
+        let a = analyze(&clicks(120.0, 60.0, 0.0, 6.0)).unwrap();
+        let b = analyze(&clicks(121.0, 60.0, 2.0, 6.0)).unwrap();
+        let t = plan(60.0, Some(&a), Some(&b), 8.0, true, false);
+        assert!(t.note.contains("beat-matched"), "{t:?}");
+        // fire is on A's grid; b_start on B's grid
+        let off_a = (t.fire_at / 0.5).rem_euclid(1.0);
+        assert!(off_a.min(1.0 - off_a) * 0.5 < 0.05, "{t:?}");
+        assert!(((t.b_start - 2.0) / (60.0 / 121.0)).rem_euclid(1.0) < 0.1
+            || ((t.b_start - 2.0) / (60.0 / 121.0)).rem_euclid(1.0) > 0.9, "{t:?}");
+        assert!(t.overlap <= 6.01, "{t:?}"); // 0.8% apart: drift limits the overlap
+    }
+
+    #[test]
+    fn close_tempos_are_synced_not_drift_limited() {
+        let a = analyze(&clicks(120.0, 60.0, 0.0, 6.0)).unwrap();
+        let b = analyze(&clicks(128.0, 60.0, 2.0, 6.0)).unwrap();
+        let t = plan(60.0, Some(&a), Some(&b), 8.0, true, true);
+        let (x, y) = t.tempo.expect("tempo sync");
+        assert!((x - 120.0).abs() < 1.5 && (y - 128.0).abs() < 2.0, "{t:?}");
+        assert!(t.bass_swap && t.overlap > 6.0, "{t:?}");
+        // without beatmatch the same pair is a short mix
+        let t = plan(60.0, Some(&a), Some(&b), 8.0, true, false);
+        assert!(t.tempo.is_none() && t.overlap <= 4.01, "{t:?}");
+    }
+
+    #[test]
+    fn mismatched_tempos_mix_short() {
+        let a = analyze(&clicks(100.0, 60.0, 0.0, 1.0)).unwrap();
+        let b = analyze(&clicks(150.0, 60.0, 0.0, 1.0)).unwrap();
+        let t = plan(60.0, Some(&a), Some(&b), 10.0, true, true);
+        assert!(t.overlap <= 4.01, "{t:?}");
+    }
+
+    #[test]
+    fn plain_mode_is_a_straight_overlap() {
+        let t = plan(200.0, None, None, 6.0, true, true);
+        assert_eq!((t.fire_at, t.overlap, t.b_start), (194.0, 6.0, 0.0));
+    }
+}
