@@ -1,74 +1,52 @@
-# itmp — In-Terminal Music Player
+# itmp
 
-A fast Spotify-style music player written in Rust. `itmp` now opens a GPU-rendered desktop window built with [GPUI](https://gpui.rs) (Zed's UI framework); the original terminal UI is still available with `itmp --tui`.
+A fast music player written in Rust, with word-by-word synced lyrics, album art, Spotify import, an EQ and visualizer, and a 3D lyric "Cinema" mode.
 
-## Desktop app (GPUI)
+`itmp` opens a GPU-rendered desktop window built with [GPUI](https://gpui.rs) (Zed's UI framework). If you'd rather stay in the terminal, the same player also runs as a full terminal UI with `itmp --tui`.
 
-Run `itmp` to open the window. It's an Apple Music–style layout over the same engine (library, mpv playback, downloads, synced lyrics, stats and scrobbling):
+> The name comes from its first version, an **I**n-**T**erminal **M**usic **P**layer. It's a desktop app first now, and the terminal UI is still there if you want it.
 
-- **Smooth scrolling everywhere**: the song list, queue and lyrics glide to their target instead of jumping a wheel notch at a time, and only the rows on screen are drawn, so long libraries stay fluid.
-- **Top bar**: shuffle / previous / play / next / repeat, a now-playing "LCD" with artwork, title, a seek bar you can click or drag and time remaining, plus volume, Lyrics and Playing Next toggles.
-- **Songs, Loved Songs and playlists** in the sidebar, with search at the top (song names, artists, Spotify links or local paths). Double-click a row to play it; hover a row to queue it next (`+`) or love it.
-- **Lyrics panel**: big bold lines tinted with the album's color, filled in word by word, gliding to the current line. Click any line to jump there.
-- **Full-screen Now Playing**: click the artwork for a large cover, controls and lyrics over a blurred backdrop of the album art.
-- **Animations**: views and panels fade and slide in, the playing song shows bouncing bars, and status messages float up as toasts.
+## Features
 
-| Shortcut | Action |
-| --- | --- |
-| `Space` | Play / pause |
-| `←` / `→` | Seek 5 s |
-| `Ctrl+←` / `Ctrl+→` | Previous / next song |
-| `Ctrl+↑` / `Ctrl+↓` | Volume |
-| `Ctrl+F` | Search |
-| `Ctrl+L` / `Ctrl+U` | Lyrics / Playing Next panel |
-| `Ctrl+Shift+F` | Full-screen Now Playing |
-| `Esc` | Close full screen / leave the search field |
-
-(Use `Cmd` instead of `Ctrl` on macOS.) Artist and album pages, Stats, Settings, the EQ/visualizer and Cinema haven't been ported to the window yet. They're all still in `itmp --tui`.
-
-## Features (terminal UI)
-
-- **Spotify-Style Top Bar**: `[ itmp ]` home button, always-visible Search bar + `[ Search ]` button, and `[ Settings ]` button right at the top.
-- **Visual In-App Search**: Search songs and artists with `4x2` truecolor thumbnails next to every result, `[CACHED]` indicators, and clickable artist names.
-- **Spotify Artist Profiles & Liked Artists**: Click any artist name (in Library, Search, Now Playing, or press `A`) to load their profile, avatar, and Top Tracks from Spotify; like/follow artists (`f`) to pin them under `Artists` in your Library sidebar.
-- **Settings Menu (`,`)**: Manage your LRU audio cache (gauge, `-100 MB` / `+100 MB` limit adjuster, manual prune) and link Spotify playlists/albums, CSV/JSON exports, or OAuth PKCE login in one place.
-- **Live Word-by-Word Synced Lyrics**:
-  - Optional word-accurate sync (`itmp setup-sync`): a local Whisper model force-aligns the lyrics to the audio (about 15 s per song on CPU, cached as `.words.json`). Press `S` to re-fetch and re-sync.
-  - Without it, an audio-envelope estimate (via `ffmpeg`) is used.
-  - The characters just ahead of the one being sung glow softly, so you can read into the line.
-  - **Parallel same-line adlibs**: Parenthesized adlibs `( ... )` animate on their own timeline simultaneously alongside main vocals on the same line.
-  - Live per-track sync nudge (`[` / `]` / `\`) saved automatically.
-- **Speed & Pitch**: Slow songs down or speed them up from the player bar or keyboard (`0.50x`-`2.00x`, up to an octave either way). Linked by default, so changing one automatically sets the other, like a record player (`pitch = 12 * log2(speed)` semitones); unlink to change them independently. The setting is saved, and lyrics and the censor filter stay in sync. Needs mpv 0.40 or newer.
-- **Album Art in Terminal**: Real pixels in terminals with sixel or kitty graphics (foot, kitty, ghostty, wezterm); 2x3 sextant block characters elsewhere (Alacritty, tmux). `ITMP_GRAPHICS=blocks` forces the latter.
-- **Censor Filter**: Toggle in Settings (`x`). Stars out explicit words on screen and briefly softens them in the audio using the synced lyric timings: a quick crossfade into a **Vocal dip** (the voice ducks, the beat stays) or **Underwater** sound, switchable in Settings (`v`). It deliberately covers little, so the end of a long word can slip through; songs without lyrics play unfiltered and are marked. Add your own words, one per line, in `~/.config/itmp/censor.txt`.
-- **Mouse & Keyboard Controls**: Clickable Play/Pause, Prev, Next, Shuffle, Repeat, Like, Artist, Lyrics toggle, Volume `[-]`/`[+]`, and click-to-seek progress bar with elapsed, total, and `-MM:SS left` countdown.
-- **10-Band Graphic Equalizer & Live Visualizer (`V` / `E`)**:
-  - 10 octave bands (`31 Hz`–`16 kHz`, `-12 dB` to `+12 dB`) applied live in `mpv` with automatic headroom attenuation and 9 built-in presets (`Flat`, `Bass Boost`, `808 / Sub`, `Hip-Hop`, `Vocal`, `Electronic`, `Rock`, `Late Night`, `Treble`). Click, drag, or scroll any slider.
-  - Real audio-reactive 60 fps visualizer (background `ffmpeg` PCM decode + pure-Rust 512-pt FFT) with 4 styles (`v` to cycle): **Bars**, **Mirror**, **Wave**, and **Pulse**. Shown live above synced lyrics while playing and full-size in the EQ & Viz view.
-- **Instant Metadata & Thumbnail Cache**: Visited artist profiles, albums, Spotify collections, Genius annotations, recent searches, and cover art are cached persistently on disk (`R` to force-refresh).
-- **Cross-Platform (Linux, macOS & Windows)**: Native Windows named-pipe IPC for `mpv`, Windows Job Object cleanup, `BCryptGenRandom` PKCE, and prebuilt Windows `.exe` releases.
-- **Themed UI**: Follows the active Omarchy theme live, with a built-in fallback palette. No emojis or heavy GUI frameworks.
+- **Apple Music-style layout**: Songs, Loved Songs, playlists, artists and albums in the sidebar, with search at the top (song names, artists, Spotify links or local paths). Smooth scrolling everywhere, and only the rows on screen are drawn, so long libraries stay fluid.
+- **Now playing**: shuffle / previous / play / next / repeat, a now-playing "LCD" with artwork, a seek bar you can click or drag, volume, and a full-screen Now Playing view over a blurred backdrop of the album art.
+- **Word-by-word synced lyrics**:
+  - Big bold lines tinted with the album's color, filled in letter by letter and gliding to the current line. Click any line to jump there.
+  - Optional word-accurate sync (`itmp setup-sync`): a local Whisper model force-aligns the lyrics to the audio (about 15 s per song on CPU, cached as `.words.json`). Without it, an audio-envelope estimate (via `ffmpeg`) is used.
+  - Parenthesized adlibs `( ... )` animate on their own timeline alongside the main vocals.
+  - Per-track sync nudge (`[` / `]` / `\`), saved automatically.
+  - Genius annotations: ask what a lyric means with `?`.
+- **Cinema mode**: a 3D, audio-reactive lyric video for whatever's playing, with an auto-director camera, 3D props, moods, particles and bass-driven camera shake. `itmp hyper-analyze` pre-analyzes songs for lyric-driven scenes.
+- **Spotify, YouTube Music & SoundCloud**: search and download songs, open Spotify artist profiles and top tracks, like artists, and import Spotify playlists/albums, CSV/JSON exports or local folders. Optional OAuth PKCE login.
+- **10-band EQ & visualizer**: 10 octave bands (`31 Hz` to `16 kHz`, `-12` to `+12 dB`) applied live in `mpv`, 9 presets, and a 60 fps audio-reactive visualizer (Bars, Mirror, Wave, Pulse).
+- **Speed & pitch**: `0.50x` to `2.00x`, up to an octave either way. Linked by default like a record player, or unlinked to change them separately. Lyrics stay in sync. Needs mpv 0.40 or newer.
+- **AI 5.1 surround** (optional): `itmp setup-surround` installs a Demucs-based upmixer that turns songs into Dolby Digital 5.1 AC-3 mixes.
+- **Queue, stats & scrobbling**: a Playing Next queue with history, listening stats (minutes, top artists, tracks, albums, streaks), and automatic Last.fm / ListenBrainz scrobbling.
+- **Censor filter**: stars out explicit words on screen and briefly softens them in the audio using the synced lyric timings, with a **Vocal dip** or **Underwater** sound. Add your own words, one per line, in `~/.config/itmp/censor.txt`.
+- **Offline cache**: songs, cover art, lyrics and metadata are cached on disk with a 500 MB LRU limit by default. Loved songs are never evicted.
+- **Themes**: follows the active Omarchy theme live, or pick a built-in preset in Settings.
+- **Cross-platform**: Linux, macOS and Windows, with prebuilt Windows `.exe` releases.
 
 ## Requirements
 
-- Rust toolchain (`cargo`) to build (or grab a prebuilt binary from [Releases](https://github.com/willssOne/itmp/releases))
-- Runtime CLI tools:
-  - [`mpv`](https://mpv.io/) 0.40+ (audio playback via Unix IPC socket / Windows named pipe)
+- Rust toolchain (`cargo`) to build, or grab a prebuilt binary from [Releases](https://github.com/willssOne/itmp/releases)
+- Runtime tools:
+  - [`mpv`](https://mpv.io/) 0.40+ (playback)
   - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (song search & download)
-  - [`ffmpeg`](https://ffmpeg.org/) (vocal-band envelope extraction & FFT visualizer)
-  - `curl` (LRCLIB lyrics, cover art, Spotify API — built into Windows 10/11)
+  - [`ffmpeg`](https://ffmpeg.org/) (lyric envelope extraction & visualizer)
+  - `curl` (lyrics, cover art, Spotify API; built into Windows 10/11)
 
 ## Install
 
 ### Windows (prebuilt `.exe`)
 
-1. Download `itmp-windows-x86_64.exe` from the [latest GitHub Release](https://github.com/willssOne/itmp/releases/latest) (rename to `itmp.exe` and place anywhere on your `PATH`).
-2. Install runtime dependencies (e.g. with Chocolatey or WinGet):
+1. Download `itmp-windows-x86_64.exe` from the [latest release](https://github.com/willssOne/itmp/releases/latest), rename it to `itmp.exe` and put it anywhere on your `PATH`.
+2. Install the runtime tools (with Chocolatey or WinGet):
    ```powershell
    choco install mpv yt-dlp ffmpeg -y
    # or: winget install shinchiro.mpv yt-dlp.yt-dlp Gyan.FFmpeg
    ```
-3. Restart your terminal (Windows Terminal or WezTerm recommended) and run `itmp`.
+3. Run `itmp`.
 
 ### From source (Linux / macOS / Windows)
 
@@ -87,21 +65,82 @@ cargo install --path .
 
 ## Usage
 
-### Maintenance
-
 ```bash
-itmp setup-sync   # install word-level lyric sync (venv in ~/.local/share/itmp-align)
-itmp sync         # sync every downloaded song now
-itmp repair       # restore lost or mangled song names (also runs at startup)
+itmp          # open the desktop app
+itmp --tui    # or run it in the terminal instead
 ```
 
-### Launch TUI
+### App shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Space` | Play / pause |
+| `←` / `→` | Seek 5 s (`Shift` for longer) |
+| `Ctrl+←` / `Ctrl+→` | Previous / next song |
+| `Ctrl+↑` / `Ctrl+↓` | Volume |
+| `Ctrl+K` / `Ctrl+P` | Command palette |
+| `Ctrl+F` | Search |
+| `Ctrl+L` / `Ctrl+U` | Lyrics / Playing Next panel |
+| `Ctrl+Shift+F` | Full-screen Now Playing |
+| `Ctrl+Shift+C` | Cinema |
+| `Ctrl+E` | EQ & visualizer |
+| `Ctrl+I` | Listening stats |
+| `Ctrl+,` | Settings |
+| `Ctrl+J` | Downloads |
+| `Ctrl+N` / `Ctrl+O` | New playlist / import music |
+| `l` / `m` / `z` / `r` | Love song / mute / shuffle / cycle repeat |
+| `q` / `w` | Queue selected / play selected next |
+| `a` / `j` | Go to artist / jump to playing song |
+| `[` / `]` / `\` | Nudge lyric sync earlier / later / reset |
+| `?` | Explain the current lyric (Genius) |
+| `F1` | Help |
+| `Esc` | Close full screen, a popover or the search field |
+
+Use `Cmd` instead of `Ctrl` on macOS. `F1` lists every shortcut.
+
+### Command line
 
 ```bash
-itmp
+itmp add <query or URL>              # Download song + cover art + synced .lrc
+itmp import <spotify|yt|path|csv>    # Import Spotify URL, YouTube, CSV/JSON, or local folder
+itmp spotify login <client-id>       # OAuth 2.0 PKCE login (Redirect URI: http://127.0.0.1:8888/callback)
+itmp spotify status|logout           # Check or remove Spotify login
+itmp lastfm login <key> <secret>     # Connect Last.fm for automatic scrobbling
+itmp lastfm status|logout            # Check or disconnect Last.fm
+itmp listenbrainz login <token>      # Connect ListenBrainz
+itmp listenbrainz status|logout      # Check or disconnect ListenBrainz
+itmp list                            # List cached tracks, lyrics, covers & playlists
+itmp stats [today|7d|30d|all]        # Listening minutes, top artists, tracks & history
+itmp prune                           # Prune cache to <= ITMP_CACHE_MB
+itmp hyper-analyze <song | all>      # Pre-analyze songs for Cinema
 ```
 
-### Keybindings
+Maintenance and optional extras:
+
+```bash
+itmp setup-sync       # install word-level lyric sync (venv in ~/.local/share/itmp-align)
+itmp sync             # sync every downloaded song now
+itmp setup-surround   # install the AI 5.1 surround upmixer
+itmp surround [file]  # encode a file, or every cached song, to 5.1 AC-3
+itmp repair           # restore lost or mangled song names (also runs at startup)
+```
+
+### Configuration
+
+- Cache directory: `$ITMP_CACHE_DIR` or `$XDG_DATA_HOME/itmp` (default `~/.local/share/itmp`)
+- Cache size limit: `ITMP_CACHE_MB` (default `500`)
+- Spotify session & saved links: `$XDG_CONFIG_HOME/itmp/spotify.json` (default `~/.config/itmp/spotify.json`, `0600`)
+
+## Terminal UI (optional)
+
+`itmp --tui` runs the same player in your terminal, sharing the same library, cache and settings as the app.
+
+- Album art as real pixels in terminals with sixel or kitty graphics (foot, kitty, ghostty, wezterm), and 2x3 sextant block characters elsewhere (Alacritty, tmux). `ITMP_GRAPHICS=blocks` forces the latter.
+- Mouse support: clickable controls, artist names and a click-to-seek progress bar.
+- Windows Terminal or WezTerm recommended on Windows.
+
+<details>
+<summary>Terminal keybindings</summary>
 
 | Key | Action |
 |---|---|
@@ -116,14 +155,14 @@ itmp
 | `0` | Reset speed and pitch |
 | `z` | Toggle Shuffle |
 | `r` | Cycle Repeat (`off` / `all` / `one`) |
-| `l` | Like / Pin track (protects from 500 MB LRU eviction) |
+| `l` | Like / Pin track (protects from LRU eviction) |
 | `/` or `s` | Focus top Search bar |
 | `A` or Click Artist | Open Spotify Artist Profile (avatar + top tracks) |
-| `f` | Like / Follow artist (on Artist Profile -> pins to Library sidebar) |
-| `,` | Open Settings (Cache gauge/limit + Spotify playlist linking & OAuth) |
+| `f` | Like / Follow artist (on Artist Profile, pins to Library sidebar) |
+| `,` | Open Settings |
 | `i` | Import Spotify URL, YouTube URL, CSV/JSON export, or local files/folder |
 | `L` | Toggle live synced lyrics pane |
-| `I` | Open Listening Stats & History (minutes, top artists, tracks, albums, streaks) |
+| `I` | Open Listening Stats & History |
 | `V` / `E` | Open / toggle Visualizer & 10-band Equalizer view |
 | `v` | Cycle visualizer style (`Bars` / `Mirror` / `Wave` / `Pulse`) |
 | `R` | Force-refresh cached Artist, Album, Search, or Spotify page |
@@ -135,29 +174,7 @@ itmp
 | `Tab` | Switch focus between Library sidebar and main pane |
 | `q` | Quit |
 
-### CLI Commands
-
-```bash
-itmp                                 # Launch TUI
-itmp add <query or URL>              # Download song + cover art + synced .lrc
-itmp import <spotify|yt|path|csv>    # Import Spotify URL, YouTube, CSV/JSON, or local folder
-itmp spotify login <client-id>       # OAuth 2.0 PKCE login (Redirect URI: http://127.0.0.1:8888/callback)
-itmp spotify status                  # Check Spotify login status
-itmp spotify logout                  # Remove saved Spotify tokens
-itmp lastfm login <key> <secret>     # Connect Last.fm for automatic scrobbling
-itmp lastfm status|logout            # Check or disconnect Last.fm
-itmp listenbrainz login <token>      # Connect ListenBrainz (1-paste token)
-itmp listenbrainz status|logout      # Check or disconnect ListenBrainz
-itmp list                            # List cached tracks, lyrics, covers & playlists
-itmp stats [today|7d|30d|all]        # Show listening minutes, top artists, tracks & history
-itmp prune                           # Prune cache to <= ITMP_CACHE_MB
-```
-
-### Configuration
-
-- Cache directory: `$ITMP_CACHE_DIR` or `$XDG_DATA_HOME/itmp` (default `~/.local/share/itmp`)
-- Cache size limit: `ITMP_CACHE_MB` (default `500`)
-- Spotify session & saved links: `$XDG_CONFIG_HOME/itmp/spotify.json` (default `~/.config/itmp/spotify.json`, `0600`)
+</details>
 
 ## License
 
