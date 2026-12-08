@@ -1,8 +1,32 @@
 # itmp — In-Terminal Music Player
 
-A lightweight, fast, low-memory Spotify-style terminal music player written in Rust (`~1.5 MB` stripped binary).
+A fast Spotify-style music player written in Rust. `itmp` now opens a GPU-rendered desktop window built with [GPUI](https://gpui.rs) (Zed's UI framework); the original terminal UI is still available with `itmp --tui`.
 
-## Features
+## Desktop app (GPUI)
+
+Run `itmp` to open the window. It's an Apple Music–style layout over the same engine (library, mpv playback, downloads, synced lyrics, stats and scrobbling):
+
+- **Smooth scrolling everywhere**: the song list, queue and lyrics glide to their target instead of jumping a wheel notch at a time, and only the rows on screen are drawn, so long libraries stay fluid.
+- **Top bar**: shuffle / previous / play / next / repeat, a now-playing "LCD" with artwork, title, a seek bar you can click or drag and time remaining, plus volume, Lyrics and Playing Next toggles.
+- **Songs, Loved Songs and playlists** in the sidebar, with search at the top (song names, artists, Spotify links or local paths). Double-click a row to play it; hover a row to queue it next (`+`) or love it.
+- **Lyrics panel**: big bold lines tinted with the album's color, filled in word by word, gliding to the current line. Click any line to jump there.
+- **Full-screen Now Playing**: click the artwork for a large cover, controls and lyrics over a blurred backdrop of the album art.
+- **Animations**: views and panels fade and slide in, the playing song shows bouncing bars, and status messages float up as toasts.
+
+| Shortcut | Action |
+| --- | --- |
+| `Space` | Play / pause |
+| `←` / `→` | Seek 5 s |
+| `Ctrl+←` / `Ctrl+→` | Previous / next song |
+| `Ctrl+↑` / `Ctrl+↓` | Volume |
+| `Ctrl+F` | Search |
+| `Ctrl+L` / `Ctrl+U` | Lyrics / Playing Next panel |
+| `Ctrl+Shift+F` | Full-screen Now Playing |
+| `Esc` | Close full screen / leave the search field |
+
+(Use `Cmd` instead of `Ctrl` on macOS.) Artist and album pages, Stats, Settings, the EQ/visualizer and Cinema haven't been ported to the window yet. They're all still in `itmp --tui`.
+
+## Features (terminal UI)
 
 - **Spotify-Style Top Bar**: `[ itmp ]` home button, always-visible Search bar + `[ Search ]` button, and `[ Settings ]` button right at the top.
 - **Visual In-App Search**: Search songs and artists with `4x2` truecolor thumbnails next to every result, `[CACHED]` indicators, and clickable artist names.

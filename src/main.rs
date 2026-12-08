@@ -9,6 +9,7 @@ mod dsp;
 mod effects;
 mod eq;
 mod genius;
+mod gui;
 mod hyper;
 mod lyrics;
 mod metacache;
@@ -6566,7 +6567,13 @@ fn main() {
     let env_max_mb: Option<u64> = env::var("ITMP_CACHE_MB").ok().and_then(|v| v.parse().ok());
     let dir = audio_dir();
 
-    if args.is_empty() {
+    if args.is_empty() || args[0] == "--gui" {
+        gui::run(env_max_mb);
+        return;
+    }
+
+    // The terminal UI stays available until every view has a GPUI version.
+    if args[0] == "--tui" {
         if let Err(e) = run_tui(env_max_mb) {
             eprintln!("error: {e}");
             std::process::exit(1);

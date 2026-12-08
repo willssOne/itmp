@@ -1,0 +1,176 @@
+//! "Playing Next" panel: your manual queue, then what plays next from the current source.
+
+use gpui::{div, hsla, img, prelude::*, px, AnyElement, Context, ObjectFit, ScrollWheelEvent, SharedString};
+
+use super::{bar::bounds_probe_h, library::now_playing_bars, style::*, Player};
+use crate::QueueRowTarget;
+
+const ROW_H: f32 = 52.;
+const HEAD_H: f32 = 34.;
+const MAX_UPCOMING: usize = 300;
+
+enum Row {
+    Head(String),
+    Track { file: String, target: QueueRowTarget, current: bool },
+}
+
+pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl IntoElement {
+    let mut rows: Vec<Row> = Vec::new();
+    if let Some(cur) = p.eng.player.current_file.clone() {
+        rows.push(Row::Head("Now Playing".into()));
+        rows.push(Row::Track { file: cur.clone(), target: QueueRowTarget::NowPlaying(cur), current: true });
+    }
+    if !p.eng.queue.is_empty() {
+        rows.push(Row::Head("Queue".into()));
+        for (i, f) in p.eng.queue.iter().enumerate() {
+            rows.push(Row::Track { file: f.clone(), target: QueueRowTarget::Manual(i), current: false });
+        }
+    }
+    if !p.eng.upcoming.is_empty() {
+        rows.push(Row::Head(format!("Continue Playing from {}", p.eng.play_context_source.label())));
+        for (i, f) in p.eng.upcoming.iter().take(MAX_UPCOMING).enumerate() {
+            rows.push(Row::Track { file: f.clone(), target: QueueRowTarget::Upcoming(i), current: false });
+        }
+    }
+
+    // Positions (rows have two heights), then only build the ones on screen.
+    let mut ys = Vec::with_capacity(rows.len());
+    let mut y = 4.;
+    for r in &rows {
+        ys.push(y);
+        y += match r {
+            Row::Head(_) => HEAD_H,
+            Row::Track { .. } => ROW_H,
+        };
+    }
+    p.queue_scroll.content = y + 24.;
+    let off = p.queue_scroll.offset;
+    let vh = p.queue_scroll.viewport.get();
+    let t = p.elapsed();
+    let playing = p.is_playing();
+
+    let mut els: Vec<AnyElement> = Vec::new();
+    for (ix, r) in rows.into_iter().enumerate() {
+        let top = ys[ix] - off;
+        if top > vh + 10. || top < -ROW_H - 10. {
+            continue;
+        }
+        match r {
+            Row::Head(label) => els.push(
+                div()
+                    .absolute()
+                    .left(px(18.))
+                    .right(px(18.))
+                    .top(px(top))
+                    .h(px(HEAD_H))
+                    .flex()
+                    .items_end()
+                    .pb(px(6.))
+                    .truncate()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(text2())
+                    .child(SharedString::from(label))
+                    .into_any_element(),
+            ),
+            Row::Track { file, target, current } => {
+                let Some(e) = p.eng.lib.entries.get(&file).cloned() else { continue };
+                let thumb = p.thumbs.get(&p.eng, &file);
+                let art: AnyElement = match thumb {
+                    Some(path) => img(path).size(px(38.)).rounded(px(5.)).object_fit(ObjectFit::Cover).into_any_element(),
+                    None => art_placeholder(38., 5.).into_any_element(),
+                };
+                let removable = matches!(target, QueueRowTarget::Manual(_) | QueueRowTarget::Upcoming(_));
+                let t_play = target.clone();
+                let t_rm = target.clone();
+                let group = SharedString::from(format!("q{ix}"));
+                els.push(
+                    div()
+                        .id(("qrow", ix))
+                        .group(group.clone())
+                        .absolute()
+                        .left(px(10.))
+                        .right(px(10.))
+                        .top(px(top))
+                        .h(px(ROW_H))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(8.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(current, |d| d.bg(hsla(0., 0., 1., 0.07)))
+                        .hover(|s| s.bg(hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.eng.activate_queue_target(t_play.clone());
+                            cx.notify();
+                        }))
+                        .child(art)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if current { accent_h() } else { text() })
+                                        .child(SharedString::from(e.title.clone())),
+                                )
+                                .child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(e.artist.clone()))),
+                        )
+                        .when(current, |d| d.child(now_playing_bars(t, playing)))
+                        .when(removable, |d| {
+                            d.child(
+                                div()
+                                    .id(("qrm", ix))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .p(px(4.))
+                                    .opacity(0.)
+                                    .group_hover(group.clone(), |s| s.opacity(1.))
+                                    .hover(|s| s.bg(hover()))
+                                    .child(icon("x").size(px(12.)).text_color(text2()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.eng.remove_queue_target(&t_rm);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+    }
+
+    let empty = els.is_empty();
+    let viewport = p.queue_scroll.viewport.clone();
+    div()
+        .id("queue")
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+            this.queue_scroll.wheel(ev);
+            cx.notify();
+        }))
+        .child(bounds_probe_h(viewport))
+        .children(els)
+        .when(empty, |d| {
+            d.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .child(icon("queue").size(px(30.)).text_color(text3()))
+                    .child(div().text_size(px(13.)).text_color(text2()).child("Nothing queued")),
+            )
+        })
+}

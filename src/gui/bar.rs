@@ -1,0 +1,476 @@
+//! Top transport bar (Apple Music "LCD" layout) and the full-window Now Playing view.
+
+use std::{cell::Cell, rc::Rc};
+
+use gpui::{
+    canvas, div, hsla, img, prelude::*, px, Bounds, Context, Div, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, SharedString, Stateful, Window,
+};
+
+use super::{fade_up, style::*, Player};
+use crate::{ButtonAction, RepeatMode};
+
+/// Records an element's on-screen bounds each frame (for hit-testing drags).
+pub(super) fn bounds_probe(cell: Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement {
+    canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+}
+
+/// Records an element's height each frame (viewport size for the custom scrollers).
+pub(super) fn bounds_probe_h(cell: Rc<Cell<f32>>) -> impl IntoElement {
+    canvas(move |b, _, _| cell.set(f32::from(b.size.height)), |_, _, _, _| {})
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+}
+
+fn frac_in(b: Bounds<Pixels>, x: Pixels) -> f32 {
+    let w = f32::from(b.size.width).max(1.);
+    (f32::from(x - b.origin.x) / w).clamp(0., 1.)
+}
+
+impl Player {
+    pub(super) fn on_drag_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if self.seek_drag.is_some() {
+            let b = if self.full_player { self.full_seek_bounds.get() } else { self.seek_bounds.get() };
+            self.seek_drag = Some(frac_in(b, ev.position.x));
+            cx.notify();
+        } else if self.vol_drag {
+            let v = (frac_in(self.vol_bounds.get(), ev.position.x) * 100.).round() as i32;
+            self.eng.player.set_volume(v);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_drag_end(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.seek_drag.take() {
+            self.seek_to_fraction(f);
+            cx.notify();
+        }
+        if self.vol_drag {
+            self.vol_drag = false;
+            let v = self.eng.player.volume;
+            self.eng.set_volume_saved(v);
+            cx.notify();
+        }
+    }
+
+    fn progress(&self) -> f32 {
+        if let Some(f) = self.seek_drag {
+            return f;
+        }
+        let dur = self.eng.pb.dur;
+        if dur > 0. {
+            (self.eng.smooth_pos / dur).clamp(0., 1.) as f32
+        } else {
+            0.
+        }
+    }
+
+    fn transport(&self, big: bool, cx: &mut Context<Self>) -> Div {
+        let s = if big { 1.45 } else { 1. };
+        let on = accent_h();
+        let off = text2();
+        let playing = self.is_playing();
+        let shuffle_c = if self.eng.shuffle { on } else { off };
+        let (rep_icon, rep_c) = match self.eng.repeat {
+            RepeatMode::Off => ("repeat", off),
+            RepeatMode::All => ("repeat", on),
+            RepeatMode::One => ("repeat-one", on),
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4. * s))
+            .child(
+                icon_button(if big { "f-shuffle" } else { "shuffle" }, "shuffle", 15. * s, shuffle_c)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.trigger_button(ButtonAction::Shuffle);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_button(if big { "f-prev" } else { "prev" }, "prev", 18. * s, text())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.trigger_button(ButtonAction::Prev);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_button(if big { "f-play" } else { "play" }, if playing { "pause" } else { "play" }, 24. * s, text())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.trigger_button(ButtonAction::PlayPause);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_button(if big { "f-next" } else { "next" }, "next", 18. * s, text())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.trigger_button(ButtonAction::Next);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_button(if big { "f-repeat" } else { "repeat" }, rep_icon, 15. * s, rep_c)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.trigger_button(ButtonAction::Repeat);
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// Seek bar: thin track that thickens on hover, with a knob while hovered/dragging.
+    fn seek_bar(&self, id: &'static str, full: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let frac = self.progress();
+        let cell = if full { self.full_seek_bounds.clone() } else { self.seek_bounds.clone() };
+        let cell2 = cell.clone();
+        let fill_c = if full { hsla(0., 0., 1., 0.9) } else { hsla(0., 0., 1., 0.62) };
+        let dragging = self.seek_drag.is_some() && self.full_player == full;
+        div()
+            .id(id)
+            .group(id)
+            .relative()
+            .flex()
+            .items_center()
+            .h(px(12.))
+            .w_full()
+            .cursor_pointer()
+            .child(bounds_probe(cell))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(if dragging { 5. } else { 3. }))
+                    .group_hover(id, |s| s.h(px(5.)))
+                    .rounded_full()
+                    .bg(hsla(0., 0., 1., 0.16))
+                    .child(div().absolute().top_0().left_0().h_full().w(gpui::relative(frac)).rounded_full().bg(fill_c)),
+            )
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                if this.eng.pb.dur > 0. {
+                    this.seek_drag = Some(frac_in(cell2.get(), ev.position.x));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+    }
+
+    pub(super) fn render_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cur = self.eng.player.current_file.clone();
+        let entry = cur.as_deref().and_then(|f| self.eng.lib.entries.get(f)).cloned();
+        let thumb = cur.as_deref().and_then(|f| self.thumbs.get(&self.eng, f));
+        let pos = self.seek_drag.map(|f| f as f64 * self.eng.pb.dur).unwrap_or(self.eng.smooth_pos);
+        let dur = self.eng.pb.dur;
+
+        let art: gpui::AnyElement = match thumb {
+            Some(p) => img(p).size(px(46.)).object_fit(ObjectFit::Cover).into_any_element(),
+            None => art_placeholder(46., 0.).into_any_element(),
+        };
+
+        let (title, sub) = match &entry {
+            Some(e) => {
+                let mut sub = e.artist.clone();
+                if !e.album.trim().is_empty() {
+                    if !sub.is_empty() {
+                        sub.push_str(" — ");
+                    }
+                    sub.push_str(&e.album);
+                }
+                (e.title.clone(), sub)
+            }
+            None => (String::new(), String::new()),
+        };
+
+        let lcd_inner = if entry.is_some() {
+            div()
+                .relative()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .justify_center()
+                .px(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(div().w(px(40.)).flex_none().text_size(px(10.5)).text_color(text3()).child(fmt_time(pos)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .items_center()
+                                .child(div().max_w_full().truncate().font_weight(gpui::FontWeight::MEDIUM).text_size(px(13.)).child(SharedString::from(title)))
+                                .child(div().max_w_full().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(sub))),
+                        )
+                        .child(
+                            div()
+                                .w(px(40.))
+                                .flex_none()
+                                .flex()
+                                .justify_end()
+                                .text_size(px(10.5))
+                                .text_color(text3())
+                                .child(if dur > 0. { format!("-{}", fmt_time((dur - pos).max(0.))) } else { String::new() }),
+                        ),
+                )
+                .child(div().absolute().left(px(8.)).right(px(8.)).bottom(px(-3.)).child(self.seek_bar("seek", false, cx)))
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .text_color(text3())
+                .child(icon("note").size(px(18.)).text_color(text3()))
+                .child("Not Playing")
+        };
+
+        let lcd = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .justify_center()
+            .child(
+                div()
+                    .id("lcd")
+                    .flex()
+                    .w_full()
+                    .max_w(px(660.))
+                    .h(px(46.))
+                    .rounded(px(7.))
+                    .overflow_hidden()
+                    .bg(lcd())
+                    .border_1()
+                    .border_color(separator())
+                    .child(
+                        div()
+                            .id("lcd-art")
+                            .flex_none()
+                            .cursor_pointer()
+                            .child(art)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_full_player(true, cx))),
+                    )
+                    .child(lcd_inner),
+            );
+
+        let vol = self.eng.player.volume.clamp(0, 100) as f32 / 100.;
+        let vb = self.vol_bounds.clone();
+        let vb2 = vb.clone();
+        let volume = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .child(icon("volume-low").size(px(14.)).text_color(text2()))
+            .child(
+                div()
+                    .id("vol")
+                    .group("vol")
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .w(px(92.))
+                    .h(px(14.))
+                    .cursor_pointer()
+                    .child(bounds_probe(vb))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(3.))
+                            .group_hover("vol", |s| s.h(px(5.)))
+                            .rounded_full()
+                            .bg(hsla(0., 0., 1., 0.16))
+                            .child(div().absolute().top_0().left_0().h_full().w(gpui::relative(vol)).rounded_full().bg(hsla(0., 0., 1., 0.7))),
+                    )
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.vol_drag = true;
+                        let v = (frac_in(vb2.get(), ev.position.x) * 100.).round() as i32;
+                        this.eng.player.set_volume(v);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .child(icon("volume").size(px(15.)).text_color(text2()));
+
+        let lyr_c = if self.panel == super::Panel::Lyrics { accent_h() } else { text2() };
+        let q_c = if self.panel == super::Panel::Queue { accent_h() } else { text2() };
+        let right = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(10.))
+            .child(volume)
+            .child(
+                icon_button("btn-lyrics", "lyrics", 16., lyr_c)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_panel(super::Panel::Lyrics, cx))),
+            )
+            .child(
+                icon_button("btn-queue", "queue", 16., q_c)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_panel(super::Panel::Queue, cx))),
+            );
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(18.))
+            .h(px(64.))
+            .px(px(18.))
+            .bg(bar())
+            .border_b_1()
+            .border_color(separator())
+            .child(self.transport(false, cx))
+            .child(lcd)
+            .child(right)
+    }
+
+    /// Full-window Now Playing: ambient cover backdrop, big artwork, controls and lyrics.
+    pub(super) fn render_full_player(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cur = self.eng.player.current_file.clone().unwrap_or_default();
+        let entry = self.eng.lib.entries.get(&cur).cloned();
+        let cover = self.eng.cover_path_for(&cur);
+        let thumb = self.thumbs.get(&self.eng, &cur);
+        let pos = self.seek_drag.map(|f| f as f64 * self.eng.pb.dur).unwrap_or(self.eng.smooth_pos);
+        let dur = self.eng.pb.dur;
+        let liked = entry.as_ref().map(|e| e.liked).unwrap_or(false);
+
+        // A tiny thumbnail stretched to the window is a cheap, natural blur.
+        let backdrop = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(gpui::rgb(0x101012))
+            .when_some(thumb, |d, t| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(-80.))
+                        .left(px(-80.))
+                        .right(px(-80.))
+                        .bottom(px(-80.))
+                        .child(img(t).size_full().object_fit(ObjectFit::Cover).opacity(0.62)),
+                )
+            })
+            .child(
+                div().absolute().top_0().left_0().size_full().bg(gpui::linear_gradient(
+                    180.,
+                    gpui::linear_color_stop(hsla(0., 0., 0.04, 0.58), 0.),
+                    gpui::linear_color_stop(hsla(0., 0., 0.02, 0.82), 1.),
+                )),
+            );
+
+        let artwork: gpui::AnyElement = match cover {
+            Some(p) => img(p).size_full().rounded(px(12.)).object_fit(ObjectFit::Cover).into_any_element(),
+            None => art_placeholder(380., 12.).into_any_element(),
+        };
+
+        let (title, artist, album) = entry
+            .as_ref()
+            .map(|e| (e.title.clone(), e.artist.clone(), e.album.clone()))
+            .unwrap_or_default();
+
+        let fav_file = cur.clone();
+        let left = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(400.))
+            .gap(px(18.))
+            .child(
+                div()
+                    .size(px(400.))
+                    .rounded(px(12.))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(artwork),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().font_family(FONT_DISPLAY).text_size(px(22.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(title)))
+                            .child(div().truncate().text_size(px(16.)).text_color(hsla(0., 0., 1., 0.68)).child(SharedString::from(if album.trim().is_empty() { artist } else { format!("{artist} — {album}") }))),
+                    )
+                    .child(
+                        icon_button("f-like", if liked { "heart-fill" } else { "heart" }, 20., if liked { accent_h() } else { hsla(0., 0., 1., 0.75) })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let f = fav_file.clone();
+                                this.toggle_like_file(&f, cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(self.seek_bar("f-seek", true, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(11.))
+                            .text_color(hsla(0., 0., 1., 0.55))
+                            .child(fmt_time(pos))
+                            .child(if dur > 0. { format!("-{}", fmt_time((dur - pos).max(0.))) } else { String::new() }),
+                    ),
+            )
+            .child(div().flex().justify_center().child(self.transport(true, cx)));
+
+        let lyrics = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(self.render_lyrics_body(true, cx));
+
+        let content = div()
+            .relative()
+            .flex()
+            .size_full()
+            .items_center()
+            .gap(px(56.))
+            .px(px(64.))
+            .py(px(40.))
+            .child(left)
+            .child(lyrics);
+
+        let close = icon_button("f-close", "chevron-down", 20., hsla(0., 0., 1., 0.8))
+            .absolute()
+            .top(px(14.))
+            .left(px(14.))
+            .on_click(cx.listener(|this, _, _, cx| this.open_full_player(false, cx)));
+
+        let sheet = div()
+            .id("full-player")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .overflow_hidden()
+            .occlude()
+            .child(backdrop)
+            .child(content)
+            .child(close);
+
+        fade_up(sheet, ("full-in", self.full_epoch), 380, 36.)
+    }
+}
