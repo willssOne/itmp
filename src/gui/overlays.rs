@@ -1,0 +1,1244 @@
+//! Everything that floats above the window: the command palette, prompts (import, new
+//! playlist, logins), the playlist picker, song context menus, the playback options popover,
+//! downloads, help, Genius explanations and the Hyper-Analyze sheet.
+
+use gpui::{
+    anchored, deferred, div, hsla, img, prelude::*, Focusable as _, px, AnyElement, Context, Div, MouseButton,
+    ObjectFit, Pixels, Point, SharedString, Stateful, Window,
+};
+
+use super::{pop_in, style::*, Panel, Player};
+use crate::{ButtonAction, InputMode, View};
+
+/// Right-click menu on a song.
+pub struct CtxMenu {
+    pub pos: Point<Pixels>,
+    pub file: String,
+    pub epoch: usize,
+}
+
+/// Small anchored popovers.
+pub struct Popover {
+    pub pos: Point<Pixels>,
+    pub kind: PopKind,
+    pub epoch: usize,
+}
+
+pub enum PopKind {
+    /// Speed, pitch, A-B loop, sleep timer, lyric timing...
+    Playback,
+    /// Right-click on a playlist in the sidebar.
+    Playlist(usize),
+    /// Library sort order.
+    Sort,
+}
+
+#[derive(Clone)]
+pub enum PaletteAct {
+    Engine(ButtonAction),
+    Go(View),
+    NewPlaylist,
+    FullPlayer,
+    Panel(Panel),
+    FocusSearch,
+}
+
+pub struct PaletteItem {
+    pub cat: &'static str,
+    pub label: String,
+    pub act: PaletteAct,
+}
+
+/// Every palette entry: app navigation first, then all of the engine's own actions,
+/// fuzzy-filtered by the query.
+pub fn palette_items(p: &Player) -> Vec<PaletteItem> {
+    let mut all: Vec<PaletteItem> = Vec::new();
+    let go = |label: &str, act: PaletteAct| PaletteItem { cat: "GO", label: label.to_string(), act };
+    all.push(go("Songs", PaletteAct::Go(View::AllTracks)));
+    all.push(go("Loved Songs", PaletteAct::Go(View::Liked)));
+    all.push(go("Search…", PaletteAct::FocusSearch));
+    all.push(go("Listening Stats", PaletteAct::Engine(ButtonAction::OpenStats)));
+    all.push(go("EQ & Visualizer Studio", PaletteAct::Engine(ButtonAction::OpenVisualizer)));
+    all.push(go("Cinema Kinetic Lyrics", PaletteAct::Engine(ButtonAction::OpenCinema)));
+    all.push(go("Settings", PaletteAct::Engine(ButtonAction::Settings)));
+    all.push(go("Now Playing (full screen)", PaletteAct::FullPlayer));
+    all.push(go("Lyrics Panel", PaletteAct::Panel(Panel::Lyrics)));
+    all.push(go("Playing Next Panel", PaletteAct::Panel(Panel::Queue)));
+    all.push(go("Downloads", PaletteAct::Engine(ButtonAction::ToggleDownloads)));
+    all.push(go("Go to Current Artist", PaletteAct::Engine(ButtonAction::OpenCurrentArtist)));
+    for (i, pl) in p.eng.lib.playlists.iter().enumerate() {
+        all.push(PaletteItem { cat: "LIST", label: format!("Playlist: {}", pl.name), act: PaletteAct::Go(View::Playlist(i)) });
+    }
+    all.push(PaletteItem { cat: "LIB", label: "New Playlist…".into(), act: PaletteAct::NewPlaylist });
+    all.push(PaletteItem { cat: "LIB", label: "Import Music (link, CSV, file or folder)…".into(), act: PaletteAct::Engine(ButtonAction::Import) });
+    all.push(PaletteItem { cat: "LIB", label: "Link Spotify Playlist / Album…".into(), act: PaletteAct::Engine(ButtonAction::SpotifyAddUrl) });
+    all.push(PaletteItem { cat: "LIB", label: "Prune Cache (free space)".into(), act: PaletteAct::Engine(ButtonAction::PruneCache) });
+    all.push(PaletteItem { cat: "PLAY", label: "Like / Unlike Current Song".into(), act: PaletteAct::Engine(ButtonAction::Like) });
+    all.push(PaletteItem { cat: "PLAY", label: "Shuffle: toggle".into(), act: PaletteAct::Engine(ButtonAction::Shuffle) });
+    all.push(PaletteItem { cat: "PLAY", label: format!("Repeat: cycle (now {})", p.eng.repeat.label()), act: PaletteAct::Engine(ButtonAction::Repeat) });
+    all.push(PaletteItem { cat: "PLAY", label: "Speed: faster".into(), act: PaletteAct::Engine(ButtonAction::Speed(true)) });
+    all.push(PaletteItem { cat: "PLAY", label: "Speed: slower".into(), act: PaletteAct::Engine(ButtonAction::Speed(false)) });
+    all.push(PaletteItem { cat: "PLAY", label: "Pitch: up".into(), act: PaletteAct::Engine(ButtonAction::Pitch(true)) });
+    all.push(PaletteItem { cat: "PLAY", label: "Pitch: down".into(), act: PaletteAct::Engine(ButtonAction::Pitch(false)) });
+    all.push(PaletteItem { cat: "PLAY", label: "Link speed & pitch: toggle".into(), act: PaletteAct::Engine(ButtonAction::ToggleTuneLink) });
+    all.push(PaletteItem { cat: "PLAY", label: "Reset speed & pitch".into(), act: PaletteAct::Engine(ButtonAction::ResetTune) });
+    all.push(PaletteItem { cat: "CINE", label: "Hyper-Analyze this song".into(), act: PaletteAct::Engine(ButtonAction::HyperAnalyze) });
+    all.push(PaletteItem { cat: "CINE", label: "What Hyper-Analyze does / found".into(), act: PaletteAct::Engine(ButtonAction::ToggleHyperInfo) });
+
+    // App entries are filtered here; the engine's own catalogue (vibes, DSP, QoL, stats,
+    // scrobbling, views, themes, effects, EQ) is already filtered by `input_buf`.
+    let q = p.eng.input_buf.trim().to_string();
+    if !q.is_empty() {
+        let mut scored: Vec<(i32, PaletteItem)> = all
+            .into_iter()
+            .filter_map(|it| crate::qol::fuzzy_score(&format!("{} {}", it.cat, it.label), &q).map(|s| (s, it)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        all = scored.into_iter().map(|(_, it)| it).collect();
+    }
+    for (cat, label, act) in p.eng.palette_entries() {
+        let cat: &'static str = match cat.as_ref() {
+            "VIBE" => "VIBE",
+            "DSP" => "DSP",
+            "QOL" => "QOL",
+            "STATS" => "STATS",
+            "SCROB" => "SCROB",
+            "VIEW" => "VIEW",
+            "VIZ" => "VIZ",
+            "CINE" => "CINE",
+            "THEME" => "THEME",
+            "FX" => "FX",
+            "EQ" => "EQ",
+            _ => "MISC",
+        };
+        all.push(PaletteItem { cat, label: label.to_string(), act: PaletteAct::Engine(act) });
+    }
+    all
+}
+
+fn cat_color(cat: &str) -> gpui::Hsla {
+    match cat {
+        "GO" | "LIST" => accent_h(),
+        "PLAY" | "LIB" => hex(0x64d2ff),
+        "VIBE" | "CINE" | "VIZ" => gold(),
+        "DSP" | "EQ" => hex(0xff9f0a),
+        "STATS" => hex(0x30d158),
+        "SCROB" => hex(0xbf5af2),
+        "THEME" | "FX" => hex(0xff6482),
+        _ => text3(),
+    }
+}
+
+impl Player {
+    pub(super) fn run_palette_act(&mut self, act: PaletteAct, cx: &mut Context<Self>) {
+        match act {
+            PaletteAct::Engine(a) => {
+                if matches!(a, ButtonAction::OpenCinema) {
+                    self.full_player = false;
+                }
+                self.eng.trigger_button(a)
+            }
+            PaletteAct::Go(v) => self.go(v, cx),
+            PaletteAct::NewPlaylist => self.new_playlist(None, cx),
+            PaletteAct::FullPlayer => self.open_full_player(true, cx),
+            PaletteAct::Panel(pn) => {
+                if self.panel() != pn {
+                    self.set_panel(pn, cx)
+                }
+            }
+            PaletteAct::FocusSearch => {
+                self.eng.input_mode = InputMode::Search;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the right-click menu for a song.
+    pub(super) fn open_ctx_menu(&mut self, file: String, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.popover = None;
+        self.ctx_menu = Some(CtxMenu { pos, file, epoch: self.modal_epoch + self.view_epoch * 7 + 1 });
+        self.modal_epoch += 1;
+        cx.notify();
+    }
+
+    pub(super) fn open_popover(&mut self, kind: PopKind, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.ctx_menu = None;
+        self.modal_epoch += 1;
+        self.popover = Some(Popover { pos, kind, epoch: self.modal_epoch });
+        cx.notify();
+    }
+
+    pub(super) fn render_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut layer = div().absolute().top_0().left_0().size_full();
+        let mut any = false;
+
+        if self.eng.show_downloads_menu {
+            layer = layer.child(self.render_downloads(cx));
+            any = true;
+        }
+        match &self.eng.input_mode {
+            InputMode::CommandPalette => {
+                layer = layer.child(self.render_palette(cx));
+                any = true;
+            }
+            InputMode::AddToPlaylist(f) => {
+                let f = f.clone();
+                layer = layer.child(self.render_playlist_picker(f, cx));
+                any = true;
+            }
+            m if super::is_prompt(m) => {
+                layer = layer.child(self.render_prompt(window, cx));
+                any = true;
+            }
+            _ => {}
+        }
+        if self.eng.show_help {
+            layer = layer.child(self.render_help(cx));
+            any = true;
+        }
+        if self.eng.genius_popup.is_some() {
+            layer = layer.child(self.render_genius(cx));
+            any = true;
+        }
+        if self.eng.show_hyper_info {
+            layer = layer.child(self.render_hyper_info(cx));
+            any = true;
+        }
+        if self.ctx_menu.is_some() {
+            layer = layer.child(self.render_ctx_menu(cx));
+            any = true;
+        }
+        if self.popover.is_some() {
+            layer = layer.child(self.render_popover(cx));
+            any = true;
+        }
+        if any { layer } else { div() }
+    }
+
+    // ----- shared chrome -----------------------------------------------------
+
+    /// Dimmed full-window backdrop; clicking it runs `on_close`.
+    fn scrim(&self, id: &'static str, cx: &mut Context<Self>, on_close: fn(&mut Player, &mut Context<Player>)) -> Stateful<Div> {
+        div()
+            .id(id)
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(hsla(0., 0., 0., 0.42))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                on_close(this, cx);
+                window.focus(&this.focus);
+                cx.notify();
+            }))
+    }
+
+    fn sheet(width: f32) -> Div {
+        div()
+            .w(px(width))
+            .max_w(gpui::relative(0.92))
+            .rounded(px(14.))
+            .bg(popover())
+            .border_1()
+            .border_color(hsla(0., 0., 1., 0.12))
+            .shadow_lg()
+            .overflow_hidden()
+    }
+
+    /// Centers a sheet near the top third of the window and stops clicks from closing it.
+    fn centered(&self, sheet: impl IntoElement, id: &'static str) -> impl IntoElement {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(gpui::relative(0.12))
+            .child(
+                div()
+                    .id(id)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(sheet),
+            )
+    }
+
+    // ----- command palette --------------------------------------------------
+
+    fn render_palette(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = palette_items(self);
+        let n = items.len();
+        let sel = self.eng.palette_state.selected().unwrap_or(0).min(n.saturating_sub(1));
+        const VISIBLE: usize = 10;
+        let start = if sel >= VISIBLE { sel + 1 - VISIBLE } else { 0 };
+
+        let field = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(52.))
+            .px(px(18.))
+            .border_b_1()
+            .border_color(separator())
+            .child(icon("command").size(px(16.)).text_color(accent_h()))
+            .child(div().flex_1().text_size(px(16.)).child(self.palette_q.clone()))
+            .child(div().text_size(px(11.)).text_color(text3()).child(format!("{n} actions")));
+
+        let mut list = div().flex().flex_col().p(px(6.));
+        if n == 0 {
+            list = list.child(div().px(px(14.)).py(px(18.)).text_color(text2()).child("No matching actions"));
+        }
+        for (ix, it) in items.into_iter().enumerate().skip(start).take(VISIBLE) {
+            let on = ix == sel;
+            list = list.child(
+                div()
+                    .id(("pal", ix))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .h(px(36.))
+                    .px(px(12.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(accent_h().opacity(0.22)))
+                    .when(!on, |d| d.hover(|s| s.bg(hover())))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.eng.palette_state.selected() != Some(ix) {
+                            this.eng.palette_state.select(Some(ix));
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus);
+                        this.palette_run(ix, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .flex_none()
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(cat_color(it.cat))
+                            .child(it.cat),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).child(SharedString::from(it.label))),
+            );
+        }
+        let footer = div()
+            .flex()
+            .gap(px(16.))
+            .px(px(18.))
+            .py(px(9.))
+            .border_t_1()
+            .border_color(separator())
+            .text_size(px(11.))
+            .text_color(text3())
+            .child("↑↓  move")
+            .child("↵  run")
+            .child("esc  close");
+
+        let sheet = Self::sheet(640.).child(field).child(list).child(footer);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(self.scrim("pal-scrim", cx, |p, cx| p.close_modal(cx)))
+            .child(self.centered(pop_in(sheet, ("pal-in", self.modal_epoch), 220), "pal-sheet"))
+    }
+
+    // ----- prompts ----------------------------------------------------------
+
+    fn render_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let redirect = crate::SPOTIFY_REDIRECT_URI;
+        let (glyph, title, hint, ok): (&'static str, &str, String, &str) = match self.eng.input_mode {
+            InputMode::Import => (
+                "inbox",
+                "Import Music",
+                "Paste a Spotify, YouTube or SoundCloud link, an exported .csv, or a file / folder path.".into(),
+                "Import",
+            ),
+            InputMode::SpotifyClientId => (
+                "link",
+                "Spotify Login",
+                format!("Paste your Spotify app's Client ID. Set its Redirect URI to {redirect}."),
+                "Log In",
+            ),
+            InputMode::SpotifyAddUrl => (
+                "link",
+                "Link a Spotify Playlist",
+                "Paste a public playlist / album URL, or a .csv / .json export path.".into(),
+                "Link",
+            ),
+            InputMode::LastFmCreds => (
+                "link",
+                "Connect Last.fm",
+                "Paste your API key and shared secret separated by a space (last.fm/api/account/create).".into(),
+                "Connect",
+            ),
+            InputMode::ListenBrainzToken => (
+                "link",
+                "Connect ListenBrainz",
+                "Paste your User Token from listenbrainz.org/settings.".into(),
+                "Connect",
+            ),
+            InputMode::NewPlaylist => ("playlist", "New Playlist", "Give your playlist a name.".into(), "Create"),
+            _ => ("note", "", String::new(), "OK"),
+        };
+        let focused = self.prompt.focus_handle(cx).is_focused(window);
+        let field = div()
+            .flex()
+            .items_center()
+            .h(px(36.))
+            .px(px(12.))
+            .rounded(px(8.))
+            .bg(hsla(0., 0., 1., 0.07))
+            .border_1()
+            .border_color(if focused { accent_h().opacity(0.8) } else { separator() })
+            .child(div().flex_1().text_size(px(14.)).child(self.prompt.clone()));
+        let prompt = self.prompt.clone();
+        let sheet = Self::sheet(500.)
+            .p(px(22.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .size(px(38.))
+                            .rounded(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(accent_h().opacity(0.18))
+                            .child(icon(glyph).size(px(18.)).text_color(accent_h())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD).child(title.to_string()))
+                            .child(div().text_size(px(12.)).text_color(text2()).child(SharedString::from(hint))),
+                    ),
+            )
+            .child(field)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(soft_button("prompt-cancel", None, "Cancel").on_click(cx.listener(|this, _, window, cx| {
+                        this.close_modal(cx);
+                        window.focus(&this.focus);
+                    })))
+                    .child(pill_button("prompt-ok", "check", ok.to_string(), true).h(px(28.)).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            let text = prompt.read(cx).text();
+                            this.submit_prompt(text, cx);
+                            window.focus(&this.focus);
+                        },
+                    ))),
+            );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(self.scrim("prompt-scrim", cx, |p, cx| p.close_modal(cx)))
+            .child(self.centered(pop_in(sheet, ("prompt-in", self.modal_epoch), 240), "prompt-sheet"))
+    }
+
+    fn render_playlist_picker(&mut self, file: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.eng.lib.entries.get(&file).map(|e| e.title.clone()).unwrap_or_default();
+        let mut list = div().flex().flex_col().p(px(6.));
+        for (i, pl) in self.eng.lib.playlists.iter().enumerate() {
+            let f = file.clone();
+            let has = pl.tracks.iter().any(|t| t == &file);
+            list = list.child(
+                div()
+                    .id(("pick", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(38.))
+                    .px(px(12.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.eng.add_file_to_playlist(i, &f);
+                        this.eng.input_mode = InputMode::Normal;
+                        cx.notify();
+                    }))
+                    .child(icon("playlist").size(px(15.)).text_color(accent_h()))
+                    .child(div().flex_1().truncate().child(SharedString::from(pl.name.clone())))
+                    .child(div().text_size(px(11.5)).text_color(text3()).child(format!("{} songs", pl.tracks.len())))
+                    .when(has, |d| d.child(icon("check").size(px(13.)).text_color(accent_h()))),
+            );
+        }
+        let f_new = file.clone();
+        list = list.child(
+            div()
+                .id("pick-new")
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(38.))
+                .px(px(12.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(hover()))
+                .on_click(cx.listener(move |this, _, _, cx| this.new_playlist(Some(f_new.clone()), cx)))
+                .child(icon("plus").size(px(15.)).text_color(text2()))
+                .child(div().text_color(text2()).child("New Playlist…")),
+        );
+        let sheet = Self::sheet(420.)
+            .child(
+                div()
+                    .px(px(18.))
+                    .pt(px(16.))
+                    .pb(px(8.))
+                    .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::BOLD).child("Add to Playlist"))
+                    .child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(title))),
+            )
+            .child(list);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(self.scrim("pick-scrim", cx, |p, cx| p.close_modal(cx)))
+            .child(self.centered(pop_in(sheet, ("pick-in", self.modal_epoch), 240), "pick-sheet"))
+    }
+
+    // ----- context menu -----------------------------------------------------
+
+    fn menu_item(
+        id: impl Into<gpui::ElementId>,
+        glyph: &'static str,
+        label: impl Into<SharedString>,
+        danger_item: bool,
+    ) -> Stateful<Div> {
+        let c = if danger_item { danger() } else { text() };
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(28.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(c)
+            .hover(|s| s.bg(accent_h()).text_color(hsla(0., 0., 1., 1.)))
+            .child(icon(glyph).size(px(14.)).text_color(if danger_item { danger() } else { text2() }))
+            .child(label.into())
+    }
+
+    fn menu_sep() -> Div {
+        div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(separator())
+    }
+
+    fn menu_shell() -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .w(px(232.))
+            .p(px(5.))
+            .rounded(px(10.))
+            .bg(popover())
+            .border_1()
+            .border_color(hsla(0., 0., 1., 0.12))
+            .shadow_lg()
+    }
+
+    fn float_at(&self, pos: Point<Pixels>, id: &'static str, menu: impl IntoElement) -> impl IntoElement {
+        deferred(
+            anchored().position(pos).snap_to_window_with_margin(px(8.)).child(
+                div()
+                    .id(id)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(menu),
+            ),
+        )
+        .with_priority(2)
+    }
+
+    fn render_ctx_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(menu) = self.ctx_menu.as_ref() else { return div().into_any_element() };
+        let file = menu.file.clone();
+        let pos = menu.pos;
+        let epoch = menu.epoch;
+        let Some(e) = self.eng.lib.entries.get(&file).cloned() else { return div().into_any_element() };
+        let in_playlist = match self.eng.view {
+            View::Playlist(i) => Some(i),
+            _ => None,
+        };
+        macro_rules! item {
+            ($id:expr, $glyph:expr, $label:expr, $danger:expr, |$this:ident, $f:ident, $cx:ident| $body:block) => {{
+                let $f = file.clone();
+                Self::menu_item($id, $glyph, $label, $danger).on_click(cx.listener(move |$this, _, _, $cx| {
+                    $this.ctx_menu = None;
+                    let $f = $f.clone();
+                    $body
+                    $cx.notify();
+                }))
+            }};
+        }
+        let mut m = Self::menu_shell()
+            .child(
+                div()
+                    .px(px(10.))
+                    .pt(px(4.))
+                    .pb(px(6.))
+                    .child(div().truncate().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(e.title.clone())))
+                    .child(div().truncate().text_size(px(11.5)).text_color(text2()).child(SharedString::from(e.artist.clone()))),
+            )
+            .child(Self::menu_sep())
+            .child(item!("m-play", "play", "Play", false, |this, f, cx| {
+                this.eng.play_filename(&f, true);
+            }))
+            .child(item!("m-next", "play-next", "Play Next", false, |this, f, cx| {
+                this.eng.enqueue(&f, true);
+            }))
+            .child(item!("m-queue", "queue", "Add to Queue", false, |this, f, cx| {
+                this.eng.enqueue(&f, false);
+            }))
+            .child(Self::menu_sep())
+            .child(item!("m-pl", "playlist", "Add to Playlist…", false, |this, f, cx| {
+                if this.eng.lib.playlists.is_empty() {
+                    this.new_playlist(Some(f), cx);
+                } else {
+                    this.eng.playlist_pick_state.select(Some(0));
+                    this.eng.input_mode = InputMode::AddToPlaylist(f);
+                }
+            }))
+            .child(item!("m-like", if e.liked { "heart-fill" } else { "heart" }, if e.liked { "Remove from Loved" } else { "Love" }, false, |this, f, cx| {
+                this.toggle_like_file(&f, cx);
+            }));
+        m = m.child(Self::menu_sep());
+        if !e.artist.trim().is_empty() {
+            let artist = e.artist.clone();
+            m = m.child(item!("m-artist", "user", "Go to Artist", false, |this, _f, cx| {
+                this.eng.open_artist_profile(&artist, None);
+            }));
+        }
+        if !e.album.trim().is_empty() {
+            let (artist, album) = (e.artist.clone(), e.album.clone());
+            m = m.child(item!("m-album", "disc", "Go to Album", false, |this, _f, cx| {
+                this.eng.open_album_by_name(&artist, &album);
+            }));
+        }
+        m = m.child(item!("m-lyr", "refresh", "Refresh Lyrics", false, |this, f, cx| {
+            this.eng.refresh_lyrics_for(&f);
+        }));
+        m = m.child(Self::menu_sep());
+        if let Some(pl) = in_playlist {
+            m = m.child(item!("m-rmpl", "minus", "Remove from Playlist", false, |this, f, cx| {
+                this.eng.remove_file_from_playlist(pl, &f);
+            }));
+        }
+        m = m.child(item!("m-del", "trash", "Delete from Library", true, |this, f, cx| {
+            this.eng.delete_track_by_filename(&f);
+        }));
+        self.float_at(pos, "ctx", pop_in(m, ("ctx-in", epoch), 160)).into_any_element()
+    }
+
+    // ----- popovers ---------------------------------------------------------
+
+    fn render_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pop) = self.popover.as_ref() else { return div().into_any_element() };
+        let pos = pop.pos;
+        let epoch = pop.epoch;
+        let body: AnyElement = match pop.kind {
+            PopKind::Playback => self.playback_options(cx).into_any_element(),
+            PopKind::Playlist(i) => self.playlist_menu(i, cx).into_any_element(),
+            PopKind::Sort => self.sort_menu(cx).into_any_element(),
+        };
+        self.float_at(pos, "popover", pop_in(div().child(body), ("pop-in", epoch), 180)).into_any_element()
+    }
+
+    fn sort_menu(&mut self, cx: &mut Context<Self>) -> Div {
+        use crate::qol::SortOrder;
+        let cur = self.eng.lib.sort_order;
+        let mut m = Self::menu_shell().w(px(190.));
+        for (i, o) in [
+            SortOrder::LikedFirst,
+            SortOrder::Recent,
+            SortOrder::Title,
+            SortOrder::Artist,
+            SortOrder::Duration,
+            SortOrder::MostPlayed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            m = m.child(
+                Self::menu_item(("sort", i), if o == cur { "check" } else { "minus" }, o.label(), false)
+                    .when(o != cur, |d| d.child(div()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.popover = None;
+                        this.eng.edit(|lib| lib.sort_order = o);
+                        this.eng.rebuild_track_list();
+                        cx.notify();
+                    })),
+            );
+        }
+        m
+    }
+
+    fn playlist_menu(&mut self, idx: usize, cx: &mut Context<Self>) -> Div {
+        let name = self.eng.lib.playlists.get(idx).map(|p| p.name.clone()).unwrap_or_default();
+        Self::menu_shell()
+            .child(div().px(px(10.)).pt(px(4.)).pb(px(6.)).truncate().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(name)))
+            .child(Self::menu_sep())
+            .child(Self::menu_item("plm-play", "play", "Play", false).on_click(cx.listener(move |this, _, _, cx| {
+                this.popover = None;
+                this.go(View::Playlist(idx), cx);
+                this.play_all(false, cx);
+            })))
+            .child(Self::menu_item("plm-shuffle", "shuffle", "Shuffle", false).on_click(cx.listener(move |this, _, _, cx| {
+                this.popover = None;
+                this.go(View::Playlist(idx), cx);
+                this.play_all(true, cx);
+            })))
+            .child(Self::menu_sep())
+            .child(Self::menu_item("plm-del", "trash", "Delete Playlist", true).on_click(cx.listener(move |this, _, _, cx| {
+                this.popover = None;
+                this.eng.delete_playlist(idx);
+                cx.notify();
+            })))
+    }
+
+    /// Speed / pitch / loop / sleep / lyric timing in one popover off the player bar.
+    fn playback_options(&mut self, cx: &mut Context<Self>) -> Div {
+        let tune = self.eng.lib.tune;
+        let ab = self.eng.ab_loop.badge();
+        let sleep = self.eng.sleep_timer.badge();
+        let offset = self.eng.current_track_entry().map(|e| e.lrc_offset_ms).unwrap_or(0);
+        let muted = self.eng.muted_volume.is_some();
+        let s51 = self.eng.lib.surround_51;
+
+        let stepper = |id: &'static str, label: &'static str, value: String, dec: ButtonAction, inc: ButtonAction, cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(32.))
+                .child(div().w(px(64.)).text_size(px(12.5)).text_color(text2()).child(label))
+                .child(
+                    icon_button((id, 0usize), "minus", 12., text())
+                        .on_click(cx.listener(move |this, _, _, cx| this.act(dec, cx))),
+                )
+                .child(div().flex_1().text_center().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(value)))
+                .child(
+                    icon_button((id, 1usize), "plus", 12., text())
+                        .on_click(cx.listener(move |this, _, _, cx| this.act(inc, cx))),
+                )
+        };
+
+        let row = |id: &'static str, glyph: &'static str, label: String, on: bool| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(32.))
+                .px(px(8.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(|s| s.bg(hover()))
+                .child(icon(glyph).size(px(14.)).text_color(if on { accent_h() } else { text2() }))
+                .child(div().flex_1().text_size(px(13.)).child(SharedString::from(label)))
+                .when(on, |d| d.child(div().size(px(7.)).rounded_full().bg(accent_h())))
+        };
+
+        let sleep_chips = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .px(px(8.))
+            .pb(px(6.))
+            .child(chip("sl-off", "Off", sleep.is_none()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetSleepMinutes(0), cx))))
+            .child(chip("sl-15", "15 min", false).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetSleepMinutes(15), cx))))
+            .child(chip("sl-30", "30 min", false).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetSleepMinutes(30), cx))))
+            .child(chip("sl-60", "1 hour", false).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetSleepMinutes(60), cx))))
+            .child(chip("sl-end", "End of song", false).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetSleepEndOfTrack, cx))));
+
+        let nudge = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(32.))
+            .child(div().w(px(64.)).text_size(px(12.5)).text_color(text2()).child("Lyrics"))
+            .child(icon_button("nudge-", "minus", 12., text()).on_click(cx.listener(|this, _, _, cx| {
+                this.eng.adjust_lrc_offset(Some(-50));
+                cx.notify();
+            })))
+            .child(div().flex_1().text_center().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(if offset == 0 { "in sync".to_string() } else { format!("{offset:+} ms") }))
+            .child(icon_button("nudge+", "plus", 12., text()).on_click(cx.listener(|this, _, _, cx| {
+                this.eng.adjust_lrc_offset(Some(50));
+                cx.notify();
+            })));
+
+        Self::menu_shell()
+            .w(px(300.))
+            .p(px(10.))
+            .gap(px(2.))
+            .child(div().px(px(4.)).pb(px(4.)).text_size(px(13.)).font_weight(gpui::FontWeight::BOLD).child("Playback"))
+            .child(stepper("spd", "Speed", tune.speed_label(), ButtonAction::Speed(false), ButtonAction::Speed(true), cx))
+            .child(stepper("pit", "Pitch", tune.pitch_label(), ButtonAction::Pitch(false), ButtonAction::Pitch(true), cx))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .py(px(4.))
+                    .child(chip("tune-link", if tune.linked { "Linked (vinyl)" } else { "Independent" }, tune.linked).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleTuneLink, cx))))
+                    .child(chip("tune-reset", "Reset", false).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ResetTune, cx)))),
+            )
+            .child(Self::menu_sep())
+            .child(nudge)
+            .child(row("resync", "refresh", "Re-sync lyrics".into(), false).on_click(cx.listener(|this, _, _, cx| {
+                this.eng.resync_lyrics();
+                cx.notify();
+            })))
+            .child(Self::menu_sep())
+            .child(
+                row("ab", "loop", match &ab { Some(b) => format!("A-B loop · {b}"), None => "A-B loop: set A".into() }, ab.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::StepAbLoop, cx))),
+            )
+            .when(ab.is_some(), |d| {
+                d.child(row("ab-clear", "x", "Clear A-B loop".into(), false).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ClearAbLoop, cx))))
+            })
+            .child(row("sleep", "moon", match &sleep { Some(b) => format!("Sleep timer · {b}"), None => "Sleep timer".into() }, sleep.is_some()))
+            .child(sleep_chips)
+            .child(Self::menu_sep())
+            .child(row("mute", if muted { "mute" } else { "volume" }, if muted { "Unmute".into() } else { "Mute".into() }, muted).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleMute, cx))))
+            .child(row("s51", "sparkles", "AI 5.1 Surround".into(), s51).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleSurround51, cx))))
+    }
+
+    // ----- downloads ----------------------------------------------------------
+
+    fn render_downloads(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let recent = self.eng.recent_downloaded_tracks(12);
+        let mut pending: Vec<(String, bool)> = Vec::new();
+        if let Some(j) = &self.eng.active_job {
+            pending.push((j.label(), true));
+        }
+        pending.extend(self.eng.jobs.iter().take(5).map(|j| (j.label(), false)));
+        let more = self.eng.jobs.len().saturating_sub(5);
+        let t = self.elapsed();
+
+        let mut body = div().flex().flex_col().p(px(6.));
+        if !pending.is_empty() {
+            body = body.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text2()).child("In Progress"));
+            for (i, (label, active)) in pending.into_iter().enumerate() {
+                body = body.child(
+                    div()
+                        .id(("dlp", i))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(34.))
+                        .px(px(10.))
+                        .child(if active {
+                            div().size(px(8.)).rounded_full().bg(accent_h()).opacity(0.4 + 0.6 * ((t * 4.).sin() * 0.5 + 0.5))
+                        } else {
+                            div().size(px(8.)).rounded_full().bg(text3())
+                        })
+                        .child(div().flex_1().truncate().text_size(px(12.5)).text_color(if active { text() } else { text2() }).child(SharedString::from(label))),
+                );
+            }
+            if more > 0 {
+                body = body.child(div().px(px(28.)).pb(px(4.)).text_size(px(11.5)).text_color(text3()).child(format!("and {more} more")));
+            }
+            body = body.child(Self::menu_sep());
+        }
+        body = body.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text2()).child("Recently Downloaded"));
+        if recent.is_empty() {
+            body = body.child(div().px(px(10.)).py(px(10.)).text_color(text3()).child("No downloads yet"));
+        }
+        for (i, (file, title, artist, size)) in recent.into_iter().enumerate() {
+            let f_play = file.clone();
+            let f_del = file.clone();
+            let thumb = self.thumbs.get(&self.eng, &file);
+            let group = SharedString::from(format!("dl{i}"));
+            body = body.child(
+                div()
+                    .id(("dlr", i))
+                    .group(group.clone())
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(44.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.eng.play_filename(&f_play, true);
+                        cx.notify();
+                    }))
+                    .child(match thumb {
+                        Some(p) => img(p).size(px(32.)).rounded(px(4.)).object_fit(ObjectFit::Cover).into_any_element(),
+                        None => art_placeholder(32., 4.).into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_size(px(12.5)).child(SharedString::from(title)))
+                            .child(div().truncate().text_size(px(11.5)).text_color(text2()).child(SharedString::from(artist))),
+                    )
+                    .child(div().text_size(px(11.)).text_color(text3()).child(crate::cache::fmt_mb(size)))
+                    .child(
+                        div()
+                            .id(("dld", i))
+                            .rounded_full()
+                            .p(px(5.))
+                            .opacity(0.)
+                            .group_hover(group, |s| s.opacity(1.))
+                            .hover(|s| s.bg(danger().opacity(0.2)))
+                            .child(icon("trash").size(px(13.)).text_color(danger()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.eng.delete_track_by_filename(&f_del);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        let panel = Self::sheet(380.)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(16.))
+                    .pt(px(14.))
+                    .pb(px(4.))
+                    .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::BOLD).child("Downloads"))
+                    .child(icon_button("dl-close", "x", 12., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleDownloads, cx)))),
+            )
+            .child(div().id("dl-scroll").max_h(px(460.)).overflow_y_scroll().child(body));
+        div()
+            .absolute()
+            .top(px(60.))
+            .right(px(16.))
+            .child(
+                div()
+                    .id("dl-pop")
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(pop_in(panel, ("dl-in", self.modal_epoch), 200)),
+            )
+    }
+
+    // ----- help ---------------------------------------------------------------
+
+    fn render_help(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "macos")]
+        let m = "⌘";
+        #[cfg(not(target_os = "macos"))]
+        let m = "Ctrl+";
+        let groups: [(&str, Vec<(String, &str)>); 4] = [
+            (
+                "Playback",
+                vec![
+                    ("Space".into(), "Play / pause"),
+                    (format!("{m}← / {m}→"), "Previous / next song"),
+                    ("← / →".into(), "Seek 5 s (Shift: 15 s)"),
+                    (format!("{m}↑ / {m}↓"), "Volume"),
+                    ("M".into(), "Mute"),
+                    ("Z / R".into(), "Shuffle / repeat"),
+                    ("G / Shift+G".into(), "A-B loop step / clear"),
+                    ("T".into(), "Sleep timer"),
+                ],
+            ),
+            (
+                "Library",
+                vec![
+                    (format!("{m}F"), "Search"),
+                    ("/".into(), "Filter the song list"),
+                    ("↑ / ↓  ↵".into(), "Select / play"),
+                    ("W / Q".into(), "Play next / add to queue"),
+                    ("Delete".into(), "Delete (or remove from playlist)"),
+                    ("O".into(), "Cycle sort order"),
+                    ("J".into(), "Jump to the playing song"),
+                    (format!("{m}N / {m}O"), "New playlist / import"),
+                ],
+            ),
+            (
+                "Views",
+                vec![
+                    (format!("{m}K"), "Command palette (everything)"),
+                    (format!("{m}L / {m}U"), "Lyrics / Playing Next"),
+                    (format!("{m}Shift+F"), "Full-screen Now Playing"),
+                    (format!("{m}I"), "Listening stats"),
+                    (format!("{m}E"), "EQ & visualizer studio"),
+                    (format!("{m}Shift+C"), "Cinema kinetic lyrics"),
+                    (format!("{m}J"), "Downloads"),
+                    (format!("{m},"), "Settings"),
+                ],
+            ),
+            (
+                "Lyrics & more",
+                vec![
+                    ("L".into(), "Love the playing song"),
+                    ("A".into(), "Go to artist"),
+                    ("[ / ] / \\".into(), "Nudge lyric timing / reset"),
+                    ("S".into(), "Re-sync lyrics"),
+                    ("?".into(), "Explain the current line (Genius)"),
+                    ("Right-click".into(), "Song actions"),
+                    ("Esc / Backspace".into(), "Close / go back"),
+                ],
+            ),
+        ];
+        let mut cols = [div().flex().flex_col().flex_1().min_w_0().gap(px(18.)), div().flex().flex_col().flex_1().min_w_0().gap(px(18.))];
+        for (gi, (title, rows)) in groups.into_iter().enumerate() {
+            let mut col = div().flex().flex_col().gap(px(3.)).child(
+                div().pb(px(4.)).text_size(px(12.)).font_weight(gpui::FontWeight::BOLD).text_color(accent_h()).child(title),
+            );
+            for (k, d) in rows {
+                col = col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(24.))
+                        .child(
+                            div().w(px(120.)).flex_none().flex().child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(hsla(0., 0., 1., 0.08))
+                                    .border_1()
+                                    .border_color(separator())
+                                    .text_size(px(11.))
+                                    .font_family(FONT_MONO)
+                                    .text_color(text())
+                                    .child(SharedString::from(k)),
+                            ),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(text2()).child(d)),
+                );
+            }
+            let c = std::mem::replace(&mut cols[gi % 2], div());
+            cols[gi % 2] = c.child(col);
+        }
+        let [left, right] = cols;
+        let grid = div()
+            .id("help-scroll")
+            .max_h(px(520.))
+            .overflow_y_scroll()
+            .flex()
+            .gap(px(28.))
+            .px(px(22.))
+            .pt(px(6.))
+            .pb(px(22.))
+            .child(left)
+            .child(right);
+        let sheet = Self::sheet(780.)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(22.))
+                    .pt(px(18.))
+                    .pb(px(8.))
+                    .child(div().text_size(px(17.)).font_weight(gpui::FontWeight::BOLD).child("Keyboard Shortcuts"))
+                    .child(icon_button("help-close", "x", 13., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleHelp, cx)))),
+            )
+            .child(grid);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(self.scrim("help-scrim", cx, |p, _| p.eng.show_help = false))
+            .child(self.centered(pop_in(sheet, ("help-in", self.modal_epoch), 240), "help-sheet"))
+    }
+
+    // ----- Genius -------------------------------------------------------------
+
+    fn render_genius(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pop = self.eng.genius_popup.clone().expect("checked by caller");
+        let t = self.elapsed();
+        let mut body = div().flex().flex_col().gap(px(12.)).p(px(22.)).pt(px(6.));
+        body = body.child(
+            div()
+                .pl(px(12.))
+                .border_l_2()
+                .border_color(gold())
+                .font_family(FONT_DISPLAY)
+                .text_size(px(17.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(SharedString::from(format!("“{}”", pop.lyric_line))),
+        );
+        if pop.loading {
+            body = body.child(
+                div().flex().gap(px(6.)).py(px(10.)).children((0..3).map(|i| {
+                    let a = ((t * 5. - i as f32 * 0.7).sin() * 0.5 + 0.5) * 0.8 + 0.2;
+                    div().size(px(7.)).rounded_full().bg(gold()).opacity(a)
+                })),
+            );
+        } else {
+            if !pop.fragment.is_empty() && pop.fragment != pop.lyric_line {
+                body = body.child(div().text_size(px(12.5)).text_color(gold()).child(SharedString::from(pop.fragment.replace('\n', " / "))));
+            }
+            for para in pop.explanation.lines().filter(|l| !l.trim().is_empty()) {
+                body = body.child(div().text_size(px(13.5)).line_height(px(20.)).text_color(hsla(0., 0., 1., 0.85)).child(SharedString::from(para.to_string())));
+            }
+            if !pop.url.is_empty() {
+                let url = pop.url.clone();
+                body = body.child(
+                    div().pt(px(4.)).child(soft_button("genius-open", Some("external"), "Open on Genius").on_click(move |_, _, _| {
+                        crate::spotify::open_url_in_browser(&url);
+                    })),
+                );
+            }
+        }
+        let sheet = Self::sheet(560.)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(22.))
+                    .pt(px(16.))
+                    .pb(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("mic").size(px(15.)).text_color(gold()))
+                            .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text2()).child(SharedString::from(format!("Genius · {}", pop.song_title)))),
+                    )
+                    .child(icon_button("genius-close", "x", 13., text2()).on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.genius_popup = None;
+                        cx.notify();
+                    }))),
+            )
+            .child(div().id("genius-scroll").max_h(px(440.)).overflow_y_scroll().child(body));
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(self.scrim("genius-scrim", cx, |p, _| p.eng.genius_popup = None))
+            .child(self.centered(pop_in(sheet, ("genius-in", self.modal_epoch), 240), "genius-sheet"))
+    }
+
+    // ----- Hyper-Analyze ------------------------------------------------------
+
+    fn render_hyper_info(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let steps: [(&str, &str); 12] = [
+            ("Listens", "decodes the track: loudness, bass & every drum hit"),
+            ("Beat grid", "finds the tempo and downbeats; the camera pulses on real beats"),
+            ("Structure", "repeated lyrics = chorus; energy finds intro, build, drop, bridge"),
+            ("Directs", "calm parts get slow moves; drops and choruses get turns, flashes and echo words"),
+            ("Punches", "the word on the hardest hit gets the impact"),
+            ("Repeats", "every chorus replays its own choreography"),
+            ("Flow", "reads each line's delivery: chopper, fast, melodic, chant, triplets"),
+            ("Words", "rhymes glow gold, held notes shimmer, the hook becomes the echo"),
+            ("Timing", "moves start on a beat; shake and snap scale with the section"),
+            ("Breaks", "instrumental gaps: the camera orbits and hits every beat"),
+            ("Look", "picks the song's own palette, grade and camera feel"),
+            ("Models", "builds 3D models for objects the lyrics name"),
+        ];
+        let mut list = div().flex().flex_col().gap(px(5.));
+        for (i, (k, d)) in steps.iter().enumerate() {
+            list = list.child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(div().w(px(18.)).flex_none().text_size(px(11.)).text_color(text3()).child(format!("{}", i + 1)))
+                    .child(div().w(px(78.)).flex_none().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(gold()).child(*k))
+                    .child(div().flex_1().text_size(px(12.5)).text_color(text2()).child(*d)),
+            );
+        }
+        let mut found = div().flex().flex_col().gap(px(4.));
+        if let Some((_, note)) = self.eng.cinema.hyper_now() {
+            found = found.child(div().text_size(px(12.5)).child(SharedString::from(format!("Right now: {note}"))));
+        }
+        if let Some(plan) = &self.eng.cinema.hyper {
+            found = found.child(div().pt(px(6.)).text_size(px(12.)).font_weight(gpui::FontWeight::BOLD).text_color(accent_h()).child("What it found in this song"));
+            for s in &plan.summary {
+                found = found.child(div().text_size(px(12.5)).text_color(hsla(0., 0., 1., 0.85)).child(SharedString::from(format!("• {s}"))));
+            }
+        } else if self.eng.hyper_running.is_some() {
+            found = found.child(div().text_size(px(12.5)).text_color(accent_h()).child("Analyzing this song right now…"));
+        } else {
+            found = found.child(div().text_size(px(12.5)).text_color(accent_h()).child(if self.eng.lib.hyper_auto_off {
+                "Not analyzed yet. Turn on Auto Hyper-Analyze in Settings, or run it now."
+            } else {
+                "Analyzing in the background; it kicks in within a second or two."
+            }));
+        }
+        let sheet = Self::sheet(620.)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(22.))
+                    .pt(px(16.))
+                    .pb(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("zap").size(px(16.)).text_color(gold()))
+                            .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD).child("Hyper-Analyze")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .child(soft_button("hyper-run", Some("zap"), "Analyze now").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::HyperAnalyze, cx))))
+                            .child(icon_button("hyper-close", "x", 13., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleHyperInfo, cx)))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("hyper-scroll")
+                    .max_h(px(500.))
+                    .overflow_y_scroll()
+                    .px(px(22.))
+                    .pb(px(20.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(div().text_size(px(12.5)).text_color(text2()).child("A deep pass over the whole song that plans the Cinema edit like a music-video editor would, instead of guessing line by line."))
+                    .child(list)
+                    .child(found),
+            );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(self.scrim("hyper-scrim", cx, |p, _| p.eng.show_hyper_info = false))
+            .child(self.centered(pop_in(sheet, ("hyper-in", self.modal_epoch), 240), "hyper-sheet"))
+    }
+}

@@ -403,6 +403,7 @@ impl CinemaGpu {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_to_frame(
         &mut self,
         uniforms: &GpuUniforms,
@@ -416,9 +417,78 @@ impl CinemaGpu {
     ) -> bool {
         let cols = area.width as usize;
         let rows = area.height as usize;
+        if cols * rows == 0 {
+            return true;
+        }
+        let mut u = *uniforms;
+        u.cols = cols as u32;
+        u.rows = rows as u32;
+        self.run_cells(&u, words, glyphs, shocks, parts, edges, |cells| {
+            let buf = f.buffer_mut();
+            for r in 0..rows {
+                let y = area.y + r as u16;
+                let row_off = r * cols;
+                for c in 0..cols {
+                    let gc = cells[row_off + c];
+                    let ch = char::from_u32(gc.codepoint).unwrap_or(' ');
+                    let bg = Color::Indexed((gc.bg_rgb & 255) as u8);
+                    let cell = &mut buf[(area.x + c as u16, y)];
+                    if ch == ' ' {
+                        cell.set_char(' ').set_style(Style::default().bg(bg));
+                    } else {
+                        let fg = Color::Rgb(
+                            ((gc.fg_rgb >> 16) & 255) as u8,
+                            ((gc.fg_rgb >> 8) & 255) as u8,
+                            (gc.fg_rgb & 255) as u8,
+                        );
+                        let mut st = Style::default().fg(fg).bg(bg);
+                        if (gc.flags & 1) != 0 {
+                            st = st.add_modifier(Modifier::BOLD);
+                        }
+                        cell.set_char(ch).set_style(st);
+                    }
+                }
+            }
+        })
+        .is_some()
+    }
+
+    /// Backdrop-only dispatch for native renderers: `uniforms.flags` should carry bit 16
+    /// (true-colour output). Fills `out` with one `0xRRGGBB` per cell, row-major.
+    pub fn dispatch_rgb(
+        &mut self,
+        uniforms: &GpuUniforms,
+        shocks: &[GpuShockwave],
+        out: &mut Vec<u32>,
+    ) -> bool {
+        if uniforms.cols == 0 || uniforms.rows == 0 {
+            return false;
+        }
+        self.run_cells(uniforms, &[], &[], shocks, &[], &[], |cells| {
+            out.clear();
+            out.extend(cells.iter().map(|c| c.bg_rgb));
+        })
+        .is_some()
+    }
+
+    /// Uploads the scene, runs the shader over `uniforms.cols`×`uniforms.rows` cells and
+    /// hands the read-back cells to `read`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_cells<R>(
+        &mut self,
+        uniforms: &GpuUniforms,
+        words: &[GpuWord],
+        glyphs: &[u32],
+        shocks: &[GpuShockwave],
+        parts: &[GpuParticle],
+        edges: &[GpuEdge],
+        read: impl FnOnce(&[GpuCell]) -> R,
+    ) -> Option<R> {
+        let cols = uniforms.cols as usize;
+        let rows = uniforms.rows as usize;
         let cell_count = cols * rows;
         if cell_count == 0 {
-            return true;
+            return None;
         }
         self.ensure_output_cap(cell_count);
 
@@ -474,45 +544,18 @@ impl CinemaGpu {
             let _ = tx.send(res);
         });
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        let mapped_ok = rx.recv().ok().and_then(|r| r.ok()).is_some();
-        if !mapped_ok {
-            return false;
+        if rx.recv().ok().and_then(|r| r.ok()).is_none() {
+            return None;
         }
-
-        {
+        let out = {
             let Ok(data) = slice.get_mapped_range() else {
                 self.staging_buf.unmap();
-                return false;
+                return None;
             };
-            let cells: &[GpuCell] = bytemuck::cast_slice(&data);
-            let buf = f.buffer_mut();
-            for r in 0..rows {
-                let y = area.y + r as u16;
-                let row_off = r * cols;
-                for c in 0..cols {
-                    let gc = cells[row_off + c];
-                    let ch = char::from_u32(gc.codepoint).unwrap_or(' ');
-                    let bg = Color::Indexed((gc.bg_rgb & 255) as u8);
-                    let cell = &mut buf[(area.x + c as u16, y)];
-                    if ch == ' ' {
-                        cell.set_char(' ').set_style(Style::default().bg(bg));
-                    } else {
-                        let fg = Color::Rgb(
-                            ((gc.fg_rgb >> 16) & 255) as u8,
-                            ((gc.fg_rgb >> 8) & 255) as u8,
-                            (gc.fg_rgb & 255) as u8,
-                        );
-                        let mut st = Style::default().fg(fg).bg(bg);
-                        if (gc.flags & 1) != 0 {
-                            st = st.add_modifier(Modifier::BOLD);
-                        }
-                        cell.set_char(ch).set_style(st);
-                    }
-                }
-            }
-        }
+            read(bytemuck::cast_slice(&data))
+        };
         self.staging_buf.unmap();
-        true
+        Some(out)
     }
 
     #[cfg(test)]

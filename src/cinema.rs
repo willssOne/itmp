@@ -401,6 +401,8 @@ pub struct CinemaState {
     gpu_retry_at: Option<std::time::Instant>,
     gpu_words: Vec<GpuWord>,
     gpu_glyphs: Vec<u32>,
+    /// The real characters behind `gpu_glyphs` (one per glyph), for native renderers
+    gpu_chars: Vec<char>,
     gpu_shocks: Vec<GpuShockwave>,
     gpu_parts: Vec<GpuParticle>,
     gpu_edges: Vec<GpuEdge>,
@@ -495,6 +497,7 @@ impl Default for CinemaState {
             gpu_retry_at: None,
             gpu_words: Vec::with_capacity(MAX_GPU_WORDS),
             gpu_glyphs: Vec::with_capacity(1024),
+            gpu_chars: Vec::with_capacity(512),
             gpu_shocks: Vec::with_capacity(MAX_GPU_SHOCKS),
             gpu_parts: Vec::with_capacity(MAX_GPU_PARTS),
             gpu_edges: Vec::with_capacity(MAX_GPU_EDGES),
@@ -2611,6 +2614,40 @@ impl CinemaState {
         if area.width < 12 || area.height < 6 {
             return;
         }
+        let Some(uniforms) =
+            self.prepare_scene(t, fx, pos, bass, phase, area.width as usize, area.height as usize)
+        else {
+            return;
+        };
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.dispatch_to_frame(
+                &uniforms,
+                &self.gpu_words,
+                &self.gpu_glyphs,
+                &self.gpu_shocks,
+                &self.gpu_parts,
+                &self.gpu_edges,
+                f,
+                area,
+            );
+        }
+    }
+
+    /// Runs the camera / choreography for one frame and fills the GPU scene lists
+    /// (words, particles, edges, shockwaves) for a `cols`×`rows` cell grid, where every
+    /// cell is 2×4 square "pixels". Returns the shader uniforms, or `None` when there's
+    /// nothing to draw (no GPU, no lyrics).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_scene(
+        &mut self,
+        t: &Theme,
+        fx: &Effects,
+        pos: f64,
+        bass: f32,
+        phase: f32,
+        cols: usize,
+        rows: usize,
+    ) -> Option<GpuUniforms> {
         // Hyper look: the song's own palette
         let look = self
             .hyper
@@ -2645,11 +2682,9 @@ impl CinemaState {
             }
         }
         if self.gpu.is_none() || self.lines.is_empty() {
-            return;
+            return None;
         }
 
-        let cols = area.width as usize;
-        let rows = area.height as usize;
         let pw = (cols * 2) as f32;
         let ph = (rows * 4) as f32;
         let cx = pw * 0.5;
@@ -3029,6 +3064,7 @@ impl CinemaState {
         // 4. Build 3D Ray-Plane Words (with fly-in choreography, GPU explosions & TextFX!)
         self.gpu_words.clear();
         self.gpu_glyphs.clear();
+        self.gpu_chars.clear();
         let mut char_cursor: u32 = 0;
 
         for word in &self.words {
@@ -3224,6 +3260,7 @@ impl CinemaState {
                 let packed = pack_glyph_5x7(glyph_5x7(ch));
                 self.gpu_glyphs.push(packed[0]);
                 self.gpu_glyphs.push(packed[1]);
+                self.gpu_chars.push(ch);
             }
 
             let (color, word_prio): (Color, u32) = if is_exploding {
@@ -3326,6 +3363,7 @@ impl CinemaState {
                 push_flat_word(
                     &mut self.gpu_words,
                     &mut self.gpu_glyphs,
+                    &mut self.gpu_chars,
                     &mut char_cursor,
                     &label,
                     b_pos,
@@ -3381,6 +3419,7 @@ impl CinemaState {
                             let packed = pack_glyph_5x7(glyph_5x7(ch));
                             self.gpu_glyphs.push(packed[0]);
                             self.gpu_glyphs.push(packed[1]);
+                            self.gpu_chars.push(ch);
                         }
                         let fade_in = (since / 0.08).clamp(0.0, 1.0) as f64;
                         let col = if wl.echo_outline {
@@ -3523,19 +3562,44 @@ impl CinemaState {
             col_duo_b: look.as_ref().map(|l| [l.duo_b[0] as f32 / 255.0, l.duo_b[1] as f32 / 255.0, l.duo_b[2] as f32 / 255.0, 1.0]).unwrap_or([1.0; 4]),
         };
 
-        if let Some(gpu) = self.gpu.as_mut() {
-            gpu.dispatch_to_frame(
-                &uniforms,
-                &self.gpu_words,
-                &self.gpu_glyphs,
-                &self.gpu_shocks,
-                &self.gpu_parts,
-                &self.gpu_edges,
-                f,
-                area,
-            );
+        Some(uniforms)
+    }
+
+    /// The scene built by the last [`Cinema::prepare_scene`].
+    pub fn scene(&self) -> CineScene<'_> {
+        CineScene {
+            words: &self.gpu_words,
+            chars: &self.gpu_chars,
+            parts: &self.gpu_parts,
+            edges: &self.gpu_edges,
+            shocks: &self.gpu_shocks,
         }
     }
+
+    /// Smooth full-colour backdrop for the last prepared scene: one `0xRRGGBB` per cell,
+    /// drawn without the lyrics, sparks or models (a native renderer paints those itself).
+    pub fn render_backdrop_rgb(&mut self, uniforms: &GpuUniforms, out: &mut Vec<u32>) -> bool {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return false;
+        };
+        let mut u = *uniforms;
+        u.word_count = 0;
+        u.part_count = 0;
+        u.edge_count = 0;
+        u.flags |= 16;
+        gpu.dispatch_rgb(&u, &self.gpu_shocks, out)
+    }
+}
+
+/// One frame of the 3D lyric scene, already projected into the cell grid's pixel space
+/// (cols×2 by rows×4).
+pub struct CineScene<'a> {
+    pub words: &'a [GpuWord],
+    /// Characters for every word: `words[i]` uses `chars[char_offset..char_offset + char_len]`
+    pub chars: &'a [char],
+    pub parts: &'a [GpuParticle],
+    pub edges: &'a [GpuEdge],
+    pub shocks: &'a [GpuShockwave],
 }
 
 type ProjCtx = ([f32; 3], [f32; 3], [f32; 3], [f32; 3], f32, f32, f32, f32, f32, f32);
@@ -3545,6 +3609,7 @@ type ProjCtx = ([f32; 3], [f32; 3], [f32; 3], [f32; 3], f32, f32, f32, f32, f32,
 fn push_flat_word(
     words: &mut Vec<GpuWord>,
     glyphs: &mut Vec<u32>,
+    chars_out: &mut Vec<char>,
     cursor: &mut u32,
     chars: &[char],
     pos: [f32; 3],
@@ -3586,6 +3651,7 @@ fn push_flat_word(
         let packed = pack_glyph_5x7(glyph_5x7(ch));
         glyphs.push(packed[0]);
         glyphs.push(packed[1]);
+        chars_out.push(ch);
     }
     let inv = 1.0 / scale.max(0.05);
     let (r, d) = (v_scale(right, inv), v_scale(down, inv));
@@ -3669,6 +3735,52 @@ fn glyph_5x7(c: char) -> [u8; 7] {
 mod tests {
     use super::*;
     use crate::lyrics::LrcWord;
+
+    /// The terminal renderer and the app renderer share `prepare_scene`: drive both on a GPU
+    /// (skipped when there is none) and check the terminal frame gets lyric dots and the
+    /// true-colour backdrop is a full, non-dithered image.
+    #[test]
+    fn tui_and_native_paths_render_the_same_scene() {
+        if CinemaGpu::init_detailed().is_err() {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        }
+        let words: Vec<LrcWord> = ["Lost", "in", "space"]
+            .iter()
+            .enumerate()
+            .map(|(i, w)| LrcWord { text: (*w).into(), start: i as f64 * 0.3, end: i as f64 * 0.3 + 0.28, is_adlib: false })
+            .collect();
+        let lines = vec![LrcLine { time_sec: 0.0, text: "Lost in space".into(), words, aligned: true, audio_matched: true }];
+        let mut st = CinemaState::default();
+        st.ensure_scene("test-tui", "Test", &lines);
+        let theme = Theme::for_preset(crate::theme::ThemePreset::ALL[0]);
+        let fx = Effects::default();
+        for k in 0..30 {
+            st.tick(1.0 / 30.0, 0.5 + k as f64 / 30.0, 0.3, true, &lines);
+        }
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 34)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            st.render(f, &theme, &fx, 1.5, 0.3, 1.0, area);
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let braille = buf
+            .content
+            .iter()
+            .filter(|c| c.symbol().chars().any(|ch| ('\u{2801}'..='\u{28FF}').contains(&ch)))
+            .count();
+        assert!(braille > 20, "terminal cinema drew no lyric dots ({braille})");
+
+        let u = st.prepare_scene(&theme, &fx, 1.5, 0.3, 1.0, 120, 40).expect("scene");
+        assert!(!st.scene().words.is_empty(), "scene has no words");
+        let total: usize = st.scene().words.iter().map(|w| w.char_len as usize).sum();
+        assert!(st.scene().chars.len() >= total, "missing characters for words");
+        let mut rgb = Vec::new();
+        assert!(st.render_backdrop_rgb(&u, &mut rgb));
+        assert_eq!(rgb.len(), 120 * 40);
+        assert!(rgb.iter().any(|&c| c > 255), "backdrop came back as palette indices, not RGB");
+    }
 
     #[test]
     fn procedural_3d_choreography_turns_180_and_triggers_props_and_money_rain() {

@@ -2105,6 +2105,91 @@ impl App {
         self.set_notice(format!("Deleted '{title}'"));
     }
 
+    // Small library edits shared by the terminal and desktop UIs.
+
+    fn create_playlist(&mut self, name: &str) -> bool {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return false;
+        }
+        self.edit(|lib| lib.playlists.push(Playlist { name: name.clone(), tracks: Vec::new() }));
+        self.set_notice(format!("Created playlist '{name}'"));
+        true
+    }
+
+    fn add_file_to_playlist(&mut self, pl_idx: usize, fname: &str) {
+        let Some(pl_name) = self.lib.playlists.get(pl_idx).map(|p| p.name.clone()) else {
+            return;
+        };
+        self.edit(|lib| add_track_to_playlist(lib, &pl_name, fname));
+        self.set_notice(format!("Added to playlist '{pl_name}'"));
+    }
+
+    fn remove_file_from_playlist(&mut self, pl_idx: usize, fname: &str) {
+        let removed = self.edit(|lib| match lib.playlists.get_mut(pl_idx) {
+            Some(pl) => match pl.tracks.iter().position(|x| x == fname) {
+                Some(i) => {
+                    pl.tracks.remove(i);
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        });
+        if removed {
+            self.rebuild_track_list();
+            self.set_notice("Removed from playlist");
+        }
+    }
+
+    fn delete_playlist(&mut self, pl_idx: usize) {
+        let Some(name) = self.lib.playlists.get(pl_idx).map(|p| p.name.clone()) else {
+            return;
+        };
+        self.edit(|lib| {
+            lib.playlists.remove(pl_idx);
+        });
+        if let View::Playlist(i) = self.view {
+            if i == pl_idx {
+                self.view = View::AllTracks;
+            } else if i > pl_idx {
+                self.view = View::Playlist(i - 1);
+            }
+        }
+        self.rebuild_track_list();
+        self.set_notice(format!("Deleted playlist '{name}'"));
+    }
+
+    /// Queues a song: `next` puts it at the front, otherwise at the back.
+    fn enqueue(&mut self, fname: &str, next: bool) {
+        if next {
+            self.queue.push_front(fname.to_string());
+        } else {
+            self.queue.push_back(fname.to_string());
+        }
+        let t = self.lib.entries.get(fname).map(|e| e.title.clone()).unwrap_or_else(|| fname.to_string());
+        if matches!(self.view, View::Queue) {
+            self.rebuild_track_list();
+        }
+        self.set_notice(if next { format!("Play next: {t}") } else { format!("Added to queue: {t}") });
+    }
+
+    fn unlink_spotify_collection(&mut self, i: usize) {
+        if let Some(SpotifyCollection { kind: SpotifyCollectionKind::PublicUrl { url }, name, .. }) =
+            self.spotify_cols.get(i).cloned()
+        {
+            self.spotify.saved_links.retain(|l| l.url != url);
+            let _ = save_spotify_session(&self.spotify);
+            self.spotify_cols.remove(i);
+            if self.spotify_cols.is_empty() {
+                self.spotify_col_state.select(None);
+            } else {
+                self.spotify_col_state.select(Some(i.min(self.spotify_cols.len() - 1)));
+            }
+            self.status = format!("Unlinked Spotify playlist '{name}'");
+        }
+    }
+
     fn open_genius_for_lyric(&mut self, lrc_idx: usize) {
         let Some(line) = self.lrc_lines.get(lrc_idx).cloned() else {
             return;
@@ -3295,10 +3380,14 @@ impl App {
         }
         self.last_pb_poll = now;
         self.pb = self.player.poll_state();
-        if !self.pb.active || self.pb.paused || (self.smooth_pos - self.pb.pos).abs() > 0.045 {
+        // Phase-locked clock: the frame clock runs freely between polls and is steered gently
+        // toward mpv's position, so lyrics move smoothly instead of snapping back and forth on
+        // every ~45 ms of IPC jitter. Real jumps (seek, track change, stalls) still snap.
+        let err = self.pb.pos - self.smooth_pos;
+        if !self.pb.active || self.pb.paused || err.abs() > 0.30 {
             self.smooth_pos = self.pb.pos;
         } else {
-            self.smooth_pos = self.smooth_pos * 0.25 + self.pb.pos * 0.75;
+            self.smooth_pos += err * 0.35;
         }
         if let Some(cur) = self.player.current_file.clone() {
             if self.pb.dur > 1.0 {
@@ -5887,15 +5976,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                 let name = app.input_buf.trim().to_string();
                                 app.input_buf.clear();
                                 app.input_mode = InputMode::Normal;
-                                if !name.is_empty() {
-                                    app.edit(|lib| {
-                                        lib.playlists.push(Playlist {
-                                            name: name.clone(),
-                                            tracks: Vec::new(),
-                                        })
-                                    });
-                                    app.status = format!("Created playlist '{name}'");
-                                }
+                                app.create_playlist(&name);
                             }
                             KeyCode::Backspace => {
                                 app.input_buf.pop();
@@ -5960,11 +6041,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                 KeyCode::Up | KeyCode::Char('k') => app.move_cursor(-1),
                                 KeyCode::Enter => {
                                     if let Some(idx) = app.playlist_pick_state.selected() {
-                                        if let Some(pl) = app.lib.playlists.get(idx) {
-                                            let pl_name = pl.name.clone();
-                                            app.edit(|lib| add_track_to_playlist(lib, &pl_name, &fname));
-                                            app.status = format!("Added to playlist '{pl_name}'");
-                                        }
+                                        app.add_file_to_playlist(idx, &fname);
                                     }
                                     app.input_mode = InputMode::Normal;
                                 }
@@ -6083,17 +6160,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             }
                             KeyCode::Char('W') => {
                                 if let Some(fname) = app.selected_track() {
-                                    app.queue.push_front(fname.clone());
-                                    let t = app
-                                        .lib
-                                        .entries
-                                        .get(&fname)
-                                        .map(|e| e.title.clone())
-                                        .unwrap_or(fname);
-                                    if matches!(app.view, View::Queue) {
-                                        app.rebuild_track_list();
-                                    }
-                                    app.set_notice(format!("Play next: {t}"));
+                                    app.enqueue(&fname, true);
                                 }
                             }
                             KeyCode::Char('C') if app.queue_is_focused() => {
@@ -6442,17 +6509,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             }
                             KeyCode::Char('Q') => {
                                 if let Some(fname) = app.selected_track() {
-                                    app.queue.push_back(fname.clone());
-                                    let t = app
-                                        .lib
-                                        .entries
-                                        .get(&fname)
-                                        .map(|e| e.title.clone())
-                                        .unwrap_or(fname);
-                                    if matches!(app.view, View::Queue) {
-                                        app.rebuild_track_list();
-                                    }
-                                    app.set_notice(format!("Added to queue: {t}"));
+                                    app.enqueue(&fname, false);
                                 }
                             }
                             KeyCode::Char('N') => {
@@ -6503,22 +6560,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                             app.start_spotify_download_track(i, false);
                                         }
                                     } else if let Some(i) = app.spotify_col_state.selected() {
-                                        if let Some(SpotifyCollection {
-                                            kind: SpotifyCollectionKind::PublicUrl { url },
-                                            name,
-                                            ..
-                                        }) = app.spotify_cols.get(i).cloned()
-                                        {
-                                            app.spotify.saved_links.retain(|l| l.url != url);
-                                            let _ = save_spotify_session(&app.spotify);
-                                            app.spotify_cols.remove(i);
-                                            if app.spotify_cols.is_empty() {
-                                                app.spotify_col_state.select(None);
-                                            } else {
-                                                app.spotify_col_state.select(Some(i.min(app.spotify_cols.len() - 1)));
-                                            }
-                                            app.status = format!("Unlinked Spotify playlist '{name}'");
-                                        }
+                                        app.unlink_spotify_collection(i);
                                     }
                                 } else if let View::Playlist(idx) = app.view {
                                     if let Some(sel) = app.track_state.selected() {

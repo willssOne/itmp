@@ -2,17 +2,25 @@
 //!
 //! `crate::App` stays the engine (library, mpv, downloads, lyrics, stats, scrobbling).
 //! This module only draws it and routes clicks/keys into the engine's existing methods.
+//! Engine state is the source of truth: when an engine action opens a view, prompt or
+//! popup (via `view`, `input_mode`, `show_*`), the GUI notices and draws it.
 
 mod bar;
+mod cinema;
 mod input;
 mod library;
 mod lyrics;
+mod overlays;
+mod pages;
 mod queue;
+mod settings;
+mod stats;
+mod studio;
 mod style;
 mod thumbs;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -23,7 +31,7 @@ use gpui::{
     SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
-use crate::{App as Engine, Focus, View};
+use crate::{App as Engine, ButtonAction, Focus, InputMode, View};
 use input::{InputEvent, TextInput};
 use style::*;
 
@@ -35,6 +43,8 @@ actions!(
         PrevTrack,
         SeekForward,
         SeekBack,
+        SeekForwardLong,
+        SeekBackLong,
         VolumeUp,
         VolumeDown,
         FocusSearch,
@@ -42,7 +52,42 @@ actions!(
         ToggleQueue,
         ToggleFullPlayer,
         Dismiss,
-        Quit
+        GoBack,
+        Quit,
+        OpenPalette,
+        ToggleHelp,
+        OpenSettings,
+        OpenStats,
+        OpenStudio,
+        OpenCinema,
+        ToggleDownloads,
+        NewPlaylist,
+        ImportMusic,
+        FilterLibrary,
+        LikeCurrent,
+        ToggleMute,
+        ToggleShuffle,
+        CycleRepeat,
+        NudgeEarlier,
+        NudgeLater,
+        NudgeReset,
+        ResyncLyrics,
+        GoToArtist,
+        JumpToPlaying,
+        StepAbLoop,
+        ClearAbLoop,
+        CycleSleep,
+        CycleSort,
+        PlayNextSelected,
+        QueueSelected,
+        DeleteSelected,
+        PlaySelected,
+        SelectUp,
+        SelectDown,
+        ExplainLyric,
+        CinemaCamera,
+        CinemaBackdrops,
+        CinemaHud
     ]
 );
 
@@ -66,6 +111,11 @@ struct SmoothScroll {
 impl SmoothScroll {
     fn new() -> Self {
         Self { offset: 0., target: 0., viewport: Rc::new(Cell::new(600.)), content: 0., last_wheel: None }
+    }
+
+    /// Same viewport probe, scrolled back to the top.
+    fn reset(&mut self) {
+        *self = SmoothScroll { viewport: self.viewport.clone(), ..SmoothScroll::new() };
     }
 
     /// Scrollbar opacity: visible while scrolling, then fades out.
@@ -95,6 +145,16 @@ impl SmoothScroll {
         }
     }
 
+    /// Glide so that the band `top..top+h` is visible.
+    fn reveal(&mut self, top: f32, h: f32) {
+        let vh = self.viewport.get();
+        if top < self.target + 8. {
+            self.target = (top - 8.).max(0.);
+        } else if top + h > self.target + vh - 8. {
+            self.target = (top + h - vh + 8.).min(self.max());
+        }
+    }
+
     /// Advances the glide; returns true while still moving.
     fn step(&mut self, dt: f32) -> bool {
         self.target = self.target.clamp(0., self.max());
@@ -110,19 +170,50 @@ impl SmoothScroll {
     }
 }
 
+/// Which text prompt / modal the engine's `input_mode` is asking for (for change detection).
+fn mode_key(m: &InputMode) -> u8 {
+    match m {
+        InputMode::Normal => 0,
+        InputMode::Search => 1,
+        InputMode::Import => 2,
+        InputMode::SpotifyClientId => 3,
+        InputMode::SpotifyAddUrl => 4,
+        InputMode::LastFmCreds => 5,
+        InputMode::ListenBrainzToken => 6,
+        InputMode::NewPlaylist => 7,
+        InputMode::AddToPlaylist(_) => 8,
+        InputMode::SearchResults => 9,
+        InputMode::LibraryFilter => 10,
+        InputMode::CommandPalette => 11,
+    }
+}
+
+fn is_prompt(m: &InputMode) -> bool {
+    (2..=7).contains(&mode_key(m))
+}
+
 pub struct Player {
     eng: Engine,
     focus: FocusHandle,
     search: Entity<TextInput>,
-    panel: Panel,
-    /// Bumped to replay the entrance animation of views/panels.
+    /// Text field of the modal prompts (import, new playlist, logins).
+    prompt: Entity<TextInput>,
+    palette_q: Entity<TextInput>,
+    filter_q: Entity<TextInput>,
+    /// Bumped to replay the entrance animation of views/panels/modals.
     view_epoch: usize,
     panel_epoch: usize,
+    modal_epoch: usize,
     full_player: bool,
     full_epoch: usize,
+    last_view: View,
+    last_panel: Panel,
+    last_mode: u8,
     /// Row highlight only after the user picks a row (the engine always has one selected).
     row_picked: bool,
     list: SmoothScroll,
+    /// Measured height of free-form pages (artist, stats, settings...) for `list`.
+    page_h: Rc<Cell<f32>>,
     queue_scroll: SmoothScroll,
     lyr: lyrics::LyricsAnim,
     full_lyr: lyrics::LyricsAnim,
@@ -132,6 +223,14 @@ pub struct Player {
     full_seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     vol_drag: bool,
     vol_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// EQ band being dragged, and each band's slider bounds.
+    eq_drag: Option<usize>,
+    eq_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    ctx_menu: Option<overlays::CtxMenu>,
+    popover: Option<overlays::Popover>,
+    /// Song to add to the playlist being created from a song's menu.
+    popover_pending_file: Option<String>,
+    cinema: cinema::Surface,
     thumbs: thumbs::Thumbs,
     last_frame: Instant,
     started: Instant,
@@ -143,15 +242,69 @@ impl Player {
     fn new(env_max_mb: Option<u64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let eng = Engine::new(env_max_mb);
         let search = cx.new(|cx| TextInput::new("Search", cx));
+        let prompt = cx.new(|cx| TextInput::new("", cx));
+        let palette_q = cx.new(|cx| TextInput::new("Search actions, views, effects, themes…", cx));
+        let filter_q = cx.new(|cx| TextInput::new("Filter", cx));
         let mut subs = Vec::new();
-        subs.push(cx.subscribe_in(&search, window, |this, input, ev: &InputEvent, window, cx| {
-            match ev {
-                InputEvent::Submit(q) => this.run_search(q.clone(), cx),
-                InputEvent::Cancel => {
-                    input.update(cx, |i, cx| i.set_text("", cx));
-                    window.focus(&this.focus);
-                }
+        subs.push(cx.subscribe_in(&search, window, |this, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Submit(q) => this.run_search(q.clone(), cx),
+            InputEvent::Cancel => {
+                input.update(cx, |i, cx| i.set_text("", cx));
+                window.focus(&this.focus);
             }
+            _ => {}
+        }));
+        subs.push(cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Submit(text) => {
+                this.submit_prompt(text.clone(), cx);
+                window.focus(&this.focus);
+            }
+            InputEvent::Cancel => {
+                this.close_modal(cx);
+                window.focus(&this.focus);
+            }
+            _ => {}
+        }));
+        subs.push(cx.subscribe_in(&palette_q, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Changed(q) => {
+                this.eng.input_buf = q.clone();
+                this.eng.palette_state.select(Some(0));
+                cx.notify();
+            }
+            InputEvent::Up => this.palette_move(-1, cx),
+            InputEvent::Down => this.palette_move(1, cx),
+            InputEvent::Submit(_) => {
+                let sel = this.eng.palette_state.selected().unwrap_or(0);
+                window.focus(&this.focus);
+                this.palette_run(sel, cx);
+            }
+            InputEvent::Cancel => {
+                this.close_modal(cx);
+                window.focus(&this.focus);
+            }
+        }));
+        subs.push(cx.subscribe_in(&filter_q, window, |this, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Changed(q) => {
+                this.eng.library_filter = q.clone();
+                this.eng.rebuild_track_list();
+                this.list.target = 0.;
+                cx.notify();
+            }
+            InputEvent::Submit(_) => {
+                this.eng.input_mode = InputMode::Normal;
+                if !this.eng.track_list.is_empty() {
+                    this.play_row(0, cx);
+                }
+                window.focus(&this.focus);
+            }
+            InputEvent::Cancel => {
+                input.update(cx, |i, cx| i.set_text("", cx));
+                this.eng.trigger_button(ButtonAction::ClearLibraryFilter);
+                window.focus(&this.focus);
+                cx.notify();
+            }
+            InputEvent::Down => window.focus(&this.focus),
+            InputEvent::Up => {}
         }));
         // Save the listening session and stop mpv however the app exits.
         // Closing the window drops this entity before `quit` runs, so do the same work on release.
@@ -176,17 +329,25 @@ impl Player {
         let focus = cx.focus_handle();
         focus.focus(window);
         let now = Instant::now();
-        Self {
+        let last_view = eng.view.clone();
+        let mut p = Self {
             eng,
             focus,
             search,
-            panel: Panel::Lyrics,
+            prompt,
+            palette_q,
+            filter_q,
             view_epoch: 0,
             panel_epoch: 0,
+            modal_epoch: 0,
             full_player: false,
             full_epoch: 0,
+            last_view,
+            last_panel: Panel::Lyrics,
+            last_mode: 0,
             row_picked: false,
             list: SmoothScroll::new(),
+            page_h: Rc::new(Cell::new(0.)),
             queue_scroll: SmoothScroll::new(),
             lyr: lyrics::LyricsAnim::new(),
             full_lyr: lyrics::LyricsAnim::new(),
@@ -195,12 +356,20 @@ impl Player {
             full_seek_bounds: Rc::new(Cell::new(Bounds::default())),
             vol_drag: false,
             vol_bounds: Rc::new(Cell::new(Bounds::default())),
+            eq_drag: None,
+            eq_bounds: Rc::new(RefCell::new(vec![Bounds::default(); crate::eq::BANDS])),
+            ctx_menu: None,
+            popover: None,
+            popover_pending_file: None,
+            cinema: cinema::Surface::new(),
             thumbs: thumbs::Thumbs::default(),
             last_frame: now,
             started: now,
             _poll: poll,
             _subs: subs,
-        }
+        };
+        p.last_panel = p.panel();
+        p
     }
 
     fn is_playing(&self) -> bool {
@@ -211,19 +380,32 @@ impl Player {
         self.started.elapsed().as_secs_f32()
     }
 
+    fn panel(&self) -> Panel {
+        if self.eng.show_queue_pane {
+            Panel::Queue
+        } else if self.eng.show_lyrics_pane {
+            Panel::Lyrics
+        } else {
+            Panel::None
+        }
+    }
+
     // ----- navigation -------------------------------------------------------
 
     fn go(&mut self, view: View, cx: &mut Context<Self>) {
-        if self.eng.view != view {
-            self.view_epoch += 1;
-            self.row_picked = false;
-            self.list = SmoothScroll { viewport: self.list.viewport.clone(), ..SmoothScroll::new() };
-        }
         self.eng.view = view;
         self.eng.focus = Focus::Main;
-        self.eng.input_mode = crate::InputMode::Normal;
+        self.eng.input_mode = InputMode::Normal;
         self.eng.rebuild_track_list();
         self.full_player = false;
+        self.ctx_menu = None;
+        cx.notify();
+    }
+
+    /// Runs an engine button action, closing transient menus first.
+    fn act(&mut self, a: ButtonAction, cx: &mut Context<Self>) {
+        self.ctx_menu = None;
+        self.eng.trigger_button(a);
         cx.notify();
     }
 
@@ -237,15 +419,50 @@ impl Player {
         self.row_picked = false;
         if matches!(self.eng.view, View::Search) {
             self.view_epoch += 1;
-            self.list = SmoothScroll { viewport: self.list.viewport.clone(), ..SmoothScroll::new() };
+            self.list.reset();
         }
         self.full_player = false;
         cx.notify();
     }
 
     fn set_panel(&mut self, p: Panel, cx: &mut Context<Self>) {
-        self.panel = if self.panel == p { Panel::None } else { p };
-        self.panel_epoch += 1;
+        let next = if self.panel() == p { Panel::None } else { p };
+        self.eng.show_lyrics_pane = next == Panel::Lyrics;
+        self.eng.show_queue_pane = next == Panel::Queue;
+        cx.notify();
+    }
+
+    fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.eng.input_mode = InputMode::Normal;
+        self.eng.input_buf.clear();
+        cx.notify();
+    }
+
+    /// Enter in one of the modal prompts: same handling as the terminal UI's Enter key.
+    fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        let mode = std::mem::replace(&mut self.eng.input_mode, InputMode::Normal);
+        let raw = text.trim().to_string();
+        self.eng.input_buf.clear();
+        if !raw.is_empty() {
+            match mode {
+                InputMode::Import => self.eng.start_smart_import(raw),
+                InputMode::SpotifyClientId => self.eng.start_spotify_login(raw),
+                InputMode::SpotifyAddUrl => self.eng.start_spotify_add_public_url(raw),
+                InputMode::LastFmCreds => self.eng.start_lastfm_login(raw),
+                InputMode::ListenBrainzToken => self.eng.start_listenbrainz_login(raw),
+                InputMode::NewPlaylist => {
+                    if self.eng.create_playlist(&raw) {
+                        // "New Playlist…" from a song's menu also adds that song.
+                        if let Some(f) = self.popover_pending_file.take() {
+                            let ix = self.eng.lib.playlists.len() - 1;
+                            self.eng.add_file_to_playlist(ix, &f);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.popover_pending_file = None;
         cx.notify();
     }
 
@@ -284,13 +501,6 @@ impl Player {
         cx.notify();
     }
 
-    fn add_to_queue(&mut self, fname: &str, cx: &mut Context<Self>) {
-        self.eng.queue.push_back(fname.to_string());
-        let t = self.eng.lib.entries.get(fname).map(|e| e.title.clone()).unwrap_or_default();
-        self.eng.set_notice(format!("Playing next: {t}"));
-        cx.notify();
-    }
-
     fn seek_to_fraction(&mut self, frac: f32) {
         let dur = self.eng.pb.dur;
         if dur > 0. {
@@ -307,59 +517,18 @@ impl Player {
         self.eng.pb.pos = t.max(0.);
     }
 
-    // ----- actions ----------------------------------------------------------
+    fn seek_by(&mut self, d: f64, cx: &mut Context<Self>) {
+        let t = self.eng.smooth_pos + d;
+        self.seek_to(t);
+        cx.notify();
+    }
 
-    fn on_toggle_play(&mut self, _: &TogglePlay, _: &mut Window, cx: &mut Context<Self>) {
-        self.eng.trigger_button(crate::ButtonAction::PlayPause);
-        cx.notify();
-    }
-    fn on_next(&mut self, _: &NextTrack, _: &mut Window, cx: &mut Context<Self>) {
-        self.eng.trigger_button(crate::ButtonAction::Next);
-        cx.notify();
-    }
-    fn on_prev(&mut self, _: &PrevTrack, _: &mut Window, cx: &mut Context<Self>) {
-        self.eng.trigger_button(crate::ButtonAction::Prev);
-        cx.notify();
-    }
-    fn on_seek_fwd(&mut self, _: &SeekForward, _: &mut Window, cx: &mut Context<Self>) {
-        let t = self.eng.smooth_pos + 5.;
-        self.seek_to(t);
-        cx.notify();
-    }
-    fn on_seek_back(&mut self, _: &SeekBack, _: &mut Window, cx: &mut Context<Self>) {
-        let t = self.eng.smooth_pos - 5.;
-        self.seek_to(t);
-        cx.notify();
-    }
-    fn on_vol_up(&mut self, _: &VolumeUp, _: &mut Window, cx: &mut Context<Self>) {
-        let v = self.eng.player.volume + 5;
-        self.eng.set_volume_saved(v);
-        cx.notify();
-    }
-    fn on_vol_down(&mut self, _: &VolumeDown, _: &mut Window, cx: &mut Context<Self>) {
-        let v = self.eng.player.volume - 5;
-        self.eng.set_volume_saved(v);
-        cx.notify();
-    }
-    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
-        self.full_player = false;
-        window.focus(&self.search.focus_handle(cx));
-        cx.notify();
-    }
-    fn on_toggle_lyrics(&mut self, _: &ToggleLyrics, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_panel(Panel::Lyrics, cx);
-    }
-    fn on_toggle_queue(&mut self, _: &ToggleQueue, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_panel(Panel::Queue, cx);
-    }
-    fn on_toggle_full(&mut self, _: &ToggleFullPlayer, _: &mut Window, cx: &mut Context<Self>) {
-        self.open_full_player(!self.full_player, cx);
-    }
-    fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.full_player {
-            self.open_full_player(false, cx);
+    /// Selected song of a library list (Songs, Loved, a playlist).
+    fn selected_file(&self) -> Option<String> {
+        if !matches!(self.eng.view, View::AllTracks | View::Liked | View::Playlist(_) | View::Queue) {
+            return None;
         }
-        window.focus(&self.focus);
+        self.eng.track_state.selected().and_then(|i| self.eng.track_list.get(i).cloned())
     }
 
     fn open_full_player(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -374,16 +543,63 @@ impl Player {
         cx.notify();
     }
 
+    /// Esc: close the top-most thing that is open, else step back a page.
+    fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.ctx_menu.take().is_some() || self.popover.take().is_some() {
+        } else if self.eng.show_help {
+            self.eng.show_help = false;
+        } else if self.eng.genius_popup.is_some() {
+            self.eng.genius_popup = None;
+        } else if self.eng.show_downloads_menu {
+            self.eng.show_downloads_menu = false;
+        } else if self.eng.show_hyper_info {
+            self.eng.show_hyper_info = false;
+        } else if !matches!(self.eng.input_mode, InputMode::Normal | InputMode::SearchResults | InputMode::Search) {
+            self.close_modal(cx);
+        } else if self.full_player {
+            self.open_full_player(false, cx);
+        } else if matches!(self.eng.view, View::Cinema) {
+            self.eng.trigger_button(ButtonAction::Home);
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        if !self.eng.library_filter.is_empty()
+            && matches!(self.eng.view, View::AllTracks | View::Liked | View::Playlist(_))
+        {
+            self.filter_q.update(cx, |i, cx| i.set_text("", cx));
+            self.eng.trigger_button(ButtonAction::ClearLibraryFilter);
+        } else if matches!(self.eng.view, View::Album) {
+            self.eng.trigger_button(ButtonAction::AlbumBack);
+        } else if matches!(self.eng.view, View::Settings) && self.eng.spotify_open_col.is_some() {
+            self.eng.spotify_open_col = None;
+            self.eng.spotify_tracks.clear();
+        } else if matches!(
+            self.eng.view,
+            View::Stats | View::Artist | View::Visualizer | View::Cinema | View::Settings | View::Search | View::Queue
+        ) {
+            self.eng.trigger_button(ButtonAction::Home);
+        }
+        cx.notify();
+    }
+
     // ----- per-frame engine tick + animation ---------------------------------
 
     /// Runs the engine and advances animations. Returns true while something is moving.
-    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         self.eng.poll_worker();
         self.eng.tick_playback();
         self.thumbs.pump(&self.eng, cx);
+        self.sync_with_engine(window, cx);
+        self.apply_theme();
+
         let mut moving = self.list.step(dt);
         moving |= self.queue_scroll.step(dt);
         let pos = self.eng.lyric_position();
@@ -392,8 +608,120 @@ impl Player {
             moving |= self.full_lyr.step(dt, &self.eng, pos);
         }
         let toast = self.eng.status_at.elapsed() < Duration::from_millis(4200) && !self.eng.status.is_empty();
-        moving || self.is_playing() || toast || self.eng.busy || self.eng.active_job.is_some() || self.seek_drag.is_some()
+        let live_view = matches!(self.eng.view, View::Visualizer | View::Cinema);
+        moving
+            || self.is_playing()
+            || toast
+            || self.eng.busy
+            || self.eng.active_job.is_some()
+            || self.seek_drag.is_some()
+            || self.eq_drag.is_some()
+            || live_view
+            || self.eng.artist_loading_name.is_some()
+            || self.eng.album_loading_name.is_some()
     }
+
+    /// Reacts to engine-side changes of view, panel and prompt mode.
+    fn sync_with_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.eng.view != self.last_view {
+            self.last_view = self.eng.view.clone();
+            self.view_epoch += 1;
+            self.row_picked = false;
+            self.list.reset();
+            self.ctx_menu = None;
+            if !matches!(self.eng.view, View::Cinema) {
+                self.cinema.reset();
+            }
+        }
+        let panel = self.panel();
+        if panel != self.last_panel {
+            self.last_panel = panel;
+            self.panel_epoch += 1;
+        }
+        let key = mode_key(&self.eng.input_mode);
+        if key != self.last_mode {
+            self.last_mode = key;
+            self.modal_epoch += 1;
+            self.ctx_menu = None;
+            if is_prompt(&self.eng.input_mode) {
+                let buf = self.eng.input_buf.clone();
+                self.prompt.update(cx, |i, cx| i.set_text(buf, cx));
+                window.focus(&self.prompt.focus_handle(cx));
+            } else {
+                match self.eng.input_mode {
+                    InputMode::CommandPalette => {
+                        self.eng.input_buf.clear();
+                        self.palette_q.update(cx, |i, cx| i.set_text("", cx));
+                        window.focus(&self.palette_q.focus_handle(cx));
+                    }
+                    InputMode::Search => {
+                        // The engine's "search" button: use the sidebar field instead.
+                        self.eng.input_mode = InputMode::Normal;
+                        self.last_mode = 0;
+                        self.full_player = false;
+                        window.focus(&self.search.focus_handle(cx));
+                    }
+                    InputMode::LibraryFilter => {
+                        let f = self.eng.library_filter.clone();
+                        self.filter_q.update(cx, |i, cx| i.set_text(f, cx));
+                        window.focus(&self.filter_q.focus_handle(cx));
+                    }
+                    InputMode::Normal => {
+                        if !self.search.focus_handle(cx).is_focused(window)
+                            && !self.filter_q.focus_handle(cx).is_focused(window)
+                        {
+                            window.focus(&self.focus);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The accent follows the theme preset, the "Monochrome" look, or the cover tint effect.
+    fn apply_theme(&self) {
+        let fx = &self.eng.lib.effects;
+        let accent = if fx.mono_studio {
+            0xd8d8dc
+        } else if fx.album_tint {
+            self.eng.cover_accent.and_then(tui_color).map(lift_accent).unwrap_or(0xfa2d48)
+        } else if self.eng.lib.theme_preset != crate::theme::ThemePreset::Auto {
+            tui_color(self.eng.theme.accent).map(lift_accent).unwrap_or(0xfa2d48)
+        } else {
+            0xfa2d48
+        };
+        set_accent(accent);
+    }
+
+    fn palette_move(&mut self, d: isize, cx: &mut Context<Self>) {
+        let n = overlays::palette_items(self).len();
+        if n > 0 {
+            let cur = self.eng.palette_state.selected().unwrap_or(0) as isize;
+            self.eng.palette_state.select(Some(((cur + d).rem_euclid(n as isize)) as usize));
+        }
+        cx.notify();
+    }
+
+    fn palette_run(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let items = overlays::palette_items(self);
+        self.eng.input_mode = InputMode::Normal;
+        self.eng.input_buf.clear();
+        if let Some(item) = items.into_iter().nth(ix) {
+            self.run_palette_act(item.act, cx);
+        }
+        cx.notify();
+    }
+}
+
+/// Theme accents can be dark; keep them bright enough to read on the dark UI.
+fn lift_accent(c: u32) -> u32 {
+    let h: gpui::Hsla = gpui::rgb(c).into();
+    let l = h.l.clamp(0.52, 0.72);
+    let s = h.s.max(0.45);
+    let rgba = gpui::hsla(h.h, s, l, 1.).to_rgb();
+    let to = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    (to(rgba.r) << 16) | (to(rgba.g) << 8) | to(rgba.b)
 }
 
 impl Focusable for Player {
@@ -404,38 +732,168 @@ impl Focusable for Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.tick(cx) {
+        if self.tick(window, cx) {
             window.request_animation_frame();
         }
 
-        let body = div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .child(self.render_sidebar(window, cx))
-            .child(self.render_main(cx))
-            .when(self.panel != Panel::None, |d| d.child(self.render_panel(cx)));
+        let cinema = matches!(self.eng.view, View::Cinema);
+        let body = if cinema {
+            div().flex().flex_1().min_h_0().child(self.render_cinema(window, cx))
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_sidebar(window, cx))
+                .child(self.render_main(window, cx))
+                .when(self.panel() != Panel::None && !matches!(self.eng.view, View::Queue), |d| {
+                    d.child(self.render_panel(cx))
+                })
+        };
 
-        div()
+        let root = div()
             .id("root")
             .key_context("Player")
             .track_focus(&self.focus)
-            .on_action(cx.listener(Self::on_toggle_play))
-            .on_action(cx.listener(Self::on_next))
-            .on_action(cx.listener(Self::on_prev))
-            .on_action(cx.listener(Self::on_seek_fwd))
-            .on_action(cx.listener(Self::on_seek_back))
-            .on_action(cx.listener(Self::on_vol_up))
-            .on_action(cx.listener(Self::on_vol_down))
-            .on_action(cx.listener(Self::on_focus_search))
-            .on_action(cx.listener(Self::on_toggle_lyrics))
-            .on_action(cx.listener(Self::on_toggle_queue))
-            .on_action(cx.listener(Self::on_toggle_full))
-            .on_action(cx.listener(Self::on_dismiss))
+            .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.act(ButtonAction::PlayPause, cx)))
+            .on_action(cx.listener(|this, _: &NextTrack, _, cx| this.act(ButtonAction::Next, cx)))
+            .on_action(cx.listener(|this, _: &PrevTrack, _, cx| this.act(ButtonAction::Prev, cx)))
+            .on_action(cx.listener(|this, _: &SeekForward, _, cx| this.seek_by(5., cx)))
+            .on_action(cx.listener(|this, _: &SeekBack, _, cx| this.seek_by(-5., cx)))
+            .on_action(cx.listener(|this, _: &SeekForwardLong, _, cx| this.seek_by(15., cx)))
+            .on_action(cx.listener(|this, _: &SeekBackLong, _, cx| this.seek_by(-15., cx)))
+            .on_action(cx.listener(|this, _: &VolumeUp, _, cx| this.act(ButtonAction::VolUp, cx)))
+            .on_action(cx.listener(|this, _: &VolumeDown, _, cx| this.act(ButtonAction::VolDown, cx)))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.full_player = false;
+                if matches!(this.eng.view, View::Cinema) {
+                    this.eng.trigger_button(ButtonAction::Home);
+                }
+                window.focus(&this.search.focus_handle(cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLyrics, _, cx| this.set_panel(Panel::Lyrics, cx)))
+            .on_action(cx.listener(|this, _: &ToggleQueue, _, cx| this.set_panel(Panel::Queue, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFullPlayer, _, cx| {
+                let open = !this.full_player;
+                this.open_full_player(open, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                this.dismiss(cx);
+                window.focus(&this.focus);
+            }))
+            .on_action(cx.listener(|this, _: &GoBack, _, cx| {
+                if !this.dismiss(cx) {
+                    this.go_back(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenPalette, _, cx| {
+                if matches!(this.eng.input_mode, InputMode::CommandPalette) {
+                    this.close_modal(cx);
+                } else {
+                    this.act(ButtonAction::OpenCommandPalette, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleHelp, _, cx| this.act(ButtonAction::ToggleHelp, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.act(ButtonAction::Settings, cx)))
+            .on_action(cx.listener(|this, _: &OpenStats, _, cx| this.act(ButtonAction::OpenStats, cx)))
+            .on_action(cx.listener(|this, _: &OpenStudio, _, cx| this.act(ButtonAction::OpenVisualizer, cx)))
+            .on_action(cx.listener(|this, _: &OpenCinema, _, cx| {
+                if matches!(this.eng.view, View::Cinema) {
+                    this.act(ButtonAction::Home, cx)
+                } else {
+                    this.full_player = false;
+                    this.act(ButtonAction::OpenCinema, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDownloads, _, cx| this.act(ButtonAction::ToggleDownloads, cx)))
+            .on_action(cx.listener(|this, _: &NewPlaylist, _, cx| this.new_playlist(None, cx)))
+            .on_action(cx.listener(|this, _: &ImportMusic, _, cx| this.act(ButtonAction::Import, cx)))
+            .on_action(cx.listener(|this, _: &FilterLibrary, _, cx| this.act(ButtonAction::StartLibraryFilter, cx)))
+            .on_action(cx.listener(|this, _: &LikeCurrent, _, cx| this.act(ButtonAction::Like, cx)))
+            .on_action(cx.listener(|this, _: &ToggleMute, _, cx| this.act(ButtonAction::ToggleMute, cx)))
+            .on_action(cx.listener(|this, _: &ToggleShuffle, _, cx| this.act(ButtonAction::Shuffle, cx)))
+            .on_action(cx.listener(|this, _: &CycleRepeat, _, cx| this.act(ButtonAction::Repeat, cx)))
+            .on_action(cx.listener(|this, _: &NudgeEarlier, _, cx| {
+                this.eng.adjust_lrc_offset(Some(-50));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NudgeLater, _, cx| {
+                this.eng.adjust_lrc_offset(Some(50));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NudgeReset, _, cx| {
+                this.eng.adjust_lrc_offset(None);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ResyncLyrics, _, cx| {
+                this.eng.resync_lyrics();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &GoToArtist, _, cx| {
+                this.eng.open_selected_or_playing_artist();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &JumpToPlaying, _, cx| this.jump_to_playing(cx)))
+            .on_action(cx.listener(|this, _: &StepAbLoop, _, cx| this.act(ButtonAction::StepAbLoop, cx)))
+            .on_action(cx.listener(|this, _: &ClearAbLoop, _, cx| this.act(ButtonAction::ClearAbLoop, cx)))
+            .on_action(cx.listener(|this, _: &CycleSleep, _, cx| this.act(ButtonAction::CycleSleepTimer, cx)))
+            .on_action(cx.listener(|this, _: &CycleSort, _, cx| this.act(ButtonAction::CycleSort, cx)))
+            .on_action(cx.listener(|this, _: &PlayNextSelected, _, cx| {
+                if let Some(f) = this.selected_file() {
+                    this.eng.enqueue(&f, true);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QueueSelected, _, cx| {
+                if let Some(f) = this.selected_file() {
+                    this.eng.enqueue(&f, false);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DeleteSelected, _, cx| {
+                if let Some(f) = this.selected_file() {
+                    match this.eng.view {
+                        View::Playlist(i) => this.eng.remove_file_from_playlist(i, &f),
+                        _ => this.eng.delete_track_by_filename(&f),
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PlaySelected, _, cx| this.activate_selection(cx)))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.move_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.move_selection(1, cx)))
+            .on_action(cx.listener(|this, _: &ExplainLyric, _, cx| {
+                let pos = this.eng.lyric_position();
+                if let Some(idx) = this.eng.lrc_lines.iter().rposition(|l| l.time_sec <= pos) {
+                    this.eng.open_genius_for_lyric(idx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CinemaCamera, _, cx| {
+                if matches!(this.eng.view, View::Cinema) {
+                    this.act(ButtonAction::CycleCinemaStyle, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CinemaBackdrops, _, cx| {
+                if matches!(this.eng.view, View::Cinema) {
+                    this.act(ButtonAction::ToggleEditBackdrops, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CinemaHud, _, cx| {
+                if matches!(this.eng.view, View::Cinema) {
+                    this.act(ButtonAction::ToggleCinemaHud, cx)
+                }
+            }))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
-                // Clicking anywhere outside the search field returns keys to the player.
-                if !this.search.focus_handle(cx).is_focused(window) {
+                // Clicking anywhere outside a text field returns keys to the player and closes menus.
+                let in_field = this.search.focus_handle(cx).is_focused(window)
+                    || this.filter_q.focus_handle(cx).is_focused(window);
+                if !in_field {
                     window.focus(&this.focus);
+                }
+                if this.ctx_menu.take().is_some() | this.popover.take().is_some() {
+                    cx.notify();
                 }
             }))
             .on_mouse_move(cx.listener(Self::on_drag_move))
@@ -451,12 +909,52 @@ impl Render for Player {
             .text_size(px(13.))
             .child(self.render_bar(cx))
             .child(body)
-            .when(self.full_player, |d| d.child(self.render_full_player(cx)))
-            .child(self.render_toast())
+            .when(self.full_player, |d| d.child(self.render_full_player(cx)));
+
+        root.child(self.render_overlays(window, cx)).child(self.render_toast())
     }
 }
 
 impl Player {
+    fn new_playlist(&mut self, add_file: Option<String>, cx: &mut Context<Self>) {
+        self.ctx_menu = None;
+        self.popover_pending_file = add_file;
+        self.eng.input_buf.clear();
+        self.eng.input_mode = InputMode::NewPlaylist;
+        cx.notify();
+    }
+
+    fn jump_to_playing(&mut self, cx: &mut Context<Self>) {
+        self.eng.trigger_button(ButtonAction::JumpToPlaying);
+        if let Some(i) = self.eng.track_state.selected() {
+            self.row_picked = true;
+            self.list.reveal(library::row_top(i), library::ROW_H);
+        }
+        cx.notify();
+    }
+
+    fn move_selection(&mut self, d: isize, cx: &mut Context<Self>) {
+        self.eng.move_cursor(d);
+        self.row_picked = true;
+        if matches!(self.eng.view, View::AllTracks | View::Liked | View::Playlist(_)) {
+            if let Some(i) = self.eng.track_state.selected() {
+                self.list.reveal(library::row_top(i), library::ROW_H);
+            }
+        }
+        cx.notify();
+    }
+
+    fn activate_selection(&mut self, cx: &mut Context<Self>) {
+        match self.eng.view {
+            View::AllTracks | View::Liked | View::Playlist(_) => {
+                if let Some(i) = self.eng.track_state.selected() {
+                    self.play_row(i, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn render_toast(&self) -> impl IntoElement {
         let age = self.eng.status_at.elapsed().as_secs_f32();
         let visible = age < 4.2 && !self.eng.status.trim().is_empty();
@@ -499,28 +997,78 @@ pub(crate) fn fade_up<E: IntoElement + Styled + 'static>(el: E, id: impl Into<gp
     )
 }
 
+/// Animated pop-in for sheets and menus: fade while growing from 96%.
+pub(crate) fn pop_in<E: IntoElement + Styled + 'static>(el: E, id: impl Into<gpui::ElementId>, ms: u64) -> impl IntoElement {
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(ms)).with_easing(gpui::ease_out_quint()),
+        move |el, d| el.opacity(d).mt(px((1. - d) * 8.)),
+    )
+}
+
 pub fn run(env_max_mb: Option<u64>) {
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
         input::bind_keys(cx);
-        let ctx = Some("Player && !TextInput");
+        let keys = Some("Player && !TextInput");
+        let player = Some("Player");
         #[cfg(target_os = "macos")]
         let m = "cmd";
         #[cfg(not(target_os = "macos"))]
         let m = "ctrl";
+        let k = |s: &str| format!("{m}-{s}");
         cx.bind_keys([
-            KeyBinding::new("space", TogglePlay, ctx),
-            KeyBinding::new("right", SeekForward, ctx),
-            KeyBinding::new("left", SeekBack, ctx),
-            KeyBinding::new(&format!("{m}-right"), NextTrack, Some("Player")),
-            KeyBinding::new(&format!("{m}-left"), PrevTrack, Some("Player")),
-            KeyBinding::new(&format!("{m}-up"), VolumeUp, Some("Player")),
-            KeyBinding::new(&format!("{m}-down"), VolumeDown, Some("Player")),
-            KeyBinding::new(&format!("{m}-f"), FocusSearch, Some("Player")),
-            KeyBinding::new(&format!("{m}-l"), ToggleLyrics, Some("Player")),
-            KeyBinding::new(&format!("{m}-u"), ToggleQueue, Some("Player")),
-            KeyBinding::new(&format!("{m}-shift-f"), ToggleFullPlayer, Some("Player")),
-            KeyBinding::new("escape", Dismiss, ctx),
-            KeyBinding::new(&format!("{m}-q"), Quit, None),
+            KeyBinding::new("space", TogglePlay, keys),
+            KeyBinding::new("right", SeekForward, keys),
+            KeyBinding::new("left", SeekBack, keys),
+            KeyBinding::new("shift-right", SeekForwardLong, keys),
+            KeyBinding::new("shift-left", SeekBackLong, keys),
+            KeyBinding::new(&k("right"), NextTrack, player),
+            KeyBinding::new(&k("left"), PrevTrack, player),
+            KeyBinding::new(&k("up"), VolumeUp, player),
+            KeyBinding::new(&k("down"), VolumeDown, player),
+            KeyBinding::new(&k("f"), FocusSearch, player),
+            KeyBinding::new(&k("l"), ToggleLyrics, player),
+            KeyBinding::new(&k("u"), ToggleQueue, player),
+            KeyBinding::new(&k("shift-f"), ToggleFullPlayer, player),
+            KeyBinding::new(&k("k"), OpenPalette, player),
+            KeyBinding::new(&k("p"), OpenPalette, player),
+            KeyBinding::new("f1", ToggleHelp, player),
+            KeyBinding::new(&k(","), OpenSettings, player),
+            KeyBinding::new(&k("i"), OpenStats, player),
+            KeyBinding::new(&k("e"), OpenStudio, player),
+            KeyBinding::new(&k("shift-c"), OpenCinema, player),
+            KeyBinding::new(&k("j"), ToggleDownloads, player),
+            KeyBinding::new(&k("n"), NewPlaylist, player),
+            KeyBinding::new(&k("o"), ImportMusic, player),
+            KeyBinding::new("escape", Dismiss, keys),
+            KeyBinding::new("backspace", GoBack, keys),
+            KeyBinding::new(&k("["), GoBack, player),
+            KeyBinding::new("/", FilterLibrary, keys),
+            KeyBinding::new("l", LikeCurrent, keys),
+            KeyBinding::new("m", ToggleMute, keys),
+            KeyBinding::new("z", ToggleShuffle, keys),
+            KeyBinding::new("r", CycleRepeat, keys),
+            KeyBinding::new("[", NudgeEarlier, keys),
+            KeyBinding::new("]", NudgeLater, keys),
+            KeyBinding::new("\\", NudgeReset, keys),
+            KeyBinding::new("s", ResyncLyrics, keys),
+            KeyBinding::new("a", GoToArtist, keys),
+            KeyBinding::new("j", JumpToPlaying, keys),
+            KeyBinding::new("g", StepAbLoop, keys),
+            KeyBinding::new("shift-g", ClearAbLoop, keys),
+            KeyBinding::new("t", CycleSleep, keys),
+            KeyBinding::new("o", CycleSort, keys),
+            KeyBinding::new("w", PlayNextSelected, keys),
+            KeyBinding::new("q", QueueSelected, keys),
+            KeyBinding::new("delete", DeleteSelected, keys),
+            KeyBinding::new("enter", PlaySelected, keys),
+            KeyBinding::new("up", SelectUp, keys),
+            KeyBinding::new("down", SelectDown, keys),
+            KeyBinding::new("shift-/", ExplainLyric, keys),
+            KeyBinding::new("c", CinemaCamera, keys),
+            KeyBinding::new("i", CinemaBackdrops, keys),
+            KeyBinding::new("h", CinemaHud, keys),
+            KeyBinding::new(&k("q"), Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx| {
@@ -539,7 +1087,7 @@ pub fn run(env_max_mb: Option<u64>) {
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
-                window_min_size: Some(size(px(860.), px(540.))),
+                window_min_size: Some(size(px(900.), px(580.))),
                 app_id: Some("itmp".into()),
                 ..Default::default()
             },

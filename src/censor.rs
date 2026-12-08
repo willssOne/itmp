@@ -167,6 +167,33 @@ impl Censor {
             .any(|p| !p.is_empty() && self.bad_part(p))
     }
 
+    /// Stars out bad words in a string, keeping their first letter. Only ASCII letters are
+    /// replaced, so byte offsets into the string stay valid.
+    pub fn scrub_str(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut word = String::new();
+        let flush = |word: &mut String, out: &mut String| {
+            if !word.is_empty() && self.bad_part(word) {
+                for (i, c) in word.chars().enumerate() {
+                    out.push(if i > 0 && c.is_ascii_alphanumeric() { '*' } else { c });
+                }
+            } else {
+                out.push_str(word);
+            }
+            word.clear();
+        };
+        for c in text.chars() {
+            if is_word_char(c) {
+                word.push(c);
+            } else {
+                flush(&mut word, &mut out);
+                out.push(c);
+            }
+        }
+        flush(&mut word, &mut out);
+        out
+    }
+
     /// Stars out bad words on the drawn screen, keeping their first letter.
     pub fn scrub(&self, buf: &mut Buffer, skip: &[Rect]) {
         let area = buf.area;
@@ -238,6 +265,14 @@ impl Censor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_str_keeps_offsets_and_first_letter() {
+        let c = Censor::default();
+        let out = c.scrub_str("Oh SHIT, that's fine");
+        assert_eq!(out, "Oh S***, that's fine");
+        assert_eq!(out.len(), "Oh SHIT, that's fine".len());
+    }
 
     #[test]
     fn catches_explicit_words_without_false_positives() {

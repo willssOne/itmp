@@ -283,9 +283,14 @@ impl MpvPlayer {
         let flag = Arc::clone(&self.poller_running);
         thread::spawn(move || {
             while flag.load(Ordering::Relaxed) {
+                // mpv samples `playback-time` somewhere inside the round trip: stamp the
+                // sample at its midpoint, not when the reply finished arriving, so the
+                // extrapolated position isn't systematically late.
+                let t0 = Instant::now();
                 let pb = poll_state_over_ipc(&sock);
+                let stamp = t0 + t0.elapsed() / 2;
                 if let Ok(mut guard) = slot.lock() {
-                    *guard = Some((pb, Instant::now()));
+                    *guard = Some((pb, stamp));
                 }
                 thread::sleep(Duration::from_millis(85));
             }

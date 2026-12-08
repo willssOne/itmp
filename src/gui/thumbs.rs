@@ -22,9 +22,24 @@ pub struct Thumbs {
     ready: HashMap<String, Option<PathBuf>>,
     pending: HashSet<String>,
     wanted: Vec<String>,
+    /// Followed-artist photos already on disk (checked at most every few seconds when missing).
+    artists: HashMap<String, (Option<PathBuf>, std::time::Instant)>,
 }
 
 impl Thumbs {
+    /// Cached photo of an artist (downloaded by the engine when their page was opened).
+    pub fn artist(&mut self, name: &str) -> Option<PathBuf> {
+        let now = std::time::Instant::now();
+        match self.artists.get(name) {
+            Some((Some(p), _)) => return Some(p.clone()),
+            Some((None, at)) if now.duration_since(*at).as_secs() < 5 => return None,
+            _ => {}
+        }
+        let found = crate::art::cached_remote_image(&format!("artist-{name}"));
+        self.artists.insert(name.to_string(), (found.clone(), now));
+        found
+    }
+
     /// Thumbnail for a track's cover if it is ready; queues it otherwise.
     pub fn get(&mut self, eng: &Engine, fname: &str) -> Option<PathBuf> {
         let cover = eng.lib.entries.get(fname)?.cover.as_ref()?;

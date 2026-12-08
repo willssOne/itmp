@@ -3,7 +3,7 @@
 use gpui::{div, hsla, img, prelude::*, px, AnyElement, Context, ObjectFit, ScrollWheelEvent, SharedString};
 
 use super::{bar::bounds_probe_h, library::now_playing_bars, style::*, Player};
-use crate::QueueRowTarget;
+use crate::{ButtonAction, QueueRowTarget, QueueTab};
 
 const ROW_H: f32 = 52.;
 const HEAD_H: f32 = 34.;
@@ -16,17 +16,31 @@ enum Row {
 
 pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl IntoElement {
     let mut rows: Vec<Row> = Vec::new();
-    if let Some(cur) = p.eng.player.current_file.clone() {
+    let history_tab = p.eng.queue_tab == QueueTab::RecentlyPlayed;
+    if history_tab {
+        if !p.eng.history.is_empty() {
+            rows.push(Row::Head("Recently Played".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for f in p.eng.history.iter().rev() {
+            if seen.insert(f.clone()) && p.eng.lib.entries.contains_key(f) {
+                rows.push(Row::Track { file: f.clone(), target: QueueRowTarget::NowPlaying(f.clone()), current: false });
+            }
+            if rows.len() > MAX_UPCOMING {
+                break;
+            }
+        }
+    } else if let Some(cur) = p.eng.player.current_file.clone() {
         rows.push(Row::Head("Now Playing".into()));
         rows.push(Row::Track { file: cur.clone(), target: QueueRowTarget::NowPlaying(cur), current: true });
     }
-    if !p.eng.queue.is_empty() {
+    if !history_tab && !p.eng.queue.is_empty() {
         rows.push(Row::Head("Queue".into()));
         for (i, f) in p.eng.queue.iter().enumerate() {
             rows.push(Row::Track { file: f.clone(), target: QueueRowTarget::Manual(i), current: false });
         }
     }
-    if !p.eng.upcoming.is_empty() {
+    if !history_tab && !p.eng.upcoming.is_empty() {
         rows.push(Row::Head(format!("Continue Playing from {}", p.eng.play_context_source.label())));
         for (i, f) in p.eng.upcoming.iter().take(MAX_UPCOMING).enumerate() {
             rows.push(Row::Track { file: f.clone(), target: QueueRowTarget::Upcoming(i), current: false });
@@ -83,6 +97,8 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
                 let removable = matches!(target, QueueRowTarget::Manual(_) | QueueRowTarget::Upcoming(_));
                 let t_play = target.clone();
                 let t_rm = target.clone();
+                let f_menu = file.clone();
+                let f_hist = file.clone();
                 let group = SharedString::from(format!("q{ix}"));
                 els.push(
                     div()
@@ -102,8 +118,16 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
                         .when(current, |d| d.bg(hsla(0., 0., 1., 0.07)))
                         .hover(|s| s.bg(hover()))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.eng.activate_queue_target(t_play.clone());
+                            if history_tab {
+                                this.eng.play_filename(&f_hist, true);
+                            } else {
+                                this.eng.activate_queue_target(t_play.clone());
+                            }
                             cx.notify();
+                        }))
+                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_ctx_menu(f_menu.clone(), ev.position, cx);
                         }))
                         .child(art)
                         .child(
@@ -170,7 +194,33 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
                     .justify_center()
                     .gap(px(6.))
                     .child(icon("queue").size(px(30.)).text_color(text3()))
-                    .child(div().text_size(px(13.)).text_color(text2()).child("Nothing queued")),
+                    .child(div().text_size(px(13.)).text_color(text2()).child(if history_tab { "Nothing played yet" } else { "Nothing queued" })),
             )
+        })
+}
+
+/// Tabs + Clear above the queue panel.
+pub(super) fn queue_header(p: &Player, cx: &mut Context<Player>) -> impl IntoElement {
+    let tab = p.eng.queue_tab;
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(14.))
+        .pb(px(8.))
+        .child(
+            segmented()
+                .child(segment("qt-next", "Up Next", tab == QueueTab::Queue).on_click(cx.listener(|this, _, _, cx| {
+                    this.queue_scroll.reset();
+                    this.act(ButtonAction::QueueTab(QueueTab::Queue), cx)
+                })))
+                .child(segment("qt-hist", "History", tab == QueueTab::RecentlyPlayed).on_click(cx.listener(|this, _, _, cx| {
+                    this.queue_scroll.reset();
+                    this.act(ButtonAction::QueueTab(QueueTab::RecentlyPlayed), cx)
+                }))),
+        )
+        .child(div().flex_1())
+        .when(tab == QueueTab::Queue && !p.eng.queue.is_empty(), |d| {
+            d.child(soft_button("q-clear", None, "Clear").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ClearQueue, cx))))
         })
 }

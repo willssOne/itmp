@@ -417,7 +417,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Cinematic letterbox bars
     let bar_rows = u.letterbox * f32(u.rows) * 0.11;
     if (bar_rows > 0.25 && (f32(cell_y) + 0.5 < bar_rows || f32(u.rows - cell_y) - 0.5 < bar_rows)) {
-        out_cells[cell_y * u.cols + cell_x] = GpuCell(32u, 0u, pack_bg_ansi256(vec3<f32>(0.0), cell_x, cell_y), 0u);
+        let bar_bg = select(pack_bg_ansi256(vec3<f32>(0.0), cell_x, cell_y), 0u, (u.flags & 16u) != 0u);
+        out_cells[cell_y * u.cols + cell_x] = GpuCell(32u, 0u, bar_bg, 0u);
         return;
     }
 
@@ -490,7 +491,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             img_rgb = vec3<f32>(sample_backdrop_raw(base_uv + o).r, img_rgb.g, sample_backdrop_raw(base_uv - o).b);
         }
         bg_col = img_rgb * u.mood_grade.xyz * (u.bright_scale * vig);
-        if ((cell_y & 1u) == 0u) {
+        if ((cell_y & 1u) == 0u && (u.flags & 16u) == 0u) {
             bg_col *= 0.94;
         }
     } else {
@@ -538,7 +539,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Film grain shimmer
     if (u.fx_b.w > 0.01) {
         let g = hash21(vec2<f32>(f32(cell_x), f32(cell_y)) + vec2<f32>(floor(u.time * 24.0) * 1.7, 0.0)) - 0.5;
-        bg_col += vec3<f32>(g * 0.06 * u.fx_b.w);
+        // (true-colour cells are big once scaled up, so per-cell grain reads as a mesh)
+        bg_col += vec3<f32>(g * select(0.06, 0.012, (u.flags & 16u) != 0u) * u.fx_b.w);
     }
     let flash = clamp(u.cut_flash, 0.0, 1.0);
     if (flash > 0.01) {
@@ -986,6 +988,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    // True-colour mode (native app renderer): no dithering, no glyphs. Ambient dots that
+    // only live in the shader (stars, rays) are folded into the colour by coverage.
+    if ((u.flags & 16u) != 0u) {
+        var tc = bg_col;
+        if (braille_mask != 0u && best_prio <= 2u) {
+            tc = mix(tc, best_fg, f32(countOneBits(braille_mask)) / 8.0 * 0.7);
+        }
+        out_cells[out_idx] = GpuCell(32u, 0u, pack_rgb(tc), 0u);
+        return;
+    }
     out_cells[out_idx] = GpuCell(
         codepoint,
         fg_packed,

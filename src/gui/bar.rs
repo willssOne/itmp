@@ -7,7 +7,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, SharedString, Stateful, Window,
 };
 
-use super::{fade_up, style::*, Player};
+use super::{fade_up, overlays::PopKind, style::*, Player};
 use crate::{ButtonAction, RepeatMode};
 
 /// Records an element's on-screen bounds each frame (for hit-testing drags).
@@ -42,6 +42,27 @@ impl Player {
             let v = (frac_in(self.vol_bounds.get(), ev.position.x) * 100.).round() as i32;
             self.eng.player.set_volume(v);
             cx.notify();
+        } else if let Some(band) = self.eq_drag {
+            let b = self.eq_bounds.borrow().get(band).copied();
+            if let Some(b) = b {
+                self.set_eq_from_y(band, b, ev.position.y);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Sets an EQ band from a vertical position inside its slider (0.5 dB steps, so mpv
+    /// and the library file are only touched when the value actually changes).
+    pub(super) fn set_eq_from_y(&mut self, band: usize, b: Bounds<Pixels>, y: Pixels) {
+        let h = f32::from(b.size.height).max(1.);
+        let frac = 1. - (f32::from(y - b.origin.y) / h).clamp(0., 1.);
+        let (lo, hi) = (crate::eq::MIN_DB, crate::eq::MAX_DB);
+        let db = ((lo + (hi - lo) * frac as f64) * 2.).round() / 2.;
+        if (self.eng.lib.eq.gains[band] - db).abs() > 0.01 || !self.eng.lib.eq.enabled {
+            self.eng.change_eq(|eq| {
+                eq.enabled = true;
+                eq.set_band(band, db);
+            });
         }
     }
 
@@ -54,6 +75,9 @@ impl Player {
             self.vol_drag = false;
             let v = self.eng.player.volume;
             self.eng.set_volume_saved(v);
+            cx.notify();
+        }
+        if self.eq_drag.take().is_some() {
             cx.notify();
         }
     }
@@ -157,6 +181,44 @@ impl Player {
                     cx.notify();
                 }
             }))
+    }
+
+    /// Small capsules for anything unusual about playback right now.
+    fn bar_badges(&self) -> Div {
+        let mut out: Vec<(String, gpui::Hsla)> = Vec::new();
+        let tune = self.eng.lib.tune;
+        if (tune.speed - 1.).abs() > 1e-3 {
+            out.push((tune.speed_label(), accent_h()));
+        }
+        if tune.semitones.abs() > 1e-3 {
+            out.push((tune.pitch_label(), accent_h()));
+        }
+        if let Some(b) = self.eng.ab_loop.badge() {
+            out.push((b, hex(0x64d2ff)));
+        }
+        if let Some(b) = self.eng.sleep_timer.badge() {
+            out.push((b.replace("zZ ", "Sleep "), hex(0xbf5af2)));
+        }
+        if let Some(b) = self.eng.lib.dsp.badge() {
+            out.push((b, hex(0xff9f0a)));
+        }
+        if self.eng.lib.eq.is_active() {
+            out.push(("EQ".into(), hex(0xff9f0a)));
+        }
+        if self.eng.muted_volume.is_some() {
+            out.push(("Muted".into(), danger()));
+        }
+        div().flex().gap(px(5.)).children(out.into_iter().take(4).map(|(label, c)| {
+            div()
+                .px(px(7.))
+                .py(px(1.))
+                .rounded_full()
+                .bg(c.opacity(0.16))
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(c)
+                .child(SharedString::from(label))
+        }))
     }
 
     pub(super) fn render_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -302,13 +364,30 @@ impl Player {
             )
             .child(icon("volume").size(px(15.)).text_color(text2()));
 
-        let lyr_c = if self.panel == super::Panel::Lyrics { accent_h() } else { text2() };
-        let q_c = if self.panel == super::Panel::Queue { accent_h() } else { text2() };
+        let lyr_c = if self.panel() == super::Panel::Lyrics { accent_h() } else { text2() };
+        let q_c = if self.panel() == super::Panel::Queue { accent_h() } else { text2() };
+        let opts_on = self.popover.as_ref().is_some_and(|p| matches!(p.kind, PopKind::Playback));
+        let busy_dl = self.eng.active_job.is_some();
+        let t = self.elapsed();
         let right = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(10.))
+            .child(self.bar_badges())
+            .child(
+                icon_button("btn-opts", "sliders", 15., if opts_on { accent_h() } else { text2() })
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if this.popover.as_ref().is_some_and(|p| matches!(p.kind, PopKind::Playback)) {
+                            this.popover = None;
+                            cx.notify();
+                        } else {
+                            let pos = gpui::point(ev.position.x - px(250.), ev.position.y + px(18.));
+                            this.open_popover(PopKind::Playback, pos, cx);
+                        }
+                    })),
+            )
             .child(volume)
             .child(
                 icon_button("btn-lyrics", "lyrics", 16., lyr_c)
@@ -317,6 +396,27 @@ impl Player {
             .child(
                 icon_button("btn-queue", "queue", 16., q_c)
                     .on_click(cx.listener(|this, _, _, cx| this.set_panel(super::Panel::Queue, cx))),
+            )
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        icon_button("btn-dl", "download", 15., if self.eng.show_downloads_menu { accent_h() } else { text2() })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleDownloads, cx))),
+                    )
+                    .when(busy_dl, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(2.))
+                                .right(px(2.))
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(accent_h())
+                                .opacity(0.5 + 0.5 * ((t * 4.).sin() * 0.5 + 0.5)),
+                        )
+                    }),
             );
 
         div()

@@ -1,6 +1,8 @@
 //! Apple-style dark palette, fonts, icons and small reusable pieces.
 
-use gpui::{div, hsla, prelude::*, px, rgb, svg, Div, Hsla, Rgba, SharedString, Svg};
+use std::cell::Cell;
+
+use gpui::{div, hsla, prelude::*, px, rgb, svg, Div, Hsla, Rgba, SharedString, Stateful, Svg};
 
 /// Window / content background.
 pub fn bg() -> Rgba {
@@ -21,6 +23,13 @@ pub fn lcd() -> Rgba {
 pub fn panel() -> Rgba {
     rgb(0x202022)
 }
+/// Raised surfaces: cards, popovers, sheets.
+pub fn card() -> Hsla {
+    hsla(0., 0., 1., 0.045)
+}
+pub fn popover() -> Hsla {
+    hsla(240. / 360., 0.03, 0.15, 0.98)
+}
 pub fn text() -> Hsla {
     hsla(0., 0., 0.96, 1.)
 }
@@ -39,9 +48,24 @@ pub fn hover() -> Hsla {
 pub fn selected() -> Hsla {
     hsla(0., 0., 1., 0.11)
 }
-/// Apple Music's pink-red.
+pub fn danger() -> Hsla {
+    rgb(0xff453a).into()
+}
+pub fn gold() -> Hsla {
+    rgb(0xffcc4d).into()
+}
+
+thread_local! {
+    /// The accent follows the chosen theme (Apple Music pink-red by default).
+    static ACCENT: Cell<u32> = const { Cell::new(0xfa2d48) };
+}
+
+pub fn set_accent(rgb_hex: u32) {
+    ACCENT.with(|a| a.set(rgb_hex));
+}
+
 pub fn accent() -> Rgba {
-    rgb(0xfa2d48)
+    rgb(ACCENT.with(|a| a.get()))
 }
 pub fn accent_h() -> Hsla {
     accent().into()
@@ -51,46 +75,23 @@ pub fn accent_h() -> Hsla {
 pub const FONT: &str = "Segoe UI Variable Text";
 #[cfg(target_os = "windows")]
 pub const FONT_DISPLAY: &str = "Segoe UI Variable Display";
+#[cfg(target_os = "windows")]
+pub const FONT_MONO: &str = "Cascadia Mono";
 #[cfg(target_os = "macos")]
 pub const FONT: &str = ".SystemUIFont";
 #[cfg(target_os = "macos")]
 pub const FONT_DISPLAY: &str = ".SystemUIFont";
+#[cfg(target_os = "macos")]
+pub const FONT_MONO: &str = "Menlo";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub const FONT: &str = "Inter";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub const FONT_DISPLAY: &str = "Inter";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const FONT_MONO: &str = "DejaVu Sans Mono";
 
 pub fn icon(name: &'static str) -> Svg {
-    svg().path(SharedString::new_static(icon_path(name))).flex_none()
-}
-
-fn icon_path(name: &'static str) -> &'static str {
-    match name {
-        "play" => "icons/play.svg",
-        "pause" => "icons/pause.svg",
-        "next" => "icons/next.svg",
-        "prev" => "icons/prev.svg",
-        "shuffle" => "icons/shuffle.svg",
-        "repeat" => "icons/repeat.svg",
-        "repeat-one" => "icons/repeat-one.svg",
-        "heart" => "icons/heart.svg",
-        "heart-fill" => "icons/heart-fill.svg",
-        "search" => "icons/search.svg",
-        "queue" => "icons/queue.svg",
-        "lyrics" => "icons/lyrics.svg",
-        "volume" => "icons/volume.svg",
-        "volume-low" => "icons/volume-low.svg",
-        "note" => "icons/note.svg",
-        "playlist" => "icons/playlist.svg",
-        "chart" => "icons/chart.svg",
-        "download" => "icons/download.svg",
-        "x" => "icons/x.svg",
-        "plus" => "icons/plus.svg",
-        "chevron-down" => "icons/chevron-down.svg",
-        "expand" => "icons/expand.svg",
-        "clock" => "icons/clock.svg",
-        _ => "icons/note.svg",
-    }
+    svg().path(SharedString::from(format!("icons/{name}.svg"))).flex_none()
 }
 
 /// Embedded icon assets for GPUI's `svg()` element.
@@ -98,10 +99,15 @@ pub struct Assets;
 
 impl gpui::AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if path.starts_with("cine/") {
+            return Ok(super::cinema::glyph_svg(path).map(std::borrow::Cow::Owned));
+        }
         macro_rules! icons {
             ($($name:literal),* $(,)?) => {
                 match path {
                     $(concat!("icons/", $name, ".svg") => Some(include_bytes!(concat!("../../assets/icons/", $name, ".svg")).as_slice()),)*
+                    // Unknown names fall back to the note glyph instead of drawing nothing.
+                    _ if path.starts_with("icons/") => Some(include_bytes!("../../assets/icons/note.svg").as_slice()),
                     _ => None,
                 }
             };
@@ -110,6 +116,10 @@ impl gpui::AssetSource for Assets {
             "play", "pause", "next", "prev", "shuffle", "repeat", "repeat-one", "heart",
             "heart-fill", "search", "queue", "lyrics", "volume", "volume-low", "note",
             "playlist", "chart", "download", "x", "plus", "chevron-down", "expand", "clock",
+            "gear", "sliders", "filter", "film", "user", "disc", "more", "trash", "chevron-left",
+            "chevron-right", "help", "mute", "moon", "loop", "sparkles", "command", "check",
+            "link", "external", "refresh", "info", "gauge", "wave", "inbox", "play-next", "eye",
+            "zap", "minus", "grid", "mic", "palette",
         );
         Ok(bytes.map(std::borrow::Cow::Borrowed))
     }
@@ -120,7 +130,7 @@ impl gpui::AssetSource for Assets {
 }
 
 /// A round, borderless icon button with a soft hover wash.
-pub fn icon_button(id: impl Into<gpui::ElementId>, name: &'static str, size: f32, color: Hsla) -> gpui::Stateful<Div> {
+pub fn icon_button(id: impl Into<gpui::ElementId>, name: &'static str, size: f32, color: Hsla) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -136,7 +146,12 @@ pub fn icon_button(id: impl Into<gpui::ElementId>, name: &'static str, size: f32
 }
 
 /// Filled capsule button ("Play", "Shuffle") like the header buttons in Apple Music.
-pub fn pill_button(id: impl Into<gpui::ElementId>, icon_name: &'static str, label: &'static str, primary: bool) -> gpui::Stateful<Div> {
+pub fn pill_button(
+    id: impl Into<gpui::ElementId>,
+    icon_name: &'static str,
+    label: impl Into<SharedString>,
+    primary: bool,
+) -> Stateful<Div> {
     let (bg, fg) = if primary {
         (accent_h(), hsla(0., 0., 1., 1.))
     } else {
@@ -150,7 +165,7 @@ pub fn pill_button(id: impl Into<gpui::ElementId>, icon_name: &'static str, labe
         .justify_center()
         .gap(px(7.))
         .h(px(32.))
-        .px(px(22.))
+        .px(px(20.))
         .rounded(px(8.))
         .bg(bg)
         .cursor_pointer()
@@ -160,11 +175,166 @@ pub fn pill_button(id: impl Into<gpui::ElementId>, icon_name: &'static str, labe
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(fg)
         .child(icon(icon_name).size(px(13.)).text_color(fg))
-        .child(label)
+        .child(label.into())
+}
+
+/// Quiet rounded button for secondary actions (text, optional leading icon).
+pub fn soft_button(id: impl Into<gpui::ElementId>, icon_name: Option<&'static str>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h(px(28.))
+        .px(px(12.))
+        .rounded(px(7.))
+        .bg(hsla(0., 0., 1., 0.07))
+        .border_1()
+        .border_color(separator())
+        .cursor_pointer()
+        .hover(|s| s.bg(hsla(0., 0., 1., 0.11)))
+        .active(|s| s.bg(hsla(0., 0., 1., 0.15)))
+        .text_size(px(12.5))
+        .text_color(text())
+        .when_some(icon_name, |d, n| d.child(icon(n).size(px(13.)).text_color(text2())))
+        .child(label.into())
+}
+
+/// Capsule toggle chip: filled with the accent when on.
+pub fn chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(26.))
+        .px(px(12.))
+        .rounded_full()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .when(on, |d| d.bg(accent_h()).text_color(hsla(0., 0., 1., 1.)))
+        .when(!on, |d| {
+            d.bg(hsla(0., 0., 1., 0.07))
+                .text_color(text())
+                .hover(|s| s.bg(hsla(0., 0., 1., 0.12)))
+        })
+        .child(label.into())
+}
+
+/// One segment of a segmented control (wrap several in `segmented()`).
+pub fn segment(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .h(px(24.))
+        .px(px(12.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(if on { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
+        .when(on, |d| d.bg(hsla(0., 0., 1., 0.18)).shadow_sm())
+        .when(!on, |d| d.text_color(text2()).hover(|s| s.text_color(text())))
+        .child(label.into())
+}
+
+pub fn segmented() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(8.))
+        .bg(hsla(0., 0., 1., 0.07))
+}
+
+/// iOS-style switch.
+pub fn switch(on: bool) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .w(px(36.))
+        .h(px(21.))
+        .rounded_full()
+        .bg(if on { accent_h() } else { hsla(0., 0., 1., 0.16) })
+        .child(
+            div()
+                .absolute()
+                .top(px(2.))
+                .left(px(if on { 17. } else { 2. }))
+                .size(px(17.))
+                .rounded_full()
+                .bg(hsla(0., 0., 1., 1.))
+                .shadow_sm(),
+        )
+}
+
+/// Grouped settings card (rounded inset list like iOS/macOS settings).
+pub fn group_card() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(10.))
+        .bg(card())
+        .border_1()
+        .border_color(separator())
+        .overflow_hidden()
+}
+
+/// A row inside `group_card()`: title (+ optional detail) on the left, control on the right.
+pub fn group_row(title: impl Into<SharedString>, detail: Option<String>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .min_h(px(46.))
+        .px(px(14.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(separator())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_size(px(13.)).child(title.into()))
+                .when_some(detail, |d, s| {
+                    d.child(div().text_size(px(11.5)).text_color(text2()).child(SharedString::from(s)))
+                }),
+        )
+}
+
+pub fn section_label(label: impl Into<SharedString>) -> Div {
+    div()
+        .pt(px(22.))
+        .pb(px(8.))
+        .px(px(4.))
+        .text_size(px(12.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(text2())
+        .child(label.into())
+}
+
+pub fn page_title(label: impl Into<SharedString>) -> Div {
+    div()
+        .font_family(FONT_DISPLAY)
+        .text_size(px(30.))
+        .font_weight(gpui::FontWeight::BOLD)
+        .child(label.into())
 }
 
 /// Rounded artwork placeholder (a soft gradient square with a music note).
 pub fn art_placeholder(size: f32, radius: f32) -> Div {
+    art_placeholder_icon(size, radius, "note")
+}
+
+pub fn art_placeholder_icon(size: f32, radius: f32, glyph: &'static str) -> Div {
     div()
         .flex()
         .flex_none()
@@ -177,7 +347,7 @@ pub fn art_placeholder(size: f32, radius: f32) -> Div {
             gpui::linear_color_stop(rgb(0x3a3a3e), 0.),
             gpui::linear_color_stop(rgb(0x2a2a2d), 1.),
         ))
-        .child(icon("note").size(px((size * 0.42).max(10.))).text_color(text3()))
+        .child(icon(glyph).size(px((size * 0.42).max(10.))).text_color(text3()))
 }
 
 pub fn fmt_time(secs: f64) -> String {
@@ -192,4 +362,54 @@ pub fn fmt_time(secs: f64) -> String {
 /// Exponential smoothing factor for a frame of `dt` seconds (frame-rate independent).
 pub fn ease_k(dt: f32, speed: f32) -> f32 {
     1. - (-dt * speed).exp()
+}
+
+/// ratatui colour -> GPUI colour (the engine's themes and cover tints are ratatui colours).
+pub fn tui_color(c: ratatui::style::Color) -> Option<u32> {
+    use ratatui::style::Color;
+    Some(match c {
+        Color::Rgb(r, g, b) => ((r as u32) << 16) | ((g as u32) << 8) | b as u32,
+        Color::Indexed(i) => xterm256(i),
+        Color::Black => 0x000000,
+        Color::Red => 0xcd3131,
+        Color::Green => 0x0dbc79,
+        Color::Yellow => 0xe5e510,
+        Color::Blue => 0x2472c8,
+        Color::Magenta => 0xbc3fbc,
+        Color::Cyan => 0x11a8cd,
+        Color::Gray => 0xe5e5e5,
+        Color::DarkGray => 0x666666,
+        Color::LightRed => 0xf14c4c,
+        Color::LightGreen => 0x23d18b,
+        Color::LightYellow => 0xf5f543,
+        Color::LightBlue => 0x3b8eea,
+        Color::LightMagenta => 0xd670d6,
+        Color::LightCyan => 0x29b8db,
+        Color::White => 0xffffff,
+        Color::Reset => return None,
+    })
+}
+
+/// Standard xterm 256-colour palette.
+pub fn xterm256(i: u8) -> u32 {
+    const BASE: [u32; 16] = [
+        0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0, 0x808080,
+        0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+    ];
+    match i {
+        0..=15 => BASE[i as usize],
+        16..=231 => {
+            let n = i - 16;
+            let level = |v: u8| if v == 0 { 0u32 } else { 55 + v as u32 * 40 };
+            (level(n / 36) << 16) | (level((n / 6) % 6) << 8) | level(n % 6)
+        }
+        _ => {
+            let v = 8 + (i as u32 - 232) * 10;
+            (v << 16) | (v << 8) | v
+        }
+    }
+}
+
+pub fn hex(c: u32) -> Hsla {
+    rgb(c).into()
 }

@@ -115,10 +115,64 @@ fn active_line(eng: &Engine, pos: f64) -> Option<usize> {
     eng.lrc_lines.iter().rposition(|l| l.time_sec <= pos)
 }
 
-fn lit_chars(word: &crate::lyrics::LrcWord, pos: f64) -> usize {
-    let frac = (pos - word.start) / (word.end - word.start).max(0.06);
-    let n = word.text.chars().count();
-    ((n as f64 * frac).ceil() as usize).clamp(1, n.max(1))
+fn lerp_a(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    Hsla { a: a.a + (b.a - a.a) * t.clamp(0., 1.), ..b }
+}
+
+/// The line as it should read on screen: the original lyric text when there is one,
+/// otherwise its words.
+fn display_text(line: &crate::lyrics::LrcLine) -> String {
+    if !line.text.trim().is_empty() {
+        line.text.trim().to_string()
+    } else {
+        line.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Byte ranges of each timed word inside the displayed line. Words are located in order in
+/// the original text (case-insensitive); if any can't be found, the words are joined with
+/// spaces instead and the ranges point into that.
+fn word_ranges(line: &crate::lyrics::LrcLine) -> (String, Vec<std::ops::Range<usize>>) {
+    let text = line.text.trim();
+    let lower = text.to_lowercase();
+    // Lower-casing must not shift byte offsets for the mapping to be valid
+    if lower.len() == text.len() && !text.is_empty() {
+        let mut cursor = 0usize;
+        let mut out = Vec::with_capacity(line.words.len());
+        for w in &line.words {
+            let needle = w.text.trim().to_lowercase();
+            if needle.is_empty() {
+                out.push(cursor..cursor);
+                continue;
+            }
+            match lower[cursor..].find(&needle) {
+                // Only spaces / punctuation may sit between two timed words
+                Some(off) if !lower[cursor..cursor + off].chars().any(char::is_alphanumeric) => {
+                    let st = cursor + off;
+                    out.push(st..st + needle.len());
+                    cursor = st + needle.len();
+                }
+                _ => {
+                    out.clear();
+                    break;
+                }
+            }
+        }
+        if out.len() == line.words.len() {
+            return (text.to_string(), out);
+        }
+    }
+    let mut s = String::new();
+    let mut out = Vec::with_capacity(line.words.len());
+    for (wi, w) in line.words.iter().enumerate() {
+        if wi > 0 {
+            s.push(' ');
+        }
+        let st = s.len();
+        s.push_str(&w.text);
+        out.push(st..s.len());
+    }
+    (s, out)
 }
 
 fn white(a: f32) -> Hsla {
@@ -126,6 +180,15 @@ fn white(a: f32) -> Hsla {
 }
 
 impl Player {
+    /// Lyric text as it should be shown: explicit words starred out when Clean lyrics is on.
+    pub(super) fn clean(&self, text: String) -> String {
+        if self.eng.lib.censor {
+            self.eng.censor.scrub_str(&text)
+        } else {
+            text
+        }
+    }
+
     pub(super) fn render_lyrics_body(&mut self, full: bool, cx: &mut Context<Self>) -> AnyElement {
         let pos = self.eng.lyric_position();
         let nudge = self
@@ -181,46 +244,67 @@ impl Player {
         for (i, line) in lines.iter().enumerate() {
             let e = anim.emph.get(i).copied().unwrap_or(0.);
             // While scrolling by hand everything stays readable.
-            let base = if manual { 0.55_f32.max(0.3 + 0.7 * e) } else { 0.28 + 0.72 * e };
+            // Lines fade a little more the further they are from the one being sung
+            let dist = active.map(|a| (a as f32 - i as f32).abs().min(5.)).unwrap_or(0.);
+            let base = if manual { 0.55_f32.max(0.3 + 0.7 * e) } else { (0.27 - dist * 0.025) + (0.73 + dist * 0.025) * e };
             let text_el: AnyElement = if line.words.is_empty() || active != Some(i) {
-                let text = if line.words.is_empty() {
-                    line.text.clone()
-                } else {
-                    line.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
-                };
+                let text = self.clean(display_text(line));
                 let text = if text.trim().is_empty() { "♪".to_string() } else { text };
                 div().text_color(white(base)).child(SharedString::from(text)).into_any_element()
             } else {
-                let sung = white(0.28 + 0.72 * e);
-                let waiting = white(0.28 + 0.14 * e);
-                let mut s = String::new();
+                let sung = white(0.30 + 0.70 * e);
+                let waiting = white(0.30 + 0.22 * e);
+                // Highlight the words where they sit in the original line, so contractions,
+                // quotes and punctuation read exactly as written ("doesn't", not "doesn 't").
+                let (s, ranges) = word_ranges(line);
+                let s = self.clean(s);
                 let mut hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
-                for (wi, w) in line.words.iter().enumerate() {
-                    if wi > 0 {
-                        s.push(' ');
+                let mut prev_end = 0usize;
+                let mut prev_lit = true;
+                for (w, r) in line.words.iter().zip(&ranges) {
+                    let (start, end) = (r.start, r.end);
+                    // Gap before this word (spaces, punctuation) follows the previous word
+                    if start > prev_end {
+                        hl.push((prev_end..start, HighlightStyle { color: Some(if prev_lit { sung } else { waiting }), ..Default::default() }));
                     }
-                    let start = s.len();
-                    s.push_str(&w.text);
-                    let end = s.len();
                     let style = |c: Hsla| HighlightStyle {
                         color: Some(c),
                         font_style: w.is_adlib.then_some(FontStyle::Italic),
                         ..Default::default()
                     };
+                    let wt = &s[start..end];
                     if pos >= w.end {
                         hl.push((start..end, style(sung)));
                     } else if pos < w.start {
                         hl.push((start..end, style(waiting)));
                     } else {
-                        let cut = lit_chars(w, pos);
-                        let split = start + w.text.char_indices().nth(cut).map(|(b, _)| b).unwrap_or(w.text.len());
-                        if split > start {
-                            hl.push((start..split, style(sung)));
+                        // Smooth sweep: fully lit, one or two part-lit letters, then waiting
+                        let frac = ((pos - w.start) / (w.end - w.start).max(0.06)).clamp(0., 1.) as f32;
+                        let sweep = wt.chars().count() as f32 * frac;
+                        let mut run: Option<(usize, usize, u32)> = None;
+                        for (k, (b, ch)) in wt.char_indices().enumerate() {
+                            let t = (sweep - k as f32).clamp(0., 1.);
+                            let q = (t * 16.).round() as u32;
+                            let (b0, b1) = (start + b, start + b + ch.len_utf8());
+                            match run.as_mut() {
+                                Some((_, e, rq)) if *rq == q => *e = b1,
+                                _ => {
+                                    if let Some((s0, e0, rq)) = run.take() {
+                                        hl.push((s0..e0, style(lerp_a(waiting, sung, rq as f32 / 16.))));
+                                    }
+                                    run = Some((b0, b1, q));
+                                }
+                            }
                         }
-                        if end > split {
-                            hl.push((split..end, style(waiting)));
+                        if let Some((s0, e0, rq)) = run {
+                            hl.push((s0..e0, style(lerp_a(waiting, sung, rq as f32 / 16.))));
                         }
                     }
+                    prev_end = end;
+                    prev_lit = pos >= w.end;
+                }
+                if s.len() > prev_end {
+                    hl.push((prev_end..s.len(), HighlightStyle { color: Some(if prev_lit { sung } else { waiting }), ..Default::default() }));
                 }
                 div()
                     .text_color(waiting)
@@ -257,6 +341,11 @@ impl Player {
                         .size_full(),
                     )
                     .child(text_el)
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.eng.open_genius_for_lyric(i);
+                        cx.notify();
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.seek_to(seek_t);
                         this.lyr.manual = None;
@@ -294,7 +383,7 @@ impl Player {
             }
             _ => None,
         };
-        let panel_bg = match (self.panel, tint) {
+        let panel_bg = match (self.panel(), tint) {
             (Panel::Lyrics, Some(t)) => gpui::linear_gradient(
                 180.,
                 gpui::linear_color_stop(t, 0.),
@@ -302,15 +391,17 @@ impl Player {
             ),
             _ => Hsla::from(panel()).into(),
         };
-        let title = match self.panel {
+        let title = match self.panel() {
             Panel::Queue => "Playing Next",
             _ => "Lyrics",
         };
-        let body: AnyElement = match self.panel {
+        let body: AnyElement = match self.panel() {
             Panel::Queue => queue::render_queue(self, cx).into_any_element(),
             _ => self.render_lyrics_body(false, cx),
         };
-        let expand = self.eng.player.current_file.is_some() && self.panel == Panel::Lyrics;
+        let expand = self.eng.player.current_file.is_some() && self.panel() == Panel::Lyrics;
+        let has_lyrics = expand && !self.eng.lrc_lines.is_empty();
+        let pending = self.eng.player.current_file.as_deref().is_some_and(|f| self.eng.aligner.is_pending(f));
         let p = div()
             .flex()
             .flex_col()
@@ -327,14 +418,39 @@ impl Player {
                     .justify_between()
                     .h(px(46.))
                     .px(px(18.))
-                    .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::BOLD).child(title))
-                    .when(expand, |d| {
-                        d.child(
-                            icon_button("lyrics-expand", "expand", 14., white(0.7))
-                                .on_click(cx.listener(|this, _, _, cx| this.open_full_player(true, cx))),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::BOLD).child(title))
+                            .when(pending, |d| d.child(div().text_size(px(11.)).text_color(accent_h()).child("syncing…"))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .when(has_lyrics, |d| {
+                                d.child(
+                                    icon_button("lyrics-explain", "help", 14., white(0.7)).on_click(cx.listener(|this, _, _, cx| {
+                                        let pos = this.eng.lyric_position();
+                                        if let Some(idx) = this.eng.lrc_lines.iter().rposition(|l| l.time_sec <= pos) {
+                                            this.eng.open_genius_for_lyric(idx);
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .when(expand, |d| {
+                                d.child(
+                                    icon_button("lyrics-expand", "expand", 14., white(0.7))
+                                        .on_click(cx.listener(|this, _, _, cx| this.open_full_player(true, cx))),
+                                )
+                            }),
+                    ),
             )
+            .when(self.panel() == Panel::Queue, |d| d.child(queue::queue_header(self, cx)))
             .child(div().flex_1().min_h_0().child(body));
 
         p.with_animation(

@@ -1,0 +1,382 @@
+//! Settings: storage, lyrics & audio options, scrobbling, Spotify links, and the look
+//! (effect presets, themes, visualizer and cinema styles, individual effects).
+
+use gpui::{div, hsla, img, prelude::*, px, Context, Div, ObjectFit, SharedString, Window};
+
+use super::{style::*, Player};
+use crate::{ButtonAction, SettingsTab};
+
+fn row_switch(id: &'static str, title: &'static str, detail: Option<String>, on: bool) -> gpui::Stateful<Div> {
+    group_row(title, detail).id(id).cursor_pointer().hover(|s| s.bg(hover())).child(switch(on))
+}
+
+fn section(label: &'static str, card: Div) -> Div {
+    div().flex().flex_col().child(section_label(label)).child(card)
+}
+
+impl Player {
+    pub(super) fn render_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.eng.settings_tab;
+        let seg = segmented()
+            .child(segment("set-gen", "General", tab == SettingsTab::General).on_click(cx.listener(|this, _, _, cx| {
+                this.list.reset();
+                this.act(ButtonAction::SettingsTab(SettingsTab::General), cx)
+            })))
+            .child(segment("set-fx", "Look & Effects", tab == SettingsTab::Effects).on_click(cx.listener(|this, _, _, cx| {
+                this.list.reset();
+                this.act(ButtonAction::SettingsTab(SettingsTab::Effects), cx)
+            })));
+        let header = div().flex().items_end().justify_between().child(page_title("Settings")).child(seg);
+        let body = match tab {
+            SettingsTab::General => self.settings_general(cx),
+            SettingsTab::Effects => self.settings_effects(cx),
+        };
+        let page = div()
+            .flex()
+            .flex_col()
+            .px(px(32.))
+            .pt(px(32.))
+            .pb(px(48.))
+            .child(div().max_w(px(860.)).w_full().flex().flex_col().child(header).child(body));
+        self.scroll_page("settings", page, cx)
+    }
+
+    fn settings_general(&mut self, cx: &mut Context<Self>) -> Div {
+        let used = crate::cache::total_cache_bytes(&self.eng.lib);
+        let max = self.eng.max_bytes.max(1);
+        let ratio = (used as f64 / max as f64).clamp(0., 1.) as f32;
+        let liked = self.eng.lib.entries.values().filter(|e| e.liked).count();
+        let dir = self.eng.dir.display().to_string();
+        let dir_open = self.eng.dir.clone();
+
+        let storage = group_card()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(14.))
+                    .border_b_1()
+                    .border_color(separator())
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(div().text_size(px(13.)).child(SharedString::from(format!(
+                                "{} of {}",
+                                crate::cache::fmt_mb(used),
+                                crate::cache::fmt_mb(self.eng.max_bytes)
+                            ))))
+                            .child(div().text_size(px(12.)).text_color(text2()).child(format!("{} songs · {liked} loved", self.eng.lib.entries.len()))),
+                    )
+                    .child(
+                        div()
+                            .h(px(8.))
+                            .rounded_full()
+                            .bg(hsla(0., 0., 1., 0.08))
+                            .child(div().h_full().w(gpui::relative(ratio.max(0.01))).rounded_full().bg(if ratio > 0.92 { danger() } else { accent_h() })),
+                    )
+                    .child(div().text_size(px(11.)).text_color(text3()).child(SharedString::from("Loved songs are never removed when the cache is pruned."))),
+            )
+            .child(
+                group_row("Cache limit", Some("Oldest songs are pruned past this size".into()))
+                    .child(icon_button("cache-dec", "minus", 12., text()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::CacheDec, cx))))
+                    .child(div().w(px(76.)).text_center().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(crate::cache::fmt_mb(self.eng.max_bytes)))
+                    .child(icon_button("cache-inc", "plus", 12., text()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::CacheInc, cx)))),
+            )
+            .child(
+                group_row("Music folder", Some(dir))
+                    .child(soft_button("open-dir", Some("external"), "Show").on_click(move |_, _, _| {
+                        crate::spotify::open_url_in_browser(&dir_open.to_string_lossy());
+                    }))
+                    .child(soft_button("prune", Some("trash"), "Prune Now").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::PruneCache, cx))))
+                    .child(soft_button("import", Some("inbox"), "Import…").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::Import, cx)))),
+            );
+
+        let lib = &self.eng.lib;
+        let sync_ok = crate::sync::available();
+        let s51_ok = crate::surround::available();
+        let hyper_detail = if lib.hyper_auto_off {
+            "Off: run it per song from the command palette".to_string()
+        } else if let Some(f) = &self.eng.hyper_running {
+            format!("Analyzing {}", f.rsplit(['/', '\\']).next().unwrap_or(f))
+        } else {
+            format!("{} song plans ready · plans Cinema's camera from the music", self.eng.hyper_stats.0)
+        };
+        let audio = group_card()
+            .child(
+                group_row(
+                    "Word-level lyric sync",
+                    Some(if sync_ok { "On: Whisper aligns every word to the vocals".into() } else { "Off: needs a one-time Whisper setup".into() }),
+                )
+                .when(sync_ok, |d| d.child(icon("check").size(px(15.)).text_color(accent_h())))
+                .when(!sync_ok, |d| d.child(soft_button("setup-sync", Some("download"), "Set Up").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetupWhisperSync, cx))))),
+            )
+            .child(
+                row_switch("censor", "Clean lyrics", Some("Stars out explicit words and mutes them during playback".into()), lib.censor)
+                    .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCensor, cx))),
+            )
+            .when(lib.censor, |d| {
+                d.child(
+                    group_row("Censor sound", None).child(chip("censor-style", lib.censor_style.label(), true).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::CensorStyle, cx)))),
+                )
+            })
+            .child(row_switch("hyper", "Auto Hyper-Analyze", Some(hyper_detail), !lib.hyper_auto_off).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleHyperAuto, cx))))
+            .child(
+                group_row(
+                    "AI 5.1 Surround",
+                    Some(if s51_ok { "Upmixes to Dolby Digital 5.1 for surround systems".into() } else { "Needs a one-time model download".into() }),
+                )
+                .when(!s51_ok, |d| d.child(soft_button("setup-51", Some("download"), "Set Up").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetupSurround51, cx)))))
+                .child(div().id("s51-sw").cursor_pointer().child(switch(lib.surround_51)).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleSurround51, cx)))),
+            );
+
+        // Scrobbling
+        let sc = &self.eng.scrobble;
+        let mut scrob = group_card();
+        {
+            let l = &sc.lastfm;
+            let mut r = group_row(
+                "Last.fm",
+                Some(if l.is_connected() { format!("{} · {} scrobbled", l.username, crate::stats::fmt_commas(l.scrobbled_count)) } else { "Not connected".into() }),
+            );
+            if l.is_connected() {
+                if !l.pending.is_empty() {
+                    r = r.child(soft_button("lfm-retry", Some("refresh"), format!("Retry {}", l.pending.len())).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::FlushScrobbles, cx))));
+                }
+                r = r
+                    .child(soft_button("lfm-profile", Some("external"), "Profile").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::LastFmOpenProfile, cx))))
+                    .child(soft_button("lfm-logout", None, "Log Out").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::LastFmLogout, cx))))
+                    .child(div().id("lfm-sw").cursor_pointer().child(switch(l.enabled)).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::LastFmToggle, cx))));
+            } else {
+                r = r
+                    .child(soft_button("lfm-key", Some("external"), "Get API Key").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::LastFmCreateKey, cx))))
+                    .child(pill_button("lfm-connect", "link", "Connect", true).h(px(28.)).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::LastFmLoginPrompt, cx))));
+            }
+            scrob = scrob.child(r);
+        }
+        {
+            let l = &sc.listenbrainz;
+            let mut r = group_row(
+                "ListenBrainz",
+                Some(if l.is_connected() { format!("{} · {} scrobbled", l.username, crate::stats::fmt_commas(l.scrobbled_count)) } else { "Not connected".into() }),
+            );
+            if l.is_connected() {
+                if !l.pending.is_empty() {
+                    r = r.child(soft_button("lb-retry", Some("refresh"), format!("Retry {}", l.pending.len())).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::FlushScrobbles, cx))));
+                }
+                r = r
+                    .child(soft_button("lb-profile", Some("external"), "Profile").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ListenBrainzOpenProfile, cx))))
+                    .child(soft_button("lb-logout", None, "Log Out").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ListenBrainzLogout, cx))))
+                    .child(div().id("lb-sw").cursor_pointer().child(switch(l.enabled)).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ListenBrainzToggle, cx))));
+            } else {
+                r = r
+                    .child(soft_button("lb-token", Some("external"), "Get Token").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ListenBrainzGetToken, cx))))
+                    .child(pill_button("lb-connect", "link", "Connect", true).h(px(28.)).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ListenBrainzLoginPrompt, cx))));
+            }
+            scrob = scrob.child(r);
+        }
+        if !self.eng.last_scrobble_note.is_empty() {
+            scrob = scrob.child(div().px(px(14.)).py(px(8.)).text_size(px(11.5)).text_color(text3()).child(SharedString::from(self.eng.last_scrobble_note.clone())));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .child(section("Storage", storage))
+            .child(section("Lyrics & Audio", audio))
+            .child(section("Scrobbling", scrob))
+            .child(section("Spotify", self.settings_spotify(cx)))
+    }
+
+    fn settings_spotify(&mut self, cx: &mut Context<Self>) -> Div {
+        let sp = &self.eng.spotify;
+        let mut account = group_row(
+            "Spotify account",
+            Some(if sp.is_logged_in() { format!("Logged in as {}", sp.display_name) } else { "Optional: public links work without logging in".into() }),
+        );
+        if sp.is_logged_in() {
+            account = account
+                .child(soft_button("sp-refresh", Some("refresh"), "Refresh").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SpotifyRefresh, cx))))
+                .child(soft_button("sp-logout", None, "Log Out").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SpotifyLogout, cx))));
+        } else {
+            account = account
+                .child(soft_button("sp-dash", Some("external"), "Dashboard").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SpotifyDashboard, cx))))
+                .child(soft_button("sp-login", None, "Log In").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SpotifyLoginPrompt, cx))));
+        }
+        let mut card = group_card().child(account).child(
+            group_row("Linked playlists & albums", Some(format!("{} linked", self.eng.spotify_cols.len())))
+                .child(pill_button("sp-link", "plus", "Link URL or CSV", true).h(px(28.)).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SpotifyAddUrl, cx)))),
+        );
+
+        if let Some(col) = self.eng.spotify_open_col.clone() {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(separator())
+                    .child(icon_button("sp-back", "chevron-left", 13., text()).on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.spotify_open_col = None;
+                        this.eng.spotify_tracks.clear();
+                        cx.notify();
+                    })))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_size(px(14.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(col.name.clone())))
+                            .child(div().text_size(px(11.5)).text_color(text2()).child(format!("{} songs", self.eng.spotify_tracks.len()))),
+                    )
+                    .child(pill_button("sp-import", "download", "Download All", false).h(px(28.)).on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.start_spotify_import_all();
+                        cx.notify();
+                    }))),
+            );
+            for (i, tr) in self.eng.spotify_tracks.iter().enumerate() {
+                let saved = self.eng.is_saved(&tr.title, &tr.artist, tr.duration_sec);
+                card = card.child(
+                    div()
+                        .id(("sp-tr", i))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(40.))
+                        .px(px(14.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.eng.start_spotify_download_track(i, true);
+                            cx.notify();
+                        }))
+                        .child(div().w(px(24.)).text_size(px(11.5)).text_color(text3()).child(format!("{}", i + 1)))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(SharedString::from(tr.title.clone())))
+                        .child(div().w(gpui::relative(0.3)).truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(tr.artist.clone())))
+                        .child(div().w(px(24.)).child(if saved { icon("check").size(px(13.)).text_color(accent_h()) } else { icon("download").size(px(13.)).text_color(text3()) }))
+                        .child(div().w(px(40.)).text_size(px(12.)).text_color(text2()).child(fmt_time(tr.duration_sec as f64))),
+                );
+            }
+        } else {
+            for (i, c) in self.eng.spotify_cols.iter().enumerate() {
+                let thumb = c.cover_url.as_ref().and_then(|u| self.eng.thumbs.get(&format!("url:{u}")).cloned());
+                let group = SharedString::from(format!("spc{i}"));
+                card = card.child(
+                    div()
+                        .id(("sp-col", i))
+                        .group(group.clone())
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .h(px(54.))
+                        .px(px(14.))
+                        .border_b_1()
+                        .border_color(separator())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.eng.start_spotify_open_collection(i);
+                            cx.notify();
+                        }))
+                        .child(match thumb {
+                            Some(p) => img(p).size(px(38.)).rounded(px(5.)).object_fit(ObjectFit::Cover).into_any_element(),
+                            None => art_placeholder_icon(38., 5., "playlist").into_any_element(),
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(c.name.clone())))
+                                .child(div().truncate().text_size(px(11.5)).text_color(text2()).child(SharedString::from(format!("{} songs · {}", c.track_count, c.subtitle)))),
+                        )
+                        .child(
+                            div()
+                                .id(("sp-unlink", i))
+                                .rounded_full()
+                                .p(px(5.))
+                                .opacity(0.)
+                                .group_hover(group, |s| s.opacity(1.))
+                                .hover(|s| s.bg(danger().opacity(0.18)))
+                                .child(icon("trash").size(px(13.)).text_color(danger()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.eng.unlink_spotify_collection(i);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(icon("chevron-right").size(px(13.)).text_color(text3())),
+                );
+            }
+            if self.eng.spotify_cols.is_empty() {
+                card = card.child(
+                    div()
+                        .px(px(14.))
+                        .py(px(12.))
+                        .text_size(px(12.))
+                        .text_color(text3())
+                        .child(SharedString::from(format!("Nothing linked yet. Spotify login redirect URI: {}", crate::SPOTIFY_REDIRECT_URI))),
+                );
+            }
+        }
+        card
+    }
+
+    fn settings_effects(&mut self, cx: &mut Context<Self>) -> Div {
+        use crate::effects::{EffectId, EffectPreset};
+        let lib = &self.eng.lib;
+
+        let mut presets = div().flex().flex_wrap().gap(px(8.)).p(px(14.));
+        for (i, p) in [EffectPreset::Minimal, EffectPreset::Studio, EffectPreset::Cinema, EffectPreset::MonoConsole].into_iter().enumerate() {
+            presets = presets.child(chip(("fxp", i), p.label(), false).on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::EffectPreset(p), cx))));
+        }
+
+        let mut themes = div().flex().flex_wrap().gap(px(8.)).p(px(14.));
+        for (i, t) in crate::theme::ThemePreset::ALL.into_iter().enumerate() {
+            themes = themes.child(chip(("theme", i), t.label(), t == lib.theme_preset).on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::ThemePreset(t), cx))));
+        }
+
+        let mut viz = div().flex().flex_wrap().gap(px(8.)).p(px(14.));
+        for (i, m) in crate::visualizer::VizMode::ALL.into_iter().enumerate() {
+            viz = viz.child(chip(("vizm", i), m.label(), m == lib.viz_mode).on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::VizMode(m), cx))));
+        }
+
+        let mut cine = div().flex().flex_wrap().gap(px(8.)).p(px(14.));
+        for (i, s) in crate::cinema::CinemaStyle::ALL.into_iter().enumerate() {
+            cine = cine.child(chip(("cines", i), s.label(), s == lib.cinema_style).on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::CinemaStyle(s), cx))));
+        }
+
+        let mut fx = group_card();
+        for (i, id) in EffectId::ALL.into_iter().enumerate() {
+            let on = lib.effects.get(id);
+            fx = fx.child(
+                group_row(id.name(), Some(id.description().to_string()))
+                    .id(("fx", i))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hover()))
+                    .child(switch(on))
+                    .on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::ToggleEffect(id), cx))),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .child(section("Presets", group_card().child(presets)))
+            .child(section("Theme · tints the accent colour", group_card().child(themes)))
+            .child(section("Visualizer", group_card().child(viz)))
+            .child(section(
+                "Cinema",
+                group_card()
+                    .child(cine)
+                    .child(row_switch("cine-hud", "Show HUD", Some("Song info and timing overlay in Cinema".into()), self.eng.cinema.show_hud).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCinemaHud, cx))))
+                    ,
+            ))
+            .child(section("Effects", fx))
+    }
+}
