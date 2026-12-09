@@ -367,13 +367,23 @@ pub struct CinemaState {
     view_sy_lim: f32,
     view_fov: f32,
     frame_off_world: [f32; 3],
-    // TikTok-edit VFX: white flash on cuts, backdrop zoom punch, letterbox bars
+    // TikTok-edit VFX: white flash on cuts, backdrop zoom punch, letterbox bars, impact frames
     beat_flash: f32,
     bg_punch: f32,
     letterbox: f32,
     fx_rays: f32,
     fx_vhs: f32,
     fx_mirror: bool,
+    /// B&W high-contrast / inverted manga impact frame timer (seconds)
+    impact_t: f32,
+    /// Exponential AE Graph-Editor velocity zoom slam (0..0.5)
+    zoom_punch: f32,
+    /// Radial zoom motion blur amount (0..1) for S_BlurMoCurves transitions & kicks
+    zoom_blur: f32,
+    /// Anamorphic horizontal lens flare burst (0..1)
+    flare_t: f32,
+    /// Smooth handheld camera drift clock
+    handheld_t: f32,
 
     // VFX state
     shake_x: f32,
@@ -471,10 +481,15 @@ impl Default for CinemaState {
             frame_off_world: [0.0; 3],
             beat_flash: 0.0,
             bg_punch: 0.0,
-            letterbox: 0.0,
+            letterbox: 0.52,
             fx_rays: 0.0,
             fx_vhs: 0.0,
             fx_mirror: false,
+            impact_t: 0.0,
+            zoom_punch: 0.0,
+            zoom_blur: 0.0,
+            flare_t: 0.0,
+            handheld_t: 0.0,
             shake_x: 0.0,
             shake_y: 0.0,
             shake_rot: 0.0,
@@ -1228,9 +1243,9 @@ impl CinemaState {
                 };
                 let accent = wplan(wi).is_some_and(|w| w.emph == 1);
                 let w_scale = if is_punch {
-                    base_scale * 1.14
+                    base_scale * 1.28
                 } else if accent {
-                    base_scale * 1.06
+                    base_scale * 1.10
                 } else {
                     base_scale
                 };
@@ -1909,6 +1924,7 @@ impl CinemaState {
         };
         if playing {
             self.prop_spin = (self.prop_spin + dt * (0.95 + bass * 0.75)) % (2.0 * PI * 100.0);
+            self.handheld_t = (self.handheld_t + dt) % 10_000.0;
             let in_gap = self
                 .hyper
                 .as_ref()
@@ -1954,10 +1970,13 @@ impl CinemaState {
                     && self.lines[active_li].canon == self.lines[prev_li].canon
                 {
                     // Same line again: no new layout, but the camera re-punches into it
-                    self.vel_zoom -= 1.4;
-                    self.beat_flash = self.beat_flash.max(0.25);
-                    self.kick_shake(1.6);
-                    self.glitch_amt = self.glitch_amt.max(0.5);
+                    self.vel_zoom -= 1.8;
+                    self.zoom_punch = self.zoom_punch.max(0.24);
+                    self.zoom_blur = self.zoom_blur.max(0.55);
+                    self.flare_t = self.flare_t.max(0.55);
+                    self.beat_flash = self.beat_flash.max(0.36);
+                    self.kick_shake(2.1);
+                    self.glitch_amt = self.glitch_amt.max(0.65);
                 }
                 if prev_li < self.lines.len()
                     && active_li == prev_li + 1
@@ -1974,20 +1993,36 @@ impl CinemaState {
                     }
                     let nl = &self.lines[active_li];
                     if nl.plan_flash {
-                        let k = 0.4 + nl.intensity;
+                        let k = 0.55 + nl.intensity;
                         self.beat_flash = self.beat_flash.max(k * match self.live_style {
-                            CinemaStyle::Hyper => 0.40,
-                            CinemaStyle::Whip90 => 0.30,
-                            CinemaStyle::Drift => 0.12,
+                            CinemaStyle::Hyper => 0.55,
+                            CinemaStyle::Whip90 => 0.42,
+                            CinemaStyle::Drift => 0.18,
                         });
                     }
                     self.bg_punch = 1.0;
+                    self.zoom_punch = self.zoom_punch.max(match self.live_style {
+                        CinemaStyle::Hyper => 0.32,
+                        CinemaStyle::Whip90 => 0.24,
+                        CinemaStyle::Drift => 0.12,
+                    });
+                    self.zoom_blur = self.zoom_blur.max(match nl.move_kind {
+                        MoveKind::Turn180_3D | MoveKind::Roll90_2D | MoveKind::DiveZoom3D => 0.88,
+                        _ => 0.58,
+                    });
+                    self.flare_t = self.flare_t.max(0.72);
+                    // Trigger a crisp 1-2 frame TikTok impact frame on hard transitions & drops!
+                    if nl.section == Some(crate::hyper::Section::Drop)
+                        || (nl.intensity > 0.72 && matches!(nl.move_kind, MoveKind::Turn180_3D | MoveKind::Roll90_2D | MoveKind::DiveZoom3D))
+                    {
+                        self.impact_t = self.impact_t.max(0.068);
+                    }
                     let ec = self.lines[prev_li].center;
-                    self.glitch_amt = self.glitch_amt.max(0.85);
+                    self.glitch_amt = self.glitch_amt.max(0.92);
                     self.vel_zoom -= match self.live_style {
-                        CinemaStyle::Hyper => 1.3,
-                        CinemaStyle::Whip90 => 0.9,
-                        CinemaStyle::Drift => 0.45,
+                        CinemaStyle::Hyper => 1.7,
+                        CinemaStyle::Whip90 => 1.25,
+                        CinemaStyle::Drift => 0.55,
                     };
                     if self.shockwaves.len() < 6 {
                         self.shockwaves.push(Shockwave3D {
@@ -2099,8 +2134,17 @@ impl CinemaState {
                     let wp = v_add(wl.center, v_add(v_scale(lr, lx), v_scale(ld, ly)));
                     self.glitch_amt = self.glitch_amt.max(if is_punch { 1.0 } else { 0.65 });
                     if is_punch {
-                        // Snap-zoom on the punch word
-                        self.vel_zoom -= 0.8 * (0.5 + self.lines[active_li].intensity);
+                        // Velocity snap-zoom + anamorphic flare + crisp impact hit on punch word
+                        let it = self.lines[active_li].intensity;
+                        self.vel_zoom -= 1.15 * (0.55 + it);
+                        self.zoom_punch = self.zoom_punch.max(0.20 + it * 0.14);
+                        self.zoom_blur = self.zoom_blur.max(0.55);
+                        self.flare_t = self.flare_t.max(0.95);
+                        self.beat_flash = self.beat_flash.max(0.28 + it * 0.18);
+                        self.kick_shake(1.7 + it * 1.4);
+                        if it > 0.68 || self.live_style == CinemaStyle::Hyper {
+                            self.impact_t = self.impact_t.max(0.052);
+                        }
                     }
                     let count = if is_punch { 12 } else { 6 };
                     for _ in 0..count {
@@ -2310,7 +2354,12 @@ impl CinemaState {
         let t_yaw = wl.yaw - orbit_sway * 0.14;
         let t_pitch = wl.pitch;
         let t_roll = wl.roll + wl.dutch + orbit_sway * 0.04;
-        let lb_target = if wl.bars { 1.0 } else { 0.0 };
+        // Sleek widescreen cinema letterbox always framing the edit (tightens on cinematic/drop bars)
+        let lb_target = if wl.bars || wl.section == Some(crate::hyper::Section::Drop) {
+            1.0
+        } else {
+            0.52
+        };
         self.letterbox += (lb_target - self.letterbox) * (1.0 - (-dt / 0.22).exp());
         let k_fx = 1.0 - (-dt / 0.30).exp();
         self.fx_rays += (if wl.rays { 1.0 } else { 0.0 } - self.fx_rays) * k_fx;
@@ -2337,9 +2386,9 @@ impl CinemaState {
         // Critically damped (d = 2*sqrt(k)): still fast whips, but no overshoot/wobble
         // past the target, so text settles instantly instead of swinging back and forth.
         let (ang_k, pos_k, zoom_k): (f32, f32, f32) = match self.live_style {
-            CinemaStyle::Hyper => (64.0, 48.0, 40.0),
-            CinemaStyle::Whip90 => (46.0, 34.0, 30.0),
-            CinemaStyle::Drift => (18.0, 16.0, 16.0),
+            CinemaStyle::Hyper => (86.0, 64.0, 52.0),
+            CinemaStyle::Whip90 => (62.0, 46.0, 38.0),
+            CinemaStyle::Drift => (22.0, 18.0, 18.0),
         };
         let snap = self.lines[cam_li].snap.clamp(0.5, 1.6);
         let (ang_k, pos_k, zoom_k) = (ang_k * snap, pos_k * snap, zoom_k * snap);
@@ -2411,12 +2460,16 @@ impl CinemaState {
                 }
             }
             if riser_end || cut_end {
-                // ...and the drop lands: everything at once
-                self.beat_flash = self.beat_flash.max(0.85);
+                // ...and the drop lands: brutal impact frame + velocity slam + flash!
+                self.beat_flash = self.beat_flash.max(0.95);
+                self.impact_t = self.impact_t.max(0.095);
+                self.zoom_punch = 0.42;
+                self.zoom_blur = 1.0;
+                self.flare_t = 1.0;
                 self.bg_punch = 1.0;
                 self.glitch_amt = 1.0;
-                self.vel_zoom -= 2.6;
-                self.kick_shake(3.2);
+                self.vel_zoom -= 2.8;
+                self.kick_shake(3.8);
                 let c = self.lines[self.cam_li.min(self.lines.len() - 1)].center;
                 if self.shockwaves.len() < 6 {
                     self.shockwaves.push(Shockwave3D { pos: c, age: 0.0, max_age: 0.6, max_r: 110.0 });
@@ -2429,8 +2482,12 @@ impl CinemaState {
             if switch_now {
                 self.switch_t = 0.55;
                 self.invert_t = 0.12;
+                self.impact_t = self.impact_t.max(0.085);
+                self.zoom_punch = self.zoom_punch.max(0.34);
+                self.zoom_blur = 0.95;
+                self.flare_t = 1.0;
                 self.glitch_amt = 1.0;
-                self.kick_shake(2.4);
+                self.kick_shake(2.8);
             }
         }
 
@@ -2446,10 +2503,13 @@ impl CinemaState {
                     CinemaStyle::Whip90 => 0.75,
                     CinemaStyle::Drift => 0.4,
                 };
-                self.vel_zoom -= (0.22 + line_int * 0.55) * style_k * if downbeat { 1.5 } else { 1.0 };
-                if downbeat && line_int > 0.55 {
-                    self.beat_flash = self.beat_flash.max(0.10 + (line_int - 0.55) * 0.35);
-                    self.bg_punch = self.bg_punch.max(0.5 * line_int);
+                self.vel_zoom -= (0.28 + line_int * 0.65) * style_k * if downbeat { 1.55 } else { 1.0 };
+                self.zoom_punch = self.zoom_punch.max((0.10 + line_int * 0.14) * style_k * if downbeat { 1.45 } else { 1.0 });
+                self.zoom_blur = self.zoom_blur.max((0.20 + line_int * 0.35) * style_k * if downbeat { 1.4 } else { 0.85 });
+                if downbeat && line_int > 0.50 {
+                    self.beat_flash = self.beat_flash.max(0.16 + (line_int - 0.50) * 0.45);
+                    self.bg_punch = self.bg_punch.max(0.65 * line_int);
+                    self.flare_t = self.flare_t.max(0.55 * line_int);
                 }
             }
             self.last_beat = next;
@@ -2493,17 +2553,23 @@ impl CinemaState {
             self.shake_x += self.shake_phase.sin() * amp;
             self.shake_y += (self.shake_phase * 1.37).cos() * amp;
             self.shake_rot += (self.shake_phase * 0.73).sin() * amp * 0.012;
-            // Every bass hit is a hard shove + a zoom punch (on top of the beat-grid hits)
+            // Every bass hit is a hard shove + a velocity zoom punch (on top of the beat-grid hits)
             if bass_jump > 0.10 && self.kick_cooldown <= 0.0 {
-                self.kick_cooldown = 0.09;
-                self.kick_shake(style_shake * (1.2 + bass_jump * 9.0).min(4.5));
-                self.vel_zoom -= (bass_jump * 5.0).min(1.6);
+                self.kick_cooldown = 0.085;
+                self.kick_shake(style_shake * (1.4 + bass_jump * 9.5).min(4.8));
+                self.vel_zoom -= (bass_jump * 5.5).min(1.8);
+                self.zoom_punch = self.zoom_punch.max((bass_jump * 1.15).min(0.28));
+                self.zoom_blur = self.zoom_blur.max((bass_jump * 2.4).min(0.75));
+                self.flare_t = self.flare_t.max((bass_jump * 2.6).min(0.85));
             }
-            if bass_jump > 0.16 {
-                if self.live_style == CinemaStyle::Hyper {
-                    self.beat_flash = self.beat_flash.max(0.22);
+            if bass_jump > 0.15 {
+                if self.live_style == CinemaStyle::Hyper || bass_jump > 0.21 {
+                    self.beat_flash = self.beat_flash.max(0.32);
                 }
-                self.glitch_amt = self.glitch_amt.max((bass_jump * 3.5).min(1.0));
+                if bass_jump > 0.22 && (self.live_style != CinemaStyle::Drift || line_int > 0.65) {
+                    self.impact_t = self.impact_t.max(0.048);
+                }
+                self.glitch_amt = self.glitch_amt.max((bass_jump * 3.8).min(1.0));
                 if self.shockwaves.len() < 6 {
                     let c = self.lines[cam_li].center;
                     self.shockwaves.push(Shockwave3D {
@@ -2515,17 +2581,21 @@ impl CinemaState {
                 }
             }
         }
-        let shake_decay = (-dt * 15.0).exp();
-        // Cap: violent on the bass, but still snaps back within ~0.2s
-        self.shake_x = self.shake_x.clamp(-8.0, 8.0);
-        self.shake_y = self.shake_y.clamp(-6.5, 6.5);
-        self.shake_rot = self.shake_rot.clamp(-0.10, 0.10);
+        let shake_decay = (-dt * 16.0).exp();
+        // Cap: violent on the bass, but still snaps back within ~0.18s
+        self.shake_x = self.shake_x.clamp(-8.5, 8.5);
+        self.shake_y = self.shake_y.clamp(-6.8, 6.8);
+        self.shake_rot = self.shake_rot.clamp(-0.12, 0.12);
         self.shake_x *= shake_decay;
         self.shake_y *= shake_decay;
         self.shake_rot *= shake_decay;
-        self.glitch_amt = (self.glitch_amt - dt * 5.0).max(0.0);
-        self.beat_flash = (self.beat_flash - dt * 6.0).max(0.0);
-        self.bg_punch *= (-dt * 5.0).exp();
+        self.glitch_amt = (self.glitch_amt - dt * 5.2).max(0.0);
+        self.beat_flash = (self.beat_flash - dt * 6.5).max(0.0);
+        self.bg_punch *= (-dt * 5.5).exp();
+        self.impact_t = (self.impact_t - dt).max(0.0);
+        self.zoom_punch *= (-dt * 11.5).exp();
+        self.zoom_blur *= (-dt * 9.5).exp();
+        self.flare_t *= (-dt * 7.5).exp();
 
         // Advance shockwaves & 3D world-space particles (both explosion sparks & persistent ambients!)
         for sw in &mut self.shockwaves {
@@ -2681,7 +2751,7 @@ impl CinemaState {
                 }
             }
         }
-        if self.gpu.is_none() || self.lines.is_empty() {
+        if self.lines.is_empty() {
             return None;
         }
 
@@ -2691,13 +2761,18 @@ impl CinemaState {
         let cy = ph * 0.5;
         let half_min = pw.min(ph) * 0.5;
 
+        // Smooth handheld After Effects camera wiggle float + hard bass shake
+        let hh_x = (self.handheld_t * 1.15).sin() * 0.85 + (self.handheld_t * 2.43).cos() * 0.45;
+        let hh_y = (self.handheld_t * 0.91).cos() * 0.75 + (self.handheld_t * 2.11).sin() * 0.40;
+        let hh_r = (self.handheld_t * 0.77).sin() * 0.014;
+
         let cam_yaw = self.cam_yaw;
         let cam_pitch = self.cam_pitch;
-        let cam_roll = self.cam_roll + self.shake_rot;
+        let cam_roll = self.cam_roll + self.shake_rot + hh_r;
         let (cam_right, cam_down, cam_fwd) = basis_from_euler(cam_yaw, cam_pitch, cam_roll);
         let cam_pos = v_add(
             self.cam_pos,
-            v_add(v_scale(cam_right, self.shake_x), v_scale(cam_down, self.shake_y)),
+            v_add(v_scale(cam_right, self.shake_x + hh_x), v_scale(cam_down, self.shake_y + hh_y)),
         );
 
         let active_li = self
@@ -2756,7 +2831,8 @@ impl CinemaState {
             let tau = if target_fit < self.fit_fov { 0.07 } else { 0.18 };
             self.fit_fov += (target_fit - self.fit_fov) * (1.0 - (-rdt / tau).exp());
         }
-        let fov_scale = (self.fit_fov * self.cam_zoom).clamp(0.52, 1.85);
+        // Exponential velocity zoom slam directly into the 3D FOV so beats punch hard!
+        let fov_scale = (self.fit_fov * self.cam_zoom * (1.0 + self.zoom_punch * 0.65)).clamp(0.52, 2.15);
         self.view_fov = fov_scale;
 
         let motion = (self.vel_yaw.abs() * 0.42
@@ -3120,7 +3196,7 @@ impl CinemaState {
                 0.0
             };
 
-            // Procedural 3D Word Fly-In (0..190ms cubic ease-out right on word.start!)
+            // Snappy TikTok Velocity Word Slam (0..130ms exponential overshoot right on word.start!)
             let mut off_x = 0.0f32;
             let mut off_y = 0.0f32;
             let mut off_z = 0.0f32;
@@ -3129,39 +3205,42 @@ impl CinemaState {
             let mut wave_amp = 0.0f32;
 
             let since_start = (pos - word.start) as f32;
-            if !is_exploding && since_start >= 0.0 && since_start < 0.19 {
-                let u = (since_start / 0.19).clamp(0.0, 1.0);
+            if !is_exploding && since_start >= 0.0 && since_start < 0.14 {
+                let u = (since_start / 0.14).clamp(0.0, 1.0);
                 let inv = 1.0 - u;
                 let ease = inv * inv * inv;
+                let snap_pop = (-u * 5.0).exp() * 0.34;
                 let dir = if word.word_idx % 2 == 0 { 1.0 } else { -1.0 };
                 match wl.entrance {
                     WordEntrance::SlideSlam => {
-                        off_x = 46.0 * ease * dir;
-                        off_z = -18.0 * ease;
-                        fly_scale = 1.0 + ease * 0.22;
+                        off_x = 42.0 * ease * dir;
+                        off_z = -22.0 * ease;
+                        fly_scale = 1.0 + snap_pop;
                     }
                     WordEntrance::DropBounce => {
-                        let bounce = (u * PI).sin() * (1.0 - u) * 3.5;
-                        off_y = -32.0 * ease * dir + bounce * dir;
-                        fly_scale = 1.0 + inv * inv * 0.16;
+                        let bounce = (u * PI).sin() * (1.0 - u) * 3.8;
+                        off_y = -30.0 * ease * dir + bounce * dir;
+                        fly_scale = 1.0 + snap_pop * 0.85;
                     }
                     WordEntrance::ZoomSlam => {
-                        // Literally flies forward through 3D Z-depth into its slot!
-                        off_z = if word.punch { -36.0 * ease } else { 32.0 * ease };
-                        fly_scale = 1.0 + (u * PI).sin() * 0.16;
+                        // Slams straight from camera lens into 3D space with hard overshoot!
+                        off_z = if word.punch { -42.0 * ease } else { 32.0 * ease };
+                        fly_scale = 1.0 + snap_pop * 1.15;
                     }
                     WordEntrance::SpinWhip => {
-                        fly_rot = 0.72 * ease * dir;
+                        fly_rot = 0.65 * ease * dir;
                         off_y = 14.0 * ease * dir;
-                        fly_scale = 1.0 + ease * 0.24;
+                        fly_scale = 1.0 + snap_pop;
                     }
                     WordEntrance::WaveCascade => {
                         off_y = 14.0 * ease;
-                        wave_amp = 2.6 * inv;
-                        fly_scale = 1.0 + ease * 0.14;
+                        wave_amp = 2.8 * inv;
+                        fly_scale = 1.0 + snap_pop * 0.8;
                     }
                 }
             } else if !is_exploding && is_singing && word.punch {
+                // Punch words breathe subtly with the 808s
+                fly_scale = 1.0 + bass * 0.06;
                 wave_amp = 0.45 * bass;
             }
             // Each repeat slams the same word again instead of typing a new one
@@ -3322,6 +3401,15 @@ impl CinemaState {
             }
             if word_prio >= 5 {
                 wflags |= 8;
+            }
+            if word.is_adlib {
+                wflags |= 32;
+            }
+            if word.punch {
+                wflags |= 64;
+            }
+            if word.held {
+                wflags |= 128;
             }
 
             let inv_s = 1.0 / eff_scale;
@@ -3517,13 +3605,13 @@ impl CinemaState {
                 let strobe = if self.strobe_t > 0.0 && ((0.36 - self.strobe_t) * 22.0) as i32 % 2 == 0 { 0.9 } else { 0.0 };
                 (self.scene_cut_flash * 0.5).max(self.beat_flash).max(strobe)
             },
-            // Backdrop punches in on cuts & kicks and drifts against the framing (parallax)
-            kb_zoom: 1.10 + self.bg_punch * 0.10 + bass * 0.04,
+            // Backdrop punches in HARD on cuts, velocity slams & kicks + drifts against framing
+            kb_zoom: 1.14 + self.bg_punch * 0.14 + self.zoom_punch * 0.62 + bass * 0.08,
             kb_pan_x: ((phase * 0.07).sin() * 0.018 - self.lines[self.cam_li.min(self.lines.len() - 1)].frame_x * 0.03)
                 .clamp(-0.04, 0.04),
             kb_pan_y: ((phase * 0.05).cos() * 0.012 - self.lines[self.cam_li.min(self.lines.len() - 1)].frame_y * 0.025)
                 .clamp(-0.04, 0.04),
-            bright_scale: 0.30,
+            bright_scale: 0.34,
             glitch_px,
             letterbox: self.letterbox,
             cam_pos: [cam_pos[0], cam_pos[1], cam_pos[2], 0.0],
@@ -3545,19 +3633,30 @@ impl CinemaState {
                 if self.fx_mirror { 1.0 } else { 0.0 },
                 match self.live_style {
                     CinemaStyle::Hyper => 1.0,
-                    CinemaStyle::Whip90 => 0.7,
-                    CinemaStyle::Drift => 0.35,
+                    CinemaStyle::Whip90 => 0.78,
+                    CinemaStyle::Drift => 0.45,
                 },
                 1.0,
-                look.as_ref().map(|l| l.grain).unwrap_or(if self.fx_vhs > 0.2 { 1.0 } else { 0.35 }),
+                look.as_ref().map(|l| l.grain).unwrap_or(if self.fx_vhs > 0.2 { 1.0 } else { 0.48 }),
             ],
             fx_c: [
                 look.as_ref().map(|l| l.duotone).unwrap_or(0.0),
-                look.as_ref().map(|l| l.contrast).unwrap_or(1.0),
+                look.as_ref().map(|l| l.contrast).unwrap_or(1.08),
                 if self.switch_t > 0.0 { 2.0 } else { self.lines[true_li].grid },
                 if self.invert_t > 0.0 { 1.0 } else { 0.0 },
             ],
-            fx_d: [self.cutout_amt, self.riser_p, 0.0, 0.0],
+            fx_d: [
+                self.cutout_amt,
+                self.riser_p,
+                (self.zoom_blur + (motion - 0.55).max(0.0) * 0.55).clamp(0.0, 1.0),
+                (self.impact_t / 0.075).clamp(0.0, 1.0),
+            ],
+            fx_e: [
+                cam_roll,
+                (-(self.shake_x + hh_x) * 0.011).clamp(-0.14, 0.14),
+                (-(self.shake_y + hh_y) * 0.014).clamp(-0.14, 0.14),
+                self.flare_t.clamp(0.0, 1.0),
+            ],
             col_duo_a: look.as_ref().map(|l| [l.duo_a[0] as f32 / 255.0, l.duo_a[1] as f32 / 255.0, l.duo_a[2] as f32 / 255.0, 1.0]).unwrap_or([0.0; 4]),
             col_duo_b: look.as_ref().map(|l| [l.duo_b[0] as f32 / 255.0, l.duo_b[1] as f32 / 255.0, l.duo_b[2] as f32 / 255.0, 1.0]).unwrap_or([1.0; 4]),
         };
@@ -3578,16 +3677,49 @@ impl CinemaState {
 
     /// Smooth full-colour backdrop for the last prepared scene: one `0xRRGGBB` per cell,
     /// drawn without the lyrics, sparks or models (a native renderer paints those itself).
+    #[allow(dead_code)]
     pub fn render_backdrop_rgb(&mut self, uniforms: &GpuUniforms, out: &mut Vec<u32>) -> bool {
+        self.render_backdrop_rgb_sized(uniforms, uniforms.cols, uniforms.rows, out)
+    }
+
+    /// High-res square-pixel true-colour backdrop dispatch for native GPUI Cinema mode.
+    /// Automatically rescales ray focal point & 808 shockwaves from the logical scene grid
+    /// to `(bw, bh)` so visual effects align pixel-perfectly with the vector typography.
+    pub fn render_backdrop_rgb_sized(
+        &mut self,
+        uniforms: &GpuUniforms,
+        bw: u32,
+        bh: u32,
+        out: &mut Vec<u32>,
+    ) -> bool {
         let Some(gpu) = self.gpu.as_mut() else {
             return false;
         };
+        if bw == 0 || bh == 0 {
+            return false;
+        }
         let mut u = *uniforms;
+        let sx = bw as f32 / u.cols.max(1) as f32;
+        let sy = bh as f32 / u.rows.max(1) as f32;
+        u.cols = bw;
+        u.rows = bh;
+        u.fx_a[0] *= sx;
+        u.fx_a[1] *= sy;
         u.word_count = 0;
         u.part_count = 0;
         u.edge_count = 0;
         u.flags |= 16;
-        gpu.dispatch_rgb(&u, &self.gpu_shocks, out)
+        let scaled_shocks: Vec<GpuShockwave> = self
+            .gpu_shocks
+            .iter()
+            .map(|s| GpuShockwave {
+                scx: s.scx * sx,
+                scy: s.scy * sy,
+                r_scr: s.r_scr * sx,
+                progress: s.progress,
+            })
+            .collect();
+        gpu.dispatch_rgb(&u, &scaled_shocks, out)
     }
 }
 
@@ -3780,6 +3912,14 @@ mod tests {
         assert!(st.render_backdrop_rgb(&u, &mut rgb));
         assert_eq!(rgb.len(), 120 * 40);
         assert!(rgb.iter().any(|&c| c > 255), "backdrop came back as palette indices, not RGB");
+
+        // High-res 480x270 TikTok-edit square-pixel backdrop dispatch on GPU
+        let t0 = std::time::Instant::now();
+        assert!(st.render_backdrop_rgb_sized(&u, 480, 270, &mut rgb));
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[CINEMA HD BACKDROP] 480x270 GPU dispatch in {ms:.2} ms");
+        assert_eq!(rgb.len(), 480 * 270);
+        assert!(rgb.iter().any(|&c| c > 255), "HD backdrop returned no RGB pixels");
     }
 
     #[test]

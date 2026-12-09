@@ -373,7 +373,7 @@ pub struct BackdropImage {
 impl BackdropImage {
     pub fn load_from_path(path: &Path) -> Option<Self> {
         let img = open_image(path)?;
-        let small = img.resize_to_fill(160, 72, FilterType::Triangle).to_rgb8();
+        let small = img.resize_to_fill(512, 288, FilterType::CatmullRom).to_rgb8();
         let w = small.width() as usize;
         let h = small.height() as usize;
         let mut rgb = Vec::with_capacity(w * h);

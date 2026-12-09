@@ -21,7 +21,7 @@ pub const MAX_GPU_GLYPHS: usize = 4096; // chars (2 u32s per char)
 pub const MAX_GPU_SHOCKS: usize = 8;
 pub const MAX_GPU_PARTS: usize = 160;
 pub const MAX_GPU_EDGES: usize = 192;
-const MAX_BACKDROP_PX: usize = 256 * 128;
+const MAX_BACKDROP_PX: usize = 512 * 288;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -76,8 +76,10 @@ pub struct GpuUniforms {
     pub fx_c: [f32; 4],
     pub col_duo_a: [f32; 4],
     pub col_duo_b: [f32; 4],
-    /// (beat cut-out freeze, build-up progress, -, -)
+    /// (beat cut-out freeze, build-up progress, radial zoom blur, impact frame 0..1)
     pub fx_d: [f32; 4],
+    /// (backdrop rotation rad, backdrop shake/pan x, backdrop shake/pan y, anamorphic flare/aura 0..1)
+    pub fx_e: [f32; 4],
 }
 
 #[repr(C)]
@@ -779,7 +781,8 @@ mod tests {
             fx_c: [0.8, 1.2, 3.0, 1.0],
             col_duo_a: [0.0, 0.0, 0.1, 1.0],
             col_duo_b: [1.0, 0.8, 0.5, 1.0],
-            fx_d: [0.5, 0.5, 0.0, 0.0],
+            fx_d: [0.5, 0.5, 0.25, 0.0],
+            fx_e: [0.0, 0.0, 0.0, 0.4],
         };
         // 3D word floating directly in front of camera at z = 65
         let inv_s = 1.0 / 3.2f32;

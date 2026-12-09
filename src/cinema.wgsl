@@ -61,8 +61,10 @@ struct Uniforms {
     fx_c: vec4<f32>,
     col_duo_a: vec4<f32>,
     col_duo_b: vec4<f32>,
-    // (beat cut-out freeze, build-up progress, -, -)
+    // (beat cut-out freeze, build-up progress, radial zoom blur, impact frame 0..1)
     fx_d: vec4<f32>,
+    // (backdrop rotation rad, backdrop shake/pan x, backdrop shake/pan y, anamorphic flare/aura 0..1)
+    fx_e: vec4<f32>,
 };
 
 struct GpuWord {
@@ -211,7 +213,15 @@ fn pack_bg_ansi256(c: vec3<f32>, cx: u32, cy: u32) -> u32 {
     return 16u + 36u * ri + 6u * gi + bi;
 }
 
-fn sample_backdrop_raw(uv: vec2<f32>) -> vec3<f32> {
+// After Effects "Motion Tile" with Mirror Edges: seamlessly reflects out-of-bounds UVs
+// so violent camera shakes, 90-degree whip rolls, and zoom slams never expose black borders.
+fn mirror_uv(uv: vec2<f32>) -> vec2<f32> {
+    let t = abs(fract(uv * 0.5) * 2.0 - vec2<f32>(1.0));
+    return vec2<f32>(1.0) - t;
+}
+
+fn sample_backdrop_raw(uv_in: vec2<f32>) -> vec3<f32> {
+    let uv = mirror_uv(uv_in);
     let bw = f32(u.backdrop_w);
     let bh = f32(u.backdrop_h);
     let fx = clamp(uv.x, 0.0, 0.9999) * (bw - 1.0);
@@ -258,6 +268,65 @@ fn fbm(p_in: vec2<f32>) -> f32 {
         a *= 0.5;
     }
     return v;
+}
+
+// High-contrast "Dark Aura" animated procedural backdrop for native true-color Cinema mode:
+// domain-warped volumetric smoke, pulsing eclipse aura halo, and mood-graded energy beams.
+fn procedural_aura_bg(uv: vec2<f32>, ndc: vec2<f32>, vis_aspect: f32) -> vec3<f32> {
+    let t = u.time;
+    let b = u.bass;
+    let acc = u.col_accent.xyz;
+    let gld = u.col_gold.xyz;
+
+    // Aspect-corrected coordinates centered on the frame
+    let p = vec2<f32>(ndc.x * vis_aspect, ndc.y);
+    let r = length(p);
+    let ang = atan2(p.y, p.x);
+
+    // Domain-warped dark smoke / aura nebula (flows smoothly + surges on 808 kicks)
+    let w1 = fbm(p * 1.9 + vec2<f32>(t * 0.22, -t * 0.16));
+    let w2 = fbm(p * 3.1 + vec2<f32>(w1 * 1.8 - t * 0.28, w1 * 1.4 + t * 0.19));
+    let wisps = pow(clamp(w2 * 1.25, 0.0, 1.0), 2.1);
+
+    // Mood-keyed dark aura palette (deep obsidian base + rich saturated aura highlights)
+    var primary = acc;
+    var secondary = gld;
+    if (u.mood_id == 3u || u.mood_id == 15u || u.mood_id == 13u) {
+        // Rage / Volcanic / Gothic: blood crimson + molten ember
+        primary = mix(acc, vec3<f32>(0.95, 0.10, 0.18), 0.65);
+        secondary = vec3<f32>(1.0, 0.36, 0.08);
+    } else if (u.mood_id == 1u || u.mood_id == 9u) {
+        // Luxury / Desert: royal gold + obsidian amber
+        primary = mix(gld, vec3<f32>(1.0, 0.78, 0.22), 0.65);
+        secondary = vec3<f32>(0.92, 0.42, 0.14);
+    } else if (u.mood_id == 2u || u.mood_id == 10u || u.mood_id == 5u) {
+        // Cyber / Arctic / Ocean: electric ice cyan + deep cobalt
+        primary = mix(acc, vec3<f32>(0.18, 0.85, 1.0), 0.60);
+        secondary = vec3<f32>(0.38, 0.28, 1.0);
+    } else if (u.mood_id == 11u || u.mood_id == 12u || u.mood_id == 14u) {
+        // Club / Tokyo / VHS: hyper violet + hot magenta
+        primary = mix(acc, vec3<f32>(0.88, 0.16, 0.96), 0.55);
+        secondary = vec3<f32>(0.12, 0.82, 1.0);
+    }
+
+    // Void obsidian foundation
+    var col = vec3<f32>(0.015, 0.015, 0.022);
+    // Volumetric dark smoke illuminated from behind
+    col += mix(primary, secondary, w1) * wisps * (0.28 + b * 0.38);
+
+    // Radiant Dark Aura Eclipse Halo behind the subject/lyrics (pulses with bass!)
+    let halo_r = 0.52 + b * 0.14 + sin(t * 1.4) * 0.04;
+    let ring = exp(-abs(r - halo_r) * (7.5 - b * 2.5));
+    let rays = pow(max(0.0, sin(ang * 7.0 + t * 0.9 + w1 * 3.2) * 0.5 + 0.5), 3.0);
+    let inner_glow = exp(-r * 2.1) * (0.22 + b * 0.32);
+    col += primary * (ring * (0.42 + b * 0.55) * (0.55 + rays * 0.85) + inner_glow);
+    col += secondary * ring * rays * (0.20 + b * 0.35);
+
+    // Subtle dark horizon / floor glow for grounded 3D depth
+    let floor_band = exp(-abs(ndc.y - 0.65) * 4.5) * (0.14 + b * 0.18);
+    col += mix(primary, secondary, 0.5) * floor_band * (0.4 + 0.6 * w1);
+
+    return col;
 }
 
 // Steady ambient procedural mood backdrop (no full-screen temporal thrashing in ConHost!)
@@ -408,18 +477,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    let native_rgb = (u.flags & 16u) != 0u;
     let pw = f32(u.cols * 2u);
     let ph = f32(u.rows * 4u);
     let cx = pw * 0.5;
     let cy = ph * 0.5;
     let inv_half_min = 2.0 / max(min(pw, ph), 1.0);
 
-    // Cinematic letterbox bars
-    let bar_rows = u.letterbox * f32(u.rows) * 0.11;
-    if (bar_rows > 0.25 && (f32(cell_y) + 0.5 < bar_rows || f32(u.rows - cell_y) - 0.5 < bar_rows)) {
-        let bar_bg = select(pack_bg_ansi256(vec3<f32>(0.0), cell_x, cell_y), 0u, (u.flags & 16u) != 0u);
-        out_cells[cell_y * u.cols + cell_x] = GpuCell(32u, 0u, bar_bg, 0u);
-        return;
+    // Cinematic letterbox bars (TUI only — native GPUI paints razor-sharp vector bars on top of everything!)
+    if (!native_rgb) {
+        let bar_rows = u.letterbox * f32(u.rows) * 0.11;
+        if (bar_rows > 0.25 && (f32(cell_y) + 0.5 < bar_rows || f32(u.rows - cell_y) - 0.5 < bar_rows)) {
+            let bar_bg = pack_bg_ansi256(vec3<f32>(0.0), cell_x, cell_y);
+            out_cells[cell_y * u.cols + cell_x] = GpuCell(32u, 0u, bar_bg, 0u);
+            return;
+        }
     }
 
     let uv = vec2<f32>(
@@ -427,6 +499,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         (f32(cell_y) + 0.5) / max(f32(u.rows), 1.0)
     );
     let ndc = uv * 2.0 - vec2<f32>(1.0);
+    let aspect = f32(u.cols) / max(f32(u.rows), 1.0);
+    let vis_aspect = select(aspect * 0.5, aspect, native_rgb);
 
     // 1. Shockwave localized UV refraction & glow
     let cell_px = vec2<f32>(f32(cell_x) * 2.0 + 1.0, f32(cell_y) * 4.0 + 2.0);
@@ -434,45 +508,60 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var shock_glow = 0.0;
     for (var s = 0u; s < u.shock_count; s++) {
         let sw = shockwaves[s];
-        let dvec = cell_px - vec2<f32>(sw.scx, sw.scy);
+        let raw_dv = cell_px - vec2<f32>(sw.scx, sw.scy);
+        let dvec = select(raw_dv, vec2<f32>(raw_dv.x, raw_dv.y * 0.5), native_rgb);
         let dist = length(dvec);
         let band = abs(dist - sw.r_scr);
-        if (band < 12.0 && dist > 1.0) {
+        if (band < 16.0 && dist > 1.0) {
             let fade = (1.0 - sw.progress);
-            let k = (1.0 - band / 12.0) * fade;
-            refract_uv += (dvec / dist) * (k * 0.020);
-            shock_glow += k * k * 0.26;
+            let k = (1.0 - band / 16.0) * fade;
+            refract_uv += (dvec / dist) * (k * 0.032);
+            shock_glow += k * k * 0.42;
         }
     }
 
-    // 2. Rock-steady mood edit photo or procedural backdrop
-    let vig_base = clamp((1.0 - ndc.y * ndc.y * 0.36) * (1.0 - ndc.x * ndc.x * 0.26), 0.22, 1.0);
-    // Bass-pumped vignette: edges breathe darker on kicks
-    let edge = clamp(length(ndc) * 0.75, 0.0, 1.0);
-    let vig = vig_base * (1.0 - u.fx_b.y * u.bass * edge * edge * 0.55);
+    // 2. Camera-synced TikTok Edit Backdrop (Motion Tile, Rotation, Radial Zoom Blur, Dark Aura CC)
+    let vig_base = clamp((1.0 - ndc.y * ndc.y * 0.44) * (1.0 - ndc.x * ndc.x * 0.34), 0.14, 1.0);
+    // Hard bass-pumped vignette: dark edges slam inward on 808 kicks
+    let edge = clamp(length(ndc) * 0.78, 0.0, 1.0);
+    let vig = vig_base * (1.0 - u.fx_b.y * (0.18 + u.bass * 0.62) * edge * edge);
     let has_backdrop = (u.flags & 1u) != 0u;
     let mono_studio = (u.flags & 2u) != 0u;
+    let zoom_blur = clamp(u.fx_d.z, 0.0, 1.0);
+    let impact = clamp(u.fx_d.w, 0.0, 1.0);
+    let bg_rot = u.fx_e.x;
+    let bg_shift = vec2<f32>(u.fx_e.y, u.fx_e.z);
+    let aura_flare = clamp(u.fx_e.w, 0.0, 1.0);
+
+    // Apply camera roll & shake directly to NDC so the entire backdrop moves 1:1 with the 3D camera!
+    let cr = cos(bg_rot);
+    let sr = sin(bg_rot);
+    let rot_p = vec2<f32>(
+        (ndc.x * vis_aspect) * cr - ndc.y * sr,
+        (ndc.x * vis_aspect) * sr + ndc.y * cr
+    );
+    var cam_ndc = vec2<f32>(rot_p.x / max(vis_aspect, 0.1), rot_p.y);
     var bg_col: vec3<f32>;
 
     if (has_backdrop && u.backdrop_w > 1u && u.backdrop_h > 1u) {
-        var nx = ndc.x;
+        var nx = cam_ndc.x;
         // Kaleidoscope mirror edit: left half reflects the right half
         if (u.fx_b.x > 0.5) {
             nx = abs(nx);
         }
         var base_uv = vec2<f32>(
-            0.5 + (nx * 0.5) / u.kb_zoom + u.kb_pan_x,
-            0.5 + (ndc.y * 0.5) / u.kb_zoom + u.kb_pan_y
+            0.5 + (nx * 0.5) / u.kb_zoom + u.kb_pan_x + bg_shift.x,
+            0.5 + (cam_ndc.y * 0.5) / u.kb_zoom + u.kb_pan_y + bg_shift.y
         ) + refract_uv;
-        // VHS: per-row horizontal wobble + tracking tear
-        if (u.fx_a.w > 0.01) {
-            let row_j = sin(f32(cell_y) * 0.9 + u.time * 23.0) * 0.004;
-            let tear_y = fract(u.time * 0.11);
-            let tear = select(0.0, 0.03, abs(uv.y - tear_y) < 0.025);
-            base_uv.x += (row_j + tear) * u.fx_a.w;
+        // VHS / Glitch horizontal tear & scanline jitter
+        if (u.fx_a.w > 0.01 || u.glitch > 0.35) {
+            let vhs_k = max(u.fx_a.w, (u.glitch - 0.35) * 0.9);
+            let row_j = sin(uv.y * 65.0 + u.time * 28.0) * 0.005;
+            let tear_y = fract(u.time * 0.23);
+            let tear = select(0.0, 0.045 * sign(sin(u.time * 19.0)), abs(uv.y - tear_y) < 0.028);
+            base_uv.x += (row_j + tear) * vhs_k;
         }
-        // Split-screen grid edit (drops / peak choruses): the backdrop repeats in N x N tiles,
-        // every other tile mirrored, each pulsing on the bass
+        // Split-screen grid edit (drops / peak choruses): N x N mirrored tiles pulsing on bass
         if (u.fx_c.z >= 2.0) {
             let g = u.fx_c.z;
             let tile = floor(uv * g);
@@ -480,71 +569,179 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if ((u32(tile.x + tile.y) & 1u) == 1u) {
                 tuv.x = 1.0 - tuv.x;
             }
-            let z = 1.0 + u.bass * 0.08;
-            base_uv = vec2<f32>(0.5) + (tuv - vec2<f32>(0.5)) / (u.kb_zoom * z) + refract_uv;
+            let z = 1.0 + u.bass * 0.14;
+            base_uv = vec2<f32>(0.5) + (tuv - vec2<f32>(0.5)) / (u.kb_zoom * z) + refract_uv + bg_shift * 0.5;
         }
-        var img_rgb = sample_backdrop_raw(base_uv);
-        // RGB channel split on hits / cuts
-        let chroma = u.fx_b.z * max(u.glitch, u.cut_flash);
-        if (chroma > 0.03) {
-            let o = vec2<f32>(0.012 * chroma, 0.0);
-            img_rgb = vec3<f32>(sample_backdrop_raw(base_uv + o).r, img_rgb.g, sample_backdrop_raw(base_uv - o).b);
+
+        // True After Effects Radial Zoom Blur (S_BlurMoCurves) + Radial RGB Chromatic Aberration!
+        let radial_dir = base_uv - vec2<f32>(0.5);
+        let chroma = u.fx_b.z * max(max(u.glitch, u.cut_flash), u.bass * 0.45 + zoom_blur * 0.85);
+        var img_rgb: vec3<f32>;
+        if (native_rgb && zoom_blur > 0.025) {
+            var acc_c = vec3<f32>(0.0);
+            let blur_span = zoom_blur * 0.13;
+            let chr_span = chroma * 0.018;
+            for (var ti = 0; ti < 6; ti++) {
+                let tf = (f32(ti) / 5.0 - 0.5) * blur_span;
+                let suv = base_uv - radial_dir * tf;
+                let r_c = sample_backdrop_raw(suv + radial_dir * chr_span).r;
+                let g_c = sample_backdrop_raw(suv).g;
+                let b_c = sample_backdrop_raw(suv - radial_dir * chr_span).b;
+                acc_c += vec3<f32>(r_c, g_c, b_c);
+            }
+            img_rgb = acc_c / 6.0;
+        } else if (chroma > 0.03) {
+            let o = radial_dir * (0.024 * chroma) + vec2<f32>(0.008 * chroma, 0.0);
+            img_rgb = vec3<f32>(
+                sample_backdrop_raw(base_uv + o).r,
+                sample_backdrop_raw(base_uv).g,
+                sample_backdrop_raw(base_uv - o).b
+            );
+        } else {
+            img_rgb = sample_backdrop_raw(base_uv);
         }
-        bg_col = img_rgb * u.mood_grade.xyz * (u.bright_scale * vig);
-        if ((cell_y & 1u) == 0u && (u.flags & 16u) == 0u) {
-            bg_col *= 0.94;
+
+        // Magic Bullet Looks / "Dark Aura 4K CC": crush shadows into obsidian black, punch highlights!
+        if (native_rgb) {
+            let luma_i = dot(img_rgb, vec3<f32>(0.299, 0.587, 0.114));
+            // Deepen saturation slightly in mid-highlights while crushing shadows
+            let sat_rgb = mix(vec3<f32>(luma_i), img_rgb, 1.22);
+            let crushed = pow(clamp(sat_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.38));
+            // S-curve contrast pop
+            let scurve = crushed * crushed * (vec3<f32>(3.0) - 2.0 * crushed);
+            let graded = mix(crushed, scurve, 0.58);
+            bg_col = graded * u.mood_grade.xyz * (u.bright_scale * 1.95 * vig);
+            // Subtle dark aura edge tint so the mood palette bleeds into the highlights
+            bg_col += u.col_accent.xyz * (pow(clamp(luma_i, 0.0, 1.0), 2.4) * (0.14 + u.bass * 0.18)) * vig;
+        } else {
+            bg_col = img_rgb * u.mood_grade.xyz * (u.bright_scale * vig);
+            if ((cell_y & 1u) == 0u) {
+                bg_col *= 0.94;
+            }
+        }
+    } else if (native_rgb) {
+        let shift_ndc = cam_ndc + bg_shift * 2.0;
+        if (zoom_blur > 0.05) {
+            let p0 = procedural_aura_bg(uv + refract_uv, shift_ndc / u.kb_zoom, vis_aspect);
+            let p1 = procedural_aura_bg(uv + refract_uv, (shift_ndc * (1.0 - zoom_blur * 0.14)) / u.kb_zoom, vis_aspect);
+            bg_col = mix(p0, p1, 0.5) * vig;
+        } else {
+            bg_col = procedural_aura_bg(uv + refract_uv, shift_ndc / u.kb_zoom, vis_aspect) * vig;
         }
     } else {
         bg_col = procedural_mood_bg(uv + refract_uv, ndc) * vig;
     }
-    // Song look: duotone grade + contrast, optional negative flip on hype downbeats
+
+    // Song look: duotone grade + contrast
     if (u.fx_c.x > 0.01) {
-        let luma = clamp(dot(bg_col, vec3<f32>(0.299, 0.587, 0.114)) * 2.2, 0.0, 1.0);
-        let duo = mix(u.col_duo_a.xyz, u.col_duo_b.xyz, luma) * 0.55;
+        let luma = clamp(dot(bg_col, vec3<f32>(0.299, 0.587, 0.114)) * 2.0, 0.0, 1.0);
+        let duo = mix(u.col_duo_a.xyz, u.col_duo_b.xyz, luma) * select(0.55, 0.85, native_rgb);
         bg_col = mix(bg_col, duo, u.fx_c.x);
     }
     if (abs(u.fx_c.y - 1.0) > 0.01) {
-        bg_col = clamp((bg_col - vec3<f32>(0.12)) * u.fx_c.y + vec3<f32>(0.12), vec3<f32>(0.0), vec3<f32>(1.0));
+        bg_col = clamp((bg_col - vec3<f32>(0.14)) * u.fx_c.y + vec3<f32>(0.14), vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    if (u.fx_c.w > 0.5) {
-        bg_col = vec3<f32>(0.62) - min(bg_col, vec3<f32>(0.62));
-    }
-    // Beat cut-out: the world drains to grey and dims while the beat is gone
+
+    // Beat cut-out: the world drains to cold steel grey & dims right before the drop slams back
     if (u.fx_d.x > 0.01) {
         let lg = dot(bg_col, vec3<f32>(0.299, 0.587, 0.114));
-        bg_col = mix(bg_col, vec3<f32>(lg) * 0.45, u.fx_d.x);
+        bg_col = mix(bg_col, vec3<f32>(lg * 0.9, lg * 0.95, lg * 1.1) * 0.36, u.fx_d.x);
     }
-    // Build-up: edges glow brighter as it climbs
+    // Build-up riser: edges glow hotter as tension climbs toward the drop
     if (u.fx_d.y > 0.01) {
-        bg_col += u.col_accent.xyz * (u.fx_d.y * u.fx_d.y) * 0.22 * clamp(length(ndc) - 0.3, 0.0, 1.0);
+        bg_col += u.col_accent.xyz * (u.fx_d.y * u.fx_d.y) * 0.36 * clamp(length(ndc) - 0.25, 0.0, 1.0);
     }
     if (shock_glow > 0.01) {
-        bg_col += u.col_accent.xyz * shock_glow;
+        bg_col += mix(u.col_accent.xyz, vec3<f32>(1.0), 0.35) * shock_glow;
     }
-    // TikTok cut flash (backdrop only; letters get a dark plate below so they stay readable)
+
     // Volumetric light rays fanning out from behind the lyric
     if (u.fx_a.z > 0.01) {
-        let dv = cell_px - u.fx_a.xy;
-        let ang = atan2(dv.y, dv.x * 0.5);
-        let beams = pow(max(0.0, sin(ang * 9.0 + u.time * 0.45) * sin(ang * 4.0 - u.time * 0.3)), 3.0);
-        let fall = 1.0 / (1.0 + length(dv) * 0.012);
-        bg_col += mix(u.col_accent.xyz, u.col_gold.xyz, 0.35) * beams * fall * u.fx_a.z * (0.35 + u.bass * 0.55);
+        let raw_dv = cell_px - u.fx_a.xy;
+        let dv = select(raw_dv, vec2<f32>(raw_dv.x, raw_dv.y * 0.5), native_rgb);
+        let ang = atan2(dv.y, dv.x * select(0.5, 1.0, native_rgb));
+        let beams = pow(max(0.0, sin(ang * 9.0 + u.time * 0.55) * sin(ang * 4.0 - u.time * 0.38)), 3.0);
+        let fall = 1.0 / (1.0 + length(dv) * select(0.012, 0.0055, native_rgb));
+        bg_col += mix(u.col_accent.xyz, u.col_gold.xyz, 0.35) * beams * fall * u.fx_a.z * (0.40 + u.bass * 0.70);
     }
-    // VHS scanlines + rolling bright band
+
+    // Anamorphic horizontal cinema lens flare slicing across the focal center on kicks & drops!
+    if (native_rgb && (aura_flare > 0.02 || u.bass > 0.52)) {
+        let flare_str = max(aura_flare, max(0.0, (u.bass - 0.52) * 1.35));
+        let fy = abs(uv.y - (u.fx_a.y / max(ph, 1.0)));
+        let fx_d = abs(uv.x - (u.fx_a.x / max(pw, 1.0)));
+        let streak = exp(-fy * 46.0) * exp(-fx_d * 1.45);
+        let core = exp(-(fy * fy * 220.0 + fx_d * fx_d * 18.0));
+        let flare_col = mix(u.col_accent.xyz, vec3<f32>(0.92, 0.97, 1.0), 0.55);
+        bg_col += flare_col * (streak * 0.65 + core * 0.45) * flare_str;
+    }
+
+    // VHS scanlines + rolling bright tracking bar
     if (u.fx_a.w > 0.01) {
         let band = smoothstep(0.0, 0.06, abs(fract(uv.y * 0.6 - u.time * 0.18) - 0.5) - 0.44);
         bg_col *= 1.0 - u.fx_a.w * (select(0.0, 0.18, (cell_y & 1u) == 1u));
-        bg_col += vec3<f32>(0.05, 0.04, 0.07) * u.fx_a.w * (1.0 - band);
+        bg_col += vec3<f32>(0.06, 0.05, 0.09) * u.fx_a.w * (1.0 - band);
     }
-    // Film grain shimmer
+
+    // Crisp 35mm film grain (adds the iconic "4K sharpened TikTok CC" crunch!)
     if (u.fx_b.w > 0.01) {
-        let g = hash21(vec2<f32>(f32(cell_x), f32(cell_y)) + vec2<f32>(floor(u.time * 24.0) * 1.7, 0.0)) - 0.5;
-        // (true-colour cells are big once scaled up, so per-cell grain reads as a mesh)
-        bg_col += vec3<f32>(g * select(0.06, 0.012, (u.flags & 16u) != 0u) * u.fx_b.w);
+        let g = hash21(vec2<f32>(f32(cell_x), f32(cell_y)) + vec2<f32>(floor(u.time * 24.0) * 1.7, 3.1)) - 0.5;
+        bg_col += vec3<f32>(g * select(0.06, 0.048, native_rgb) * u.fx_b.w);
     }
+
+    // Negative flip on hype downbeats
+    if (u.fx_c.w > 0.5) {
+        let inv_hi = select(0.62, 0.92, native_rgb);
+        bg_col = vec3<f32>(inv_hi) - min(bg_col, vec3<f32>(inv_hi));
+    }
+
+    // B&W High-Contrast Manga / TikTok IMPACT FRAME (on drops, beat switches, massive hits!)
+    if (impact > 0.05) {
+        let luma_imp = dot(bg_col, vec3<f32>(0.299, 0.587, 0.114));
+        // Brutal threshold ink-black & pure white
+        var bw = smoothstep(0.14, 0.34, luma_imp);
+        // Radial anime impact spikes cutting in from the outer frame
+        let imp_ang = atan2(ndc.y, ndc.x * vis_aspect);
+        let imp_rad = length(vec2<f32>(ndc.x * vis_aspect, ndc.y));
+        let spike_id = floor(imp_ang * 14.0);
+        let spike_h = hash21(vec2<f32>(spike_id, floor(u.time * 30.0)));
+        let spike = smoothstep(0.45 + spike_h * 0.45, 1.05, imp_rad) * step(0.58, fract(imp_ang * 14.0));
+        // First 2 frames flash stark white-inverted; tail snaps to black ink with white spikes
+        if (impact > 0.58) {
+            bw = 1.0 - bw;
+            bw = max(bw * 0.92, 0.10) - spike * 0.85;
+        } else {
+            bw = clamp(bw * 0.45 + spike * 0.95, 0.0, 1.0);
+        }
+        let imp_col = mix(vec3<f32>(0.02), mix(vec3<f32>(1.0), u.col_accent.xyz, 0.14), clamp(bw, 0.0, 1.0));
+        bg_col = mix(bg_col, imp_col, clamp(impact * 1.4, 0.0, 1.0));
+    }
+
+    // Additive Exposure Flash (AE Exposure / S_Glow cut flash)
     let flash = clamp(u.cut_flash, 0.0, 1.0);
     if (flash > 0.01) {
-        bg_col = mix(bg_col, mix(u.col_bright.xyz, vec3<f32>(1.0), 0.5), flash * 0.6);
+        let flash_c = mix(vec3<f32>(1.0), mix(u.col_bright.xyz, u.col_accent.xyz, 0.35), 0.35);
+        if (native_rgb) {
+            bg_col = bg_col + flash_c * (flash * flash * 0.72 + flash * 0.32);
+        } else {
+            bg_col = mix(bg_col, mix(u.col_bright.xyz, vec3<f32>(1.0), 0.5), flash * 0.6);
+        }
+    }
+
+    // Fast path for native GPUI true-color backdrop: skip the 2x4 terminal Braille ray loop!
+    // GPUI draws razor-sharp vector typography, Deep Glow, speed lines, flares & bars on top.
+    if (native_rgb) {
+        if (mono_studio) {
+            let luma = dot(bg_col, vec3<f32>(0.299, 0.587, 0.114));
+            bg_col = vec3<f32>(luma);
+        }
+        // Subtle crisp starlight dust in deep shadows (1-pixel sharp, not blurry Braille cells)
+        let star_h = hash21(floor(vec2<f32>(f32(cell_x), f32(cell_y)) * 0.5 + vec2<f32>(u.cam_pos.x * 0.15, u.cam_pos.y * 0.15)));
+        if (star_h > 0.9965) {
+            bg_col += mix(u.col_bright.xyz, u.col_accent.xyz, 0.4) * (0.35 + u.bass * 0.45);
+        }
+        out_cells[cell_y * u.cols + cell_x] = GpuCell(32u, 0u, pack_rgb(bg_col), 0u);
+        return;
     }
 
     // Readability: dim the backdrop under/around any visible lyric box so text pops.
@@ -988,16 +1185,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // True-colour mode (native app renderer): no dithering, no glyphs. Ambient dots that
-    // only live in the shader (stars, rays) are folded into the colour by coverage.
-    if ((u.flags & 16u) != 0u) {
-        var tc = bg_col;
-        if (braille_mask != 0u && best_prio <= 2u) {
-            tc = mix(tc, best_fg, f32(countOneBits(braille_mask)) / 8.0 * 0.7);
-        }
-        out_cells[out_idx] = GpuCell(32u, 0u, pack_rgb(tc), 0u);
-        return;
-    }
     out_cells[out_idx] = GpuCell(
         codepoint,
         fg_packed,
