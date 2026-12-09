@@ -2625,11 +2625,16 @@ impl App {
     }
 
     fn start_surround_setup(&mut self) {
-        if self.busy || surround::available() {
+        let upgrade = surround::gpu_upgrade_available();
+        if self.busy || (surround::available() && !upgrade) {
             return;
         }
         self.busy = true;
-        self.set_notice("Installing AI 5.1 Surround (HTDemucs 6-stem + PyTorch CUDA)...");
+        self.set_notice(if upgrade {
+            "Switching AI 5.1 Surround to the GPU (downloading CUDA PyTorch, ~3 GB)..."
+        } else {
+            "Installing AI 5.1 Surround (HTDemucs 6-stem + PyTorch)..."
+        });
         let tx = self.tx.clone();
         thread::spawn(move || {
             let _ = tx.send(WorkerMsg::SurroundSetupDone(surround::setup()));
@@ -3628,7 +3633,11 @@ impl App {
                 WorkerMsg::SurroundSetupDone(Ok(())) => {
                     self.busy = false;
                     self.edit(|lib| lib.surround_51 = true);
-                    self.set_notice("AI 5.1 Surround installed and ON!");
+                    self.set_notice(if surround::torch_has_cuda() == Some(true) {
+                        "AI 5.1 Surround ready on GPU (CUDA)!"
+                    } else {
+                        "AI 5.1 Surround installed and ON!"
+                    });
                     if let Some(cur) = self.player.current_file.clone() {
                         if surround::needs_encode(&self.dir, &cur) {
                             self.surround_encoder.request(&cur);
@@ -6698,7 +6707,11 @@ fn main() {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
-            println!("AI 5.1 Surround (Dolby Digital AC-3) is ready!");
+            if surround::torch_has_cuda() == Some(true) {
+                println!("AI 5.1 Surround (Dolby Digital AC-3) is ready on GPU (CUDA)!");
+            } else {
+                println!("AI 5.1 Surround (Dolby Digital AC-3) is ready!");
+            }
         }
         "surround" => {
             if !surround::available() {

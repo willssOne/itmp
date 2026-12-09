@@ -3007,6 +3007,12 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
                 pill(&t, false, t.gold),
                 Some(ButtonAction::SetupSurround51),
             ));
+        } else if crate::surround::gpu_upgrade_available() {
+            storage_btns.push((
+                " Use GPU for AI 5.1 ".into(),
+                pill(&t, false, t.gold),
+                Some(ButtonAction::SetupSurround51),
+            ));
         }
         button_row(f, &mut app.hits.buttons, by, storage_btns);
 

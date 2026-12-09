@@ -96,6 +96,7 @@ impl Player {
         let lib = &self.eng.lib;
         let sync_ok = crate::sync::available();
         let s51_ok = crate::surround::available();
+        let s51_gpu = crate::surround::gpu_upgrade_available();
         let hyper_detail = if lib.hyper_auto_off {
             "Off: run it per song from the command palette".to_string()
         } else if let Some(f) = &self.eng.hyper_running {
@@ -125,9 +126,18 @@ impl Player {
             .child(
                 group_row(
                     "AI 5.1 Surround",
-                    Some(if s51_ok { "Upmixes to Dolby Digital 5.1 for surround systems".into() } else { "Needs a one-time model download".into() }),
+                    Some(if s51_gpu {
+                        "Running on the CPU (slow): your NVIDIA GPU isn't being used".into()
+                    } else if s51_ok && crate::surround::torch_has_cuda() == Some(true) {
+                        "Upmixes to Dolby Digital 5.1 on your GPU (CUDA)".into()
+                    } else if s51_ok {
+                        "Upmixes to Dolby Digital 5.1 for surround systems".into()
+                    } else {
+                        "Needs a one-time model download".into()
+                    }),
                 )
                 .when(!s51_ok, |d| d.child(soft_button("setup-51", Some("download"), "Set Up").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetupSurround51, cx)))))
+                .when(s51_gpu, |d| d.child(soft_button("gpu-51", Some("zap"), "Use GPU").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetupSurround51, cx)))))
                 .child(div().id("s51-sw").cursor_pointer().child(switch(lib.surround_51)).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleSurround51, cx)))),
             );
 

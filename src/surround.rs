@@ -62,6 +62,71 @@ fn ready_marker() -> PathBuf {
     surround_home().join(".ready")
 }
 
+/// CUDA version the NVIDIA driver supports (from `nvidia-smi`), or `None` without an
+/// NVIDIA GPU. Checked once per run.
+pub fn nvidia_cuda() -> Option<(u32, u32)> {
+    static CUDA: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *CUDA.get_or_init(|| {
+        if cfg!(target_os = "macos") {
+            return None;
+        }
+        let mut cmd = Command::new("nvidia-smi");
+        cmd.stdin(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let out = cmd.output().ok().filter(|o| o.status.success())?;
+        parse_cuda_version(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+/// Finds "CUDA Version: 13.2" (or the newer "CUDA UMD Version: 13.5") in `nvidia-smi` output.
+fn parse_cuda_version(text: &str) -> Option<(u32, u32)> {
+    let i = text.find("CUDA Version:").map(|i| i + "CUDA Version:".len()).or_else(|| {
+        text.find("CUDA UMD Version:").map(|i| i + "CUDA UMD Version:".len())
+    })?;
+    let v = text[i..].split_whitespace().next()?;
+    let (maj, min) = v.split_once('.')?;
+    Some((maj.parse().ok()?, min.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()?))
+}
+
+/// PyTorch's CUDA wheel index for a driver, newest build the driver can run.
+fn torch_cuda_index(cuda: (u32, u32)) -> Option<&'static str> {
+    const BUILDS: [((u32, u32), &str); 7] = [
+        ((13, 2), "cu132"),
+        ((13, 0), "cu130"),
+        ((12, 8), "cu128"),
+        ((12, 6), "cu126"),
+        ((12, 4), "cu124"),
+        ((12, 1), "cu121"),
+        ((11, 8), "cu118"),
+    ];
+    BUILDS.iter().find(|(v, _)| *v <= cuda).map(|(_, tag)| *tag)
+}
+
+/// Whether the installed PyTorch is a CUDA build (`None` when it isn't installed). Reads
+/// `torch/version.py` instead of importing torch, so it's instant.
+pub fn torch_has_cuda() -> Option<bool> {
+    let venv = surround_home().join("venv");
+    let candidates: Vec<PathBuf> = if cfg!(windows) {
+        vec![venv.join("Lib").join("site-packages")]
+    } else {
+        fs::read_dir(venv.join("lib"))
+            .map(|rd| rd.flatten().map(|e| e.path().join("site-packages")).collect())
+            .unwrap_or_default()
+    };
+    let text = candidates
+        .iter()
+        .find_map(|sp| fs::read_to_string(sp.join("torch").join("version.py")).ok())?;
+    let cuda_line = text.lines().find(|l| l.trim_start().starts_with("cuda"))?;
+    Some(!cuda_line.contains("None"))
+}
+
+/// AI 5.1 is installed on CPU-only PyTorch although this machine has an NVIDIA GPU:
+/// running setup again swaps in the CUDA build.
+pub fn gpu_upgrade_available() -> bool {
+    available() && torch_has_cuda() == Some(false) && nvidia_cuda().and_then(torch_cuda_index).is_some()
+}
+
 pub fn available() -> bool {
     python().is_file() && ready_marker().is_file()
 }
@@ -291,23 +356,70 @@ pub fn setup() -> Result<(), String> {
         .status()
         .is_ok();
 
-    if has_uv {
-        if !python().is_file() {
+    let upgrade_only = available() && torch_has_cuda() == Some(false);
+
+    if !python().is_file() {
+        if has_uv {
             run(Command::new("uv").args(["venv", "--python", "3.12"]).arg(&venv))?;
-        }
-        // PyPI torch on x86_64 Linux ships with CUDA 12 support automatically; install demucs without
-        // letting torchaudio/lameenc pin conflicts break Python 3.12.
-        run(Command::new("uv")
-            .args(["pip", "install", "--python"])
-            .arg(python())
-            .args(["torch", "torchaudio", "scipy", "numpy", "demucs"]))?;
-    } else {
-        if !python().is_file() {
+        } else {
             let py = if cfg!(windows) { "python" } else { "python3" };
             run(Command::new(py).args(["-m", "venv"]).arg(&venv))?;
         }
-        run(Command::new(python())
-            .args(["-m", "pip", "install", "torch", "torchaudio", "scipy", "numpy", "demucs"]))?;
+    }
+
+    // PyPI only ships CUDA-enabled torch for Linux x86_64; Windows gets a CPU-only build
+    // that never touches the GPU. With an NVIDIA GPU, install the CUDA build from
+    // PyTorch's own index that matches the driver.
+    if torch_has_cuda() != Some(true) {
+        if let Some(tag) = nvidia_cuda().and_then(torch_cuda_index) {
+            let index = format!("https://download.pytorch.org/whl/{tag}");
+            eprintln!("Installing GPU PyTorch ({tag}) for AI 5.1...");
+            let res = if has_uv {
+                let mut cmd = Command::new("uv");
+                cmd.args(["pip", "install", "--python"])
+                    .arg(python())
+                    .args(["--index-url", &index]);
+                if torch_has_cuda() == Some(false) {
+                    cmd.args(["--reinstall-package", "torch", "--reinstall-package", "torchaudio"]);
+                }
+                cmd.args(["torch", "torchaudio"]);
+                run(&mut cmd)
+            } else {
+                let mut cmd = Command::new(python());
+                cmd.args(["-m", "pip", "install", "--index-url", &index]);
+                if torch_has_cuda() == Some(false) {
+                    cmd.arg("--force-reinstall");
+                }
+                cmd.args(["torch", "torchaudio"]);
+                run(&mut cmd)
+            };
+            if let Err(e) = res {
+                if upgrade_only {
+                    return Err(format!("GPU PyTorch ({tag}) install failed: {e}"));
+                }
+                eprintln!("GPU PyTorch install failed, falling back to CPU: {e}");
+            }
+        }
+    }
+
+    if !upgrade_only {
+        // Omit torch/torchaudio when CUDA PyTorch is already installed so uv/pip doesn't
+        // replace the +cuXXX build with CPU wheels from PyPI.
+        let pkgs: &[&str] = if torch_has_cuda() == Some(true) {
+            &["scipy", "numpy", "demucs"]
+        } else {
+            &["torch", "torchaudio", "scipy", "numpy", "demucs"]
+        };
+        if has_uv {
+            run(Command::new("uv")
+                .args(["pip", "install", "--python"])
+                .arg(python())
+                .args(pkgs))?;
+        } else {
+            run(Command::new(python())
+                .args(["-m", "pip", "install"])
+                .args(pkgs))?;
+        }
     }
 
     let script = home.join("surround51.py");
@@ -321,6 +433,16 @@ pub fn setup() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_the_newest_cuda_build_the_driver_supports() {
+        let smi = "| NVIDIA-SMI 621.40   KMD Version: 621.40   CUDA UMD Version: 13.5     |";
+        assert_eq!(parse_cuda_version(smi), Some((13, 5)));
+        assert_eq!(parse_cuda_version("| Driver Version: 560.94   CUDA Version: 12.6  |"), Some((12, 6)));
+        assert_eq!(torch_cuda_index((13, 5)), Some("cu132"));
+        assert_eq!(torch_cuda_index((12, 7)), Some("cu126"));
+        assert_eq!(torch_cuda_index((11, 4)), None);
+    }
 
     #[test]
     fn sidecar_ac3_path_replaces_audio_extension() {
