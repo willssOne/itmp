@@ -20,7 +20,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -243,6 +243,10 @@ pub struct MpvPlayer {
     /// Latest playback snapshot updated asynchronously off the render thread.
     cached_pb: Arc<Mutex<Option<(PlaybackState, Instant)>>>,
     poller_running: Arc<AtomicBool>,
+    /// Set after each command so the poller looks at mpv again right away.
+    poll_kick: Arc<(Mutex<bool>, Condvar)>,
+    /// This mpv refused the newer `--load-*` options; start it without them.
+    plain_mpv: bool,
 }
 
 impl MpvPlayer {
@@ -267,6 +271,8 @@ impl MpvPlayer {
             style: Style::default(),
             cached_pb: Arc::new(Mutex::new(None)),
             poller_running: Arc::new(AtomicBool::new(false)),
+            poll_kick: Arc::new((Mutex::new(false), Condvar::new())),
+            plain_mpv: false,
         }
     }
 
@@ -281,18 +287,47 @@ impl MpvPlayer {
         let sock = self.sock_path.clone();
         let slot = Arc::clone(&self.cached_pb);
         let flag = Arc::clone(&self.poller_running);
+        let kick = Arc::clone(&self.poll_kick);
         thread::spawn(move || {
+            // One connection for the poller's lifetime (mpv starts a thread per client, so
+            // reconnecting every poll cost it a thread spawn a dozen times a second).
+            let mut conn: Option<IpcPoller> = None;
+            let mut fast_until = Instant::now() + Duration::from_secs(2);
             while flag.load(Ordering::Relaxed) {
                 // mpv samples `playback-time` somewhere inside the round trip: stamp the
                 // sample at its midpoint, not when the reply finished arriving, so the
                 // extrapolated position isn't systematically late.
                 let t0 = Instant::now();
-                let pb = poll_state_over_ipc(&sock);
+                let mut pb = conn.as_mut().and_then(IpcPoller::poll);
+                if pb.is_none() {
+                    conn = IpcPoller::connect(&sock);
+                    pb = conn.as_mut().and_then(IpcPoller::poll);
+                    if pb.is_none() {
+                        conn = None;
+                    }
+                }
+                let pb = pb.unwrap_or_default();
                 let stamp = t0 + t0.elapsed() / 2;
+                // Playing: often enough to keep lyrics and the clock exact. Paused or idle,
+                // nothing moves unless the app sends a command, which kicks the poller.
+                let wait = if (pb.active && !pb.paused) || Instant::now() < fast_until {
+                    Duration::from_millis(85)
+                } else {
+                    Duration::from_millis(400)
+                };
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some((pb, stamp));
                 }
-                thread::sleep(Duration::from_millis(85));
+                let (lock, cv) = &*kick;
+                if let Ok(guard) = lock.lock() {
+                    if let Ok((mut kicked, _)) = cv.wait_timeout_while(guard, wait, |k| !*k) {
+                        if *kicked {
+                            *kicked = false;
+                            // State settles over the next moments (a file loading, a seek).
+                            fast_until = Instant::now() + Duration::from_secs(1);
+                        }
+                    }
+                }
             }
         });
     }
@@ -349,8 +384,26 @@ impl MpvPlayer {
             "--audio-channels=auto-safe",
             &format!("--volume={}", self.volume),
             &format!("--input-ipc-server={}", self.sock_path.display()),
-        ])
-        .stdin(Stdio::null())
+            // Only local files are played and nothing is shown or typed into mpv: skip its
+            // scripts (each built-in one is a Lua thread), key bindings and the yt-dlp hook.
+            "--load-scripts=no",
+            "--osc=no",
+            "--load-stats-overlay=no",
+            "--load-auto-profiles=no",
+            "--input-default-bindings=no",
+            "--ytdl=no",
+        ]);
+        if !self.plain_mpv {
+            // Built-in scripts added in newer mpv; an older mpv refuses to start with them,
+            // and then it's started again without (see below).
+            cmd.args(["--load-console=no", "--load-select=no", "--load-commands=no", "--load-positioning=no", "--load-context-menu=no"]);
+        }
+        // mpv links OpenGL through libglvnd, which loads the GPU vendor's driver libraries
+        // although no video is ever drawn (tens of MB with NVIDIA's). Mesa's is far smaller,
+        // and it's used even where the session asks for NVIDIA's: this mpv never draws.
+        #[cfg(target_os = "linux")]
+        cmd.env("__GLX_VENDOR_LIBRARY_NAME", "mesa");
+        cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
@@ -388,6 +441,10 @@ impl MpvPlayer {
                 return Ok(());
             }
             if child.try_wait().ok().flatten().is_some() {
+                if !self.plain_mpv {
+                    self.plain_mpv = true;
+                    return self.ensure_started();
+                }
                 return Err("mpv exited before IPC initialized".into());
             }
             thread::sleep(Duration::from_millis(30));
@@ -402,6 +459,16 @@ impl MpvPlayer {
     }
 
     fn send_cmd_within(&self, cmd: Value, wait: Duration) -> Option<Value> {
+        let reply = self.send_cmd_raw(cmd, wait);
+        let (lock, cv) = &*self.poll_kick;
+        if let Ok(mut k) = lock.lock() {
+            *k = true;
+            cv.notify_one();
+        }
+        reply
+    }
+
+    fn send_cmd_raw(&self, cmd: Value, wait: Duration) -> Option<Value> {
         let mut stream = self.connect_ipc(wait, Duration::from_millis(120))?;
         let req = json!({ "command": cmd, "request_id": 1 });
         let line = format!("{req}\n");
@@ -648,91 +715,100 @@ impl Drop for MpvPlayer {
     }
 }
 
-fn poll_state_over_ipc(sock_path: &Path) -> PlaybackState {
-    #[cfg(unix)]
-    let Some(mut stream) = UnixStream::connect(sock_path).ok().map(|s| {
-        let _ = s.set_read_timeout(Some(Duration::from_millis(80)));
-        let _ = s.set_write_timeout(Some(Duration::from_millis(80)));
-        s
-    }) else {
-        return PlaybackState::default();
-    };
-    #[cfg(windows)]
-    let Some(mut stream) = win_ipc::PipeStream::connect(sock_path, Duration::from_millis(80))
-        .ok()
-        .map(|mut s| {
+#[cfg(unix)]
+type IpcStream = UnixStream;
+#[cfg(windows)]
+type IpcStream = win_ipc::PipeStream;
+
+/// The poller's own long-lived IPC connection.
+struct IpcPoller {
+    reader: BufReader<IpcStream>,
+    /// Request ids keep growing so a late reply to an earlier poll is never mistaken for
+    /// the current one.
+    next_id: i64,
+}
+
+impl IpcPoller {
+    fn connect(sock_path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        let stream = UnixStream::connect(sock_path).ok().map(|s| {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(80)));
+            let _ = s.set_write_timeout(Some(Duration::from_millis(80)));
+            s
+        })?;
+        #[cfg(windows)]
+        let stream = win_ipc::PipeStream::connect(sock_path, Duration::from_millis(80)).ok().map(|mut s| {
             s.set_read_timeout(Duration::from_millis(80));
             s
-        })
-    else {
-        return PlaybackState::default();
-    };
-
-    let batch = concat!(
-        "{\"command\":[\"get_property\",\"idle-active\"],\"request_id\":1}\n",
-        "{\"command\":[\"get_property\",\"pause\"],\"request_id\":2}\n",
-        "{\"command\":[\"get_property\",\"playback-time\"],\"request_id\":3}\n",
-        "{\"command\":[\"get_property\",\"duration\"],\"request_id\":4}\n"
-    );
-    if stream.write_all(batch.as_bytes()).is_err() {
-        return PlaybackState::default();
+        })?;
+        let mut me = Self { reader: BufReader::new(stream), next_id: 1000 };
+        // Only replies are wanted on this connection, not mpv's event broadcasts.
+        me.reader.get_mut().write_all(b"{\"command\":[\"disable_event\",\"all\"]}\n").ok()?;
+        Some(me)
     }
 
-    let mut reader = BufReader::new(stream);
-    let mut buf = String::new();
-    let mut idle = true;
-    let mut paused = true;
-    let mut pos = 0.0f64;
-    let mut dur = 0.0f64;
-    let mut seen = 0u8;
+    /// One round trip for idle/pause/position/duration; None if the connection broke.
+    fn poll(&mut self) -> Option<PlaybackState> {
+        let base = self.next_id;
+        self.next_id += 4;
+        let props = ["idle-active", "pause", "playback-time", "duration"];
+        let mut batch = String::new();
+        for (i, p) in props.iter().enumerate() {
+            batch.push_str(&format!("{{\"command\":[\"get_property\",\"{p}\"],\"request_id\":{}}}\n", base + i as i64));
+        }
+        self.reader.get_mut().write_all(batch.as_bytes()).ok()?;
 
-    for _ in 0..24 {
-        if seen == 0b1111 {
-            break;
-        }
-        buf.clear();
-        match reader.read_line(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(&buf) {
+        let mut buf = String::new();
+        let mut idle = true;
+        let mut paused = true;
+        let mut pos = 0.0f64;
+        let mut dur = 0.0f64;
+        let mut seen = 0u8;
+        for _ in 0..24 {
+            if seen == 0b1111 {
+                break;
+            }
+            buf.clear();
+            match self.reader.read_line(&mut buf) {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {}
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&buf) else { continue };
+            let Some(id) = v.get("request_id").and_then(|r| r.as_i64()) else { continue };
             let ok = v.get("error").and_then(|e| e.as_str()) == Some("success");
-            match v.get("request_id").and_then(|r| r.as_i64()) {
-                Some(1) => {
+            let data = v.get("data");
+            match id - base {
+                0 => {
                     seen |= 0b0001;
                     if ok {
-                        idle = v.get("data").and_then(|d| d.as_bool()).unwrap_or(true);
+                        idle = data.and_then(|d| d.as_bool()).unwrap_or(true);
                     }
                 }
-                Some(2) => {
+                1 => {
                     seen |= 0b0010;
                     if ok {
-                        paused = v.get("data").and_then(|d| d.as_bool()).unwrap_or(true);
+                        paused = data.and_then(|d| d.as_bool()).unwrap_or(true);
                     }
                 }
-                Some(3) => {
+                2 => {
                     seen |= 0b0100;
                     if ok {
-                        pos = v.get("data").and_then(|d| d.as_f64()).unwrap_or(0.0);
+                        pos = data.and_then(|d| d.as_f64()).unwrap_or(0.0);
                     }
                 }
-                Some(4) => {
+                3 => {
                     seen |= 0b1000;
                     if ok {
-                        dur = v.get("data").and_then(|d| d.as_f64()).unwrap_or(0.0);
+                        dur = data.and_then(|d| d.as_f64()).unwrap_or(0.0);
                     }
                 }
                 _ => {}
             }
         }
-    }
-
-    PlaybackState {
-        active: !idle,
-        paused,
-        pos,
-        dur,
-        idle,
+        if seen != 0b1111 {
+            return None;
+        }
+        Some(PlaybackState { active: !idle, paused, pos, dur, idle })
     }
 }
 
