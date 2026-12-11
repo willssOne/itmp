@@ -27,3 +27,7 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# xattr 0.2 (pulled in by GPUI) still reads libc::ENOATTR, which libc removed on Linux.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
