@@ -1,6 +1,8 @@
 //! "Playing Next" panel: your manual queue, then what plays next from the current source.
 
-use gpui::{div, hsla, img, prelude::*, px, AnyElement, Context, ObjectFit, ScrollWheelEvent, SharedString};
+use gpui::{
+    div, hsla, img, prelude::*, px, AnyElement, Context, DragMoveEvent, ObjectFit, ScrollWheelEvent, SharedString, Window,
+};
 
 use super::{bar::bounds_probe_h, library::now_playing_bars, style::*, Player};
 use crate::{ButtonAction, QueueRowTarget, QueueTab};
@@ -8,6 +10,43 @@ use crate::{ButtonAction, QueueRowTarget, QueueTab};
 const ROW_H: f32 = 52.;
 const HEAD_H: f32 = 34.;
 const MAX_UPCOMING: usize = 300;
+
+/// A "Playing Next" row being dragged: its index in queue ++ upcoming.
+#[derive(Clone)]
+pub(super) struct QueueDrag {
+    pub from: usize,
+    title: SharedString,
+    artist: SharedString,
+}
+
+impl Render for QueueDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w(px(300.))
+            .h(px(46.))
+            .px(px(12.))
+            .rounded(px(9.))
+            .bg(popover())
+            .border_1()
+            .border_color(accent_h().opacity(0.6))
+            .shadow_lg()
+            .font_family(FONT)
+            .text_color(text())
+            .opacity(0.94)
+            .child(icon("grip").size(px(14.)).text_color(text2()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(self.title.clone()))
+                    .child(div().truncate().text_size(px(11.5)).text_color(text2()).child(self.artist.clone())),
+            )
+    }
+}
 
 enum Row {
     Head(String),
@@ -62,6 +101,7 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
     let vh = p.queue_scroll.viewport.get();
     let t = p.elapsed();
     let playing = p.is_playing();
+    let qlen = p.eng.queue.len();
 
     let mut els: Vec<AnyElement> = Vec::new();
     for (ix, r) in rows.into_iter().enumerate() {
@@ -95,6 +135,16 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
                     None => art_placeholder(38., 5.).into_any_element(),
                 };
                 let removable = matches!(target, QueueRowTarget::Manual(_) | QueueRowTarget::Upcoming(_));
+                let order_ix = match target {
+                    QueueRowTarget::Manual(i) if !history_tab => Some(i),
+                    QueueRowTarget::Upcoming(i) if !history_tab => Some(qlen + i),
+                    _ => None,
+                };
+                let drag = order_ix.map(|from| QueueDrag {
+                    from,
+                    title: SharedString::from(e.title.clone()),
+                    artist: SharedString::from(e.artist.clone()),
+                });
                 let t_play = target.clone();
                 let t_rm = target.clone();
                 let f_menu = file.clone();
@@ -129,6 +179,26 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
                             cx.stop_propagation();
                             this.open_ctx_menu(f_menu.clone(), ev.position, cx);
                         }))
+                        .when_some(drag, |d, drag| {
+                            let to = drag.from;
+                            d.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                                .drag_over::<QueueDrag>(|st, _, _, _| st.bg(accent_h().opacity(0.16)).border_t_2().border_color(accent_h()))
+                                .on_drop(cx.listener(move |this, d: &QueueDrag, _, cx| {
+                                    this.eng.move_in_play_order(d.from, to);
+                                    this.queue_drop_at = Some(std::time::Instant::now());
+                                    cx.notify();
+                                }))
+                        })
+                        .when(order_ix.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .opacity(0.)
+                                    .group_hover(group.clone(), |s| s.opacity(1.))
+                                    .cursor_grab()
+                                    .child(icon("grip").size(px(13.)).text_color(text3())),
+                            )
+                        })
                         .child(art)
                         .child(
                             div()
@@ -182,6 +252,18 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
             this.queue_scroll.wheel(ev);
             cx.notify();
         }))
+        // Dragging near the top or bottom edge scrolls the list.
+        .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<QueueDrag>, _, cx| {
+            let b = ev.bounds;
+            let y = f32::from(ev.event.position.y - b.origin.y);
+            let h = f32::from(b.size.height);
+            let edge = 56.;
+            let v = if y < edge { -(edge - y) / edge } else if y > h - edge { (y - (h - edge)) / edge } else { 0. };
+            if v != 0. {
+                this.queue_scroll.target = (this.queue_scroll.target + v * 18.).clamp(0., this.queue_scroll.max());
+                cx.notify();
+            }
+        }))
         .child(bounds_probe_h(viewport))
         .children(els)
         .when(empty, |d| {
@@ -220,6 +302,15 @@ pub(super) fn queue_header(p: &Player, cx: &mut Context<Player>) -> impl IntoEle
                 }))),
         )
         .child(div().flex_1())
+        .when(tab == QueueTab::Queue && p.eng.player.current_file.is_some(), |d| {
+            d.child(icon_button("q-save", "save", 14., text2()).on_click(cx.listener(|this, _, _, cx| {
+                let n = this.eng.lib.playlists.len() + 1;
+                let name = format!("Queue {n}");
+                let count = this.eng.save_queue_as_playlist(&name);
+                this.eng.set_notice(format!("Saved {count} songs as \"{name}\""));
+                cx.notify();
+            })))
+        })
         .when(tab == QueueTab::Queue && !p.eng.queue.is_empty(), |d| {
             d.child(soft_button("q-clear", None, "Clear").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ClearQueue, cx))))
         })

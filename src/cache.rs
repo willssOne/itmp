@@ -98,6 +98,47 @@ pub struct Library {
     /// Optional AI spatial 5.1 surround (Dolby Digital AC-3) encoder & playback.
     #[serde(default)]
     pub surround_51: bool,
+    /// Desktop app preferences.
+    #[serde(default)]
+    pub ui: UiPrefs,
+}
+
+/// Preferences that only the desktop app uses.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UiPrefs {
+    /// Replace slides, glides and pops with simple fades / instant changes.
+    #[serde(default)]
+    pub reduced_motion: bool,
+    /// Cinema backdrop resolution: 0 = High (default), 1 = Standard, 2 = Ultra.
+    #[serde(default)]
+    pub cinema_quality: u8,
+    /// Moves every song's lyrics earlier (-) or later (+), on top of per-song nudges.
+    #[serde(default)]
+    pub lyrics_offset_ms: i32,
+    /// Songs kept out of shuffle and "continue playing" (still playable directly).
+    #[serde(default)]
+    pub hidden: Vec<String>,
+    /// Animated, drifting artwork backdrop behind Now Playing.
+    #[serde(default)]
+    pub static_backdrop: bool,
+    /// Web listen counts (ListenBrainz / Last.fm) next to songs.
+    #[serde(default)]
+    pub hide_listen_counts: bool,
+    /// What was playing last time, so Home can offer to pick up where you left off.
+    #[serde(default)]
+    pub session: Option<SavedSession>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SavedSession {
+    pub file: String,
+    pub pos: f64,
+    #[serde(default)]
+    pub context: Vec<String>,
+    #[serde(default)]
+    pub queue: Vec<String>,
+    #[serde(default)]
+    pub saved_at: u64,
 }
 
 pub fn home_dir() -> PathBuf {

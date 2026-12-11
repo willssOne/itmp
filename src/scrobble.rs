@@ -303,7 +303,7 @@ where
         url_encode(&token)
     );
     open_url_in_browser(&auth_url);
-    on_progress("Approve itmp in your browser on Last.fm (waiting up to 2 min)...");
+    on_progress("Approve Pear Music in your browser on Last.fm (waiting up to 2 min)...");
 
     let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {
@@ -525,8 +525,8 @@ fn lb_post_json(token: &str, payload: &Value) -> Result<(), String> {
 
 fn lb_track_meta(title: &str, artist: &str, album: &str, duration_sec: u64) -> Value {
     let mut additional = serde_json::Map::new();
-    additional.insert("media_player".into(), json!("itmp"));
-    additional.insert("submission_client".into(), json!("itmp"));
+    additional.insert("media_player".into(), json!("Pear Music"));
+    additional.insert("submission_client".into(), json!("Pear Music"));
     if duration_sec > 0 {
         additional.insert("duration_ms".into(), json!(duration_sec * 1000));
     }

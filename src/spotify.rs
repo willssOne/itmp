@@ -552,7 +552,7 @@ where
 
                 if let Some(err) = get_p("error") {
                     let body = format!(
-                        "<html><body style='background:#111;color:#eee;font-family:monospace;padding:32px'><h2>Spotify login cancelled ({err})</h2><p>You can close this tab and return to itmp.</p></body></html>"
+                        "<html><body style='background:#111;color:#eee;font-family:monospace;padding:32px'><h2>Spotify login cancelled ({err})</h2><p>You can close this tab and return to Pear Music.</p></body></html>"
                     );
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -566,7 +566,7 @@ where
                 let got_state = get_p("state").unwrap_or_default();
                 let got_code = get_p("code").unwrap_or_default();
                 if got_state != state || got_code.is_empty() {
-                    let body = "<html><body style='background:#111;color:#eee;font-family:monospace;padding:32px'><h2>Invalid OAuth state</h2><p>Please retry login from itmp.</p></body></html>";
+                    let body = "<html><body style='background:#111;color:#eee;font-family:monospace;padding:32px'><h2>Invalid OAuth state</h2><p>Please retry login from Pear Music.</p></body></html>";
                     let resp = format!(
                         "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -576,7 +576,7 @@ where
                     return Err("Spotify OAuth state mismatch".into());
                 }
 
-                let body = "<html><body style='background:#111;color:#8f8;font-family:monospace;padding:32px'><h2>Logged in to Spotify!</h2><p>You can close this tab and return to <b>itmp</b>.</p></body></html>";
+                let body = "<html><body style='background:#111;color:#8f8;font-family:monospace;padding:32px'><h2>Logged in to Spotify!</h2><p>You can close this tab and return to <b>Pear Music</b>.</p></body></html>";
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),

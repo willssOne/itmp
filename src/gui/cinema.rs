@@ -17,8 +17,8 @@
 use std::{cell::Cell, cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui::{
-    canvas, div, fill, hsla, point, prelude::*, px, size, AnyElement, Bounds, Context, Font,
-    FontStyle, FontWeight, Hsla, PathBuilder, Pixels, Point, RenderImage, Rgba, SharedString,
+    canvas, div, fill, hsla, point, prelude::*, px, size, AnyElement, Bounds, Context,
+    FontWeight, Hsla, PathBuilder, Pixels, Point, RenderImage, Rgba, SharedString,
     TransformationMatrix, Window,
 };
 
@@ -31,28 +31,14 @@ const CELL_W: f32 = 5.;
 const CELL_H: f32 = 10.;
 
 /// High-res true-colour backdrop width cap (square pixels matching canvas aspect, e.g. 480×270).
-const BACKDROP_MAX_W: f32 = 480.;
-const BACKDROP_MAX_H: f32 = 300.;
-
-/// Fonts for advance-width measurement in GPUI (paired with the SVG display/serif stacks).
-#[cfg(target_os = "windows")]
-const CINE_DISPLAY_FONT: &str = "Impact";
-#[cfg(target_os = "macos")]
-const CINE_DISPLAY_FONT: &str = "Impact";
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-const CINE_DISPLAY_FONT: &str = "DejaVu Sans";
-
-#[cfg(target_os = "windows")]
-const CINE_SERIF_FONT: &str = "Georgia";
-#[cfg(target_os = "macos")]
-const CINE_SERIF_FONT: &str = "Georgia";
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-const CINE_SERIF_FONT: &str = "DejaVu Serif";
-
-/// Font stacks inside generated glyph SVGs (tall bold TikTok display + editorial italic serif).
-const SVG_DISPLAY_FONTS: &str =
-    "'Impact','Arial Black','Segoe UI Black','Bahnschrift','Helvetica Neue',sans-serif";
-const SVG_SERIF_FONTS: &str = "'Georgia','Times New Roman','DejaVu Serif',serif";
+/// Backdrop render size by Settings → Cinema → Background quality (Standard, High, Ultra).
+fn backdrop_max(quality: u8) -> (f32, f32) {
+    match quality {
+        1 => (480., 300.),
+        2 => (1600., 1000.),
+        _ => (960., 600.),
+    }
+}
 
 /// Em box of a glyph sprite in SVG units (100 = 1 em; extra room prevents Gaussian blur clipping).
 const SPRITE_BOX: f32 = 190.;
@@ -107,29 +93,37 @@ pub fn glyph_svg(path: &str) -> Option<Vec<u8>> {
     let cx = b / 2.;
     let cy = b / 2. + 35.;
 
-    let svg = match style {
-        "o" => format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{b}" height="{b}" viewBox="0 0 {b} {b}"><text x="{cx}" y="{cy}" text-anchor="middle" font-family="{SVG_DISPLAY_FONTS}" font-weight="900" font-size="100" fill="none" stroke="#000" stroke-width="5.5" stroke-linejoin="round">&#x{code:X};</text></svg>"##
-        ),
-        "s" => format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{b}" height="{b}" viewBox="0 0 {b} {b}"><text x="{cx}" y="{cy}" text-anchor="middle" font-family="{SVG_DISPLAY_FONTS}" font-weight="900" font-size="100" fill="#000" stroke="#000" stroke-width="15" stroke-linejoin="round">&#x{code:X};</text></svg>"##
-        ),
-        "g" => format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{b}" height="{b}" viewBox="0 0 {b} {b}"><defs><filter id="b" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="8.5"/></filter></defs><text x="{cx}" y="{cy}" text-anchor="middle" font-family="{SVG_DISPLAY_FONTS}" font-weight="900" font-size="100" fill="#000" filter="url(#b)">&#x{code:X};</text></svg>"##
-        ),
-        "i" => format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{b}" height="{b}" viewBox="0 0 {b} {b}"><text x="{cx}" y="{cy}" text-anchor="middle" font-family="{SVG_SERIF_FONTS}" font-style="italic" font-weight="700" font-size="100" fill="#000">&#x{code:X};</text></svg>"##
-        ),
-        "is" => format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{b}" height="{b}" viewBox="0 0 {b} {b}"><text x="{cx}" y="{cy}" text-anchor="middle" font-family="{SVG_SERIF_FONTS}" font-style="italic" font-weight="700" font-size="100" fill="#000" stroke="#000" stroke-width="12" stroke-linejoin="round">&#x{code:X};</text></svg>"##
-        ),
-        "ig" => format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{b}" height="{b}" viewBox="0 0 {b} {b}"><defs><filter id="b" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="7.5"/></filter></defs><text x="{cx}" y="{cy}" text-anchor="middle" font-family="{SVG_SERIF_FONTS}" font-style="italic" font-weight="700" font-size="100" fill="#000" filter="url(#b)">&#x{code:X};</text></svg>"##
-        ),
-        _ => format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{b}" height="{b}" viewBox="0 0 {b} {b}"><text x="{cx}" y="{cy}" text-anchor="middle" font-family="{SVG_DISPLAY_FONTS}" font-weight="900" font-size="100" fill="#000">&#x{code:X};</text></svg>"##
-        ),
+    let serif = matches!(style, "i" | "is" | "ig");
+    let g = super::glyphs::glyph(ch, serif)?;
+    if g.path.is_empty() {
+        return None;
+    }
+    // Path is in ems with the baseline at y=0; place it like `<text text-anchor="middle">`
+    // at font-size 100.
+    let x0 = cx - g.advance * 50.;
+    let tf = format!("translate({x0:.3} {cy:.3}) scale(100)");
+    let d = &g.path;
+    // Stroke widths are given at font-size 100 and scaled into em units.
+    let stroked = |w: f32, fill: &str| {
+        format!(
+            r##"<path transform="{tf}" d="{d}" fill="{fill}" stroke="#000" stroke-width="{:.4}" stroke-linejoin="round"/>"##,
+            w / 100.
+        )
     };
+    let blurred = |sd: f32| {
+        format!(
+            r##"<defs><filter id="b" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="{sd}"/></filter></defs><g filter="url(#b)"><path transform="{tf}" d="{d}" fill="#000"/></g>"##
+        )
+    };
+    let body = match style {
+        "o" => stroked(5.5, "none"),
+        "s" => stroked(15., "#000"),
+        "is" => stroked(12., "#000"),
+        "g" => blurred(8.5),
+        "ig" => blurred(7.5),
+        _ => format!(r##"<path transform="{tf}" d="{d}" fill="#000"/>"##),
+    };
+    let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{b}" height="{b}" viewBox="0 0 {b} {b}">{body}</svg>"##);
     Some(svg.into_bytes())
 }
 
@@ -429,26 +423,12 @@ struct Letter {
 }
 
 impl Player {
-    fn advance(&mut self, ch: char, serif: bool, window: &mut Window) -> f32 {
+    fn advance(&mut self, ch: char, serif: bool, _window: &mut Window) -> f32 {
         if let Some(a) = self.cinema.adv.get(&(ch, serif)) {
             return *a;
         }
-        let ts = window.text_system();
-        let font = if serif {
-            Font {
-                weight: FontWeight::BOLD,
-                style: FontStyle::Italic,
-                ..gpui::font(CINE_SERIF_FONT)
-            }
-        } else {
-            Font { weight: FontWeight::BLACK, ..gpui::font(CINE_DISPLAY_FONT) }
-        };
-        let id = ts.resolve_font(&font);
-        let a = ts
-            .advance(id, px(100.), ch)
-            .map(|s| f32::from(s.width) / 100.)
-            .unwrap_or(if serif { 0.56 } else { 0.52 });
-        let a = if ch == ' ' { a.max(0.26) } else { a.max(0.18) };
+        let a = super::glyphs::advance(ch, serif);
+        let a = if ch == ' ' { a.max(0.22) } else { a.max(0.16) };
         self.cinema.adv.insert((ch, serif), a);
         a
     }
@@ -466,13 +446,15 @@ impl Player {
 
         // High-res square-pixel backdrop size matching canvas aspect ratio (e.g. 480×270).
         let aspect = (bw_px / bh_px.max(1.)).clamp(0.5, 3.0);
-        let (bg_w, bg_h) = if aspect >= BACKDROP_MAX_W / BACKDROP_MAX_H {
-            let w = BACKDROP_MAX_W.min(bw_px).round().max(64.) as u32;
-            let h = (w as f32 / aspect).round().clamp(48., BACKDROP_MAX_H) as u32;
+        let (max_w, max_h) = backdrop_max(self.eng.lib.ui.cinema_quality);
+        self.eng.cinema.shake_scale = if reduced_motion() { 0.15 } else { 1.0 };
+        let (bg_w, bg_h) = if aspect >= max_w / max_h {
+            let w = max_w.min(bw_px).round().max(64.) as u32;
+            let h = (w as f32 / aspect).round().clamp(48., max_h) as u32;
             (w, h)
         } else {
-            let h = BACKDROP_MAX_H.min(bh_px).round().max(48.) as u32;
-            let w = (h as f32 * aspect).round().clamp(64., BACKDROP_MAX_W) as u32;
+            let h = max_h.min(bh_px).round().max(48.) as u32;
+            let w = (h as f32 * aspect).round().clamp(64., max_w) as u32;
             (w, h)
         };
 
@@ -1268,7 +1250,8 @@ impl Player {
                         .left_0()
                         .size_full(),
                     )
-                });
+                })
+                .child(vignette(self.eng.viz.bass, reduced_motion()));
 
             // Floating minimal dark-glass HUD layered cleanly over the top letterbox bar
             let top = hud.then(|| {
@@ -1540,9 +1523,31 @@ mod tests {
             let bytes = glyph_svg(&format!("cine/{tag}/41.svg")).expect("valid svg");
             let s = std::str::from_utf8(&bytes).unwrap();
             assert!(s.starts_with("<svg ") && s.ends_with("</svg>"), "bad svg for {tag}: {s}");
-            assert!(s.contains("&#x41;"), "missing glyph entity for {tag}");
+            // Letters are drawn as outlines from the bundled fonts, so no system font is needed.
+            assert!(s.contains("<path") && s.contains(" d=\"M"), "missing glyph outline for {tag}: {s}");
         }
         // Control characters must be rejected cleanly
         assert!(glyph_svg("cine/f/0A.svg").is_none());
     }
+}
+
+/// Lens vignette that breathes slightly with the bass (still under Reduced Motion).
+fn vignette(bass: f32, still: bool) -> gpui::Div {
+    let k = if still { 0. } else { bass.clamp(0., 1.) * 0.12 };
+    let edge = |angle: f32, a: f32| {
+        div().absolute().top_0().left_0().size_full().bg(gpui::linear_gradient(
+            angle,
+            gpui::linear_color_stop(gpui::hsla(0., 0., 0., a), 0.),
+            gpui::linear_color_stop(gpui::hsla(0., 0., 0., 0.), 0.26 + k),
+        ))
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(edge(0., 0.55))
+        .child(edge(180., 0.55))
+        .child(edge(90., 0.42))
+        .child(edge(270., 0.42))
 }

@@ -195,8 +195,57 @@ impl Player {
             .flex_col()
             .child(section("Storage", storage))
             .child(section("Lyrics & Audio", audio))
+            .child(section("Library", self.settings_library(cx)))
             .child(section("Scrobbling", scrob))
             .child(section("Spotify", self.settings_spotify(cx)))
+    }
+
+    fn settings_library(&mut self, cx: &mut Context<Self>) -> Div {
+        let ui = self.eng.lib.ui.clone();
+        let lfm = !crate::scrobble::load_config().lastfm.api_key.trim().is_empty();
+        let off = ui.lyrics_offset_ms;
+        let nudge = |id: &'static str, label: &'static str, d: i32| {
+            soft_button(id, None, label).h(px(26.)).on_click(cx.listener(move |this, _, _, cx| {
+                this.eng.edit(|lib| lib.ui.lyrics_offset_ms = if d == 0 { 0 } else { (lib.ui.lyrics_offset_ms + d).clamp(-3000, 3000) });
+                cx.notify();
+            }))
+        };
+        let offset = group_row(
+            "Lyrics timing (all songs)",
+            Some(format!(
+                "{} — for Bluetooth headphones or speaker delay. Per-song nudges ([ and ]) stack on top.",
+                if off == 0 { "In sync".to_string() } else if off > 0 { format!("Lyrics {off} ms later") } else { format!("Lyrics {} ms earlier", -off) }
+            )),
+        )
+        .child(div().flex().gap(px(6.)).child(nudge("loff-m", "−50 ms", -50)).child(nudge("loff-0", "Reset", 0)).child(nudge("loff-p", "+50 ms", 50)));
+        let counts = row_switch(
+            "listens",
+            "Worldwide listen counts",
+            Some(if lfm {
+                "Play counts from Last.fm on songs and albums".into()
+            } else {
+                "Shows Deezer popularity. Connect Last.fm (Scrobbling, below) for real play counts".into()
+            }),
+            !ui.hide_listen_counts,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.eng.edit(|lib| lib.ui.hide_listen_counts = !lib.ui.hide_listen_counts);
+            cx.notify();
+        }));
+        let n_hidden = ui.hidden.len();
+        let hidden = group_row(
+            "Hidden from shuffle",
+            Some(if n_hidden == 0 { "Right-click a song → Hide from Shuffle to keep it out of shuffle and autoplay".into() } else { format!("{n_hidden} songs never play on their own") }),
+        )
+        .when(n_hidden > 0, |d| {
+            d.child(soft_button("unhide", None, "Show all").h(px(26.)).on_click(cx.listener(|this, _, _, cx| {
+                this.eng.edit(|lib| lib.ui.hidden.clear());
+                let cur = this.eng.player.current_file.clone();
+                this.eng.rebuild_upcoming(cur.as_deref());
+                cx.notify();
+            })))
+        });
+        group_card().child(offset).child(counts).child(hidden)
     }
 
     fn settings_spotify(&mut self, cx: &mut Context<Self>) -> Div {
@@ -374,9 +423,35 @@ impl Player {
             );
         }
 
+        let ui = self.eng.lib.ui.clone();
+        let mut quality = div().flex().flex_wrap().gap(px(8.)).p(px(14.));
+        for (i, (q, label)) in [(1u8, "Standard · fastest"), (0, "High"), (2, "Ultra · sharpest, most GPU")].into_iter().enumerate() {
+            quality = quality.child(chip(("cineq", i), label, ui.cinema_quality == q).on_click(cx.listener(move |this, _, _, cx| {
+                this.eng.edit(|lib| lib.ui.cinema_quality = q);
+                cx.notify();
+            })));
+        }
+        let motion = group_card()
+            .child(
+                row_switch("reduced", "Reduce Motion", Some("Turns off slides, bounces, drifting backgrounds and Cinema shake; things fade instead".into()), ui.reduced_motion)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.edit(|lib| lib.ui.reduced_motion = !lib.ui.reduced_motion);
+                        this.apply_theme();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                row_switch("static-bg", "Still backgrounds", Some("Keep the blurred artwork behind the full player from drifting".into()), ui.static_backdrop)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.edit(|lib| lib.ui.static_backdrop = !lib.ui.static_backdrop);
+                        cx.notify();
+                    })),
+            );
+
         div()
             .flex()
             .flex_col()
+            .child(section("Motion", motion))
             .child(section("Presets", group_card().child(presets)))
             .child(section("Theme · tints the accent colour", group_card().child(themes)))
             .child(section("Visualizer", group_card().child(viz)))
@@ -385,7 +460,8 @@ impl Player {
                 group_card()
                     .child(cine)
                     .child(row_switch("cine-hud", "Show HUD", Some("Song info and timing overlay in Cinema".into()), self.eng.cinema.show_hud).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCinemaHud, cx))))
-                    ,
+                    .child(div().px(px(14.)).pt(px(10.)).text_size(px(12.)).text_color(text2()).child("Background quality — higher is smoother but costs more GPU time"))
+                    .child(quality),
             ))
             .child(section("Effects", fx))
     }

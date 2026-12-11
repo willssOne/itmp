@@ -977,7 +977,29 @@ impl App {
             .current_track_entry()
             .map(|e| e.lrc_offset_ms as f64 / 1000.0)
             .unwrap_or(0.0);
-        self.smooth_pos + nudge
+        self.smooth_pos + nudge + self.lib.ui.lyrics_offset_ms as f64 / 1000.0
+    }
+
+    /// Moves an entry of "Playing Next" (manual queue followed by upcoming songs) from one
+    /// position to another. Landing inside the queue part makes it a queued song.
+    fn move_in_play_order(&mut self, from: usize, to: usize) {
+        let qlen0 = self.queue.len();
+        if from >= qlen0 + self.upcoming.len() || from == to {
+            return;
+        }
+        let from_queue = from < qlen0;
+        let item = if from_queue { self.queue.remove(from) } else { self.upcoming.remove(from - qlen0) };
+        let Some(item) = item else { return };
+        let qlen = self.queue.len();
+        let to = to.min(qlen + self.upcoming.len());
+        if to < qlen || (to == qlen && from_queue) {
+            self.queue.insert(to, item);
+        } else {
+            self.upcoming.insert(to - qlen, item);
+        }
+        if matches!(self.view, View::Queue) {
+            self.rebuild_track_list();
+        }
     }
 
     /// Throws away this song's lyrics and timing and fetches them again.
@@ -996,7 +1018,7 @@ impl App {
             let backup = lrc.with_extension("lrc.bak");
             let had = fs::rename(&lrc, &backup).is_ok();
             let stem = e.filename.rsplit_once('.').map(|(s, _)| s).unwrap_or(&e.filename);
-            let found = downloader::fetch_synced_lrc(&dir, stem, &e.title, &e.artist, e.duration_sec);
+            let found = downloader::fetch_synced_lrc_with_album(&dir, stem, &e.title, &e.artist, &e.album, e.duration_sec);
             if had {
                 if found {
                     let _ = fs::remove_file(&backup);
@@ -1244,6 +1266,10 @@ impl App {
             k
         };
         self.upcoming.clear();
+        if !self.lib.ui.hidden.is_empty() {
+            let hidden = &self.lib.ui.hidden;
+            pool.retain(|f| !hidden.contains(f) || Some(f.as_str()) == current_file);
+        }
         if pool.is_empty() {
             return;
         }
@@ -1728,6 +1754,52 @@ impl App {
         }
         self.play_when_ready = None;
         self.play_filename_internal(fname, record_history, true);
+    }
+
+    /// Plays `fname` with an explicit list as what continues afterwards (album / artist pages).
+    /// Snapshot of the playing song, its position, context and the manual queue.
+    fn session_snapshot(&self) -> Option<cache::SavedSession> {
+        let file = self.player.current_file.clone()?;
+        Some(cache::SavedSession {
+            file,
+            pos: self.smooth_pos.max(0.0),
+            context: self.play_context.clone(),
+            queue: self.queue.iter().cloned().collect(),
+            saved_at: now_ts(),
+        })
+    }
+
+    /// Restores a saved session's context and queue and starts the song (the caller seeks).
+    fn resume_session(&mut self, s: &cache::SavedSession) {
+        let ctx: Vec<String> = s.context.iter().filter(|f| self.lib.entries.contains_key(*f)).cloned().collect();
+        self.queue = s.queue.iter().filter(|f| self.lib.entries.contains_key(*f)).cloned().collect();
+        self.play_with_context(&s.file, ctx, PlayContextSource::SpotifyCollection("Where you left off".into()));
+    }
+
+    /// Saves the manual queue + what's coming up as a new playlist.
+    fn save_queue_as_playlist(&mut self, name: &str) -> usize {
+        let mut tracks: Vec<String> = Vec::new();
+        if let Some(c) = self.player.current_file.clone() {
+            tracks.push(c);
+        }
+        for f in self.queue.iter().chain(self.upcoming.iter()) {
+            if !tracks.contains(f) {
+                tracks.push(f.clone());
+            }
+        }
+        let n = tracks.len();
+        let name = name.to_string();
+        self.edit(|lib| lib.playlists.push(Playlist { name, tracks }));
+        n
+    }
+
+    fn play_with_context(&mut self, fname: &str, ctx: Vec<String>, src: PlayContextSource) {
+        if !ctx.is_empty() {
+            self.play_context = ctx;
+            self.play_context_source = src;
+        }
+        self.play_when_ready = None;
+        self.play_filename_internal(fname, true, true);
     }
 
     fn play_filename_internal(&mut self, fname: &str, record_history: bool, rebuild_up: bool) {
@@ -2490,7 +2562,7 @@ impl App {
             if let Some(e) = self.lib.entries.get(fname).cloned() {
                 thread::spawn(move || {
                     let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(&file);
-                    if downloader::fetch_synced_lrc(&dir, stem, &e.title, &e.artist, e.duration_sec) {
+                    if downloader::fetch_synced_lrc_with_album(&dir, stem, &e.title, &e.artist, &e.album, e.duration_sec) {
                         let _ = tx.send(WorkerMsg::LyricsFetched(file, true));
                     }
                 });
@@ -2585,6 +2657,18 @@ impl App {
         }
     }
 
+    /// Swaps the playing file (stereo <-> 5.1) without losing the position or tripping the
+    /// "file ended" check while mpv reloads.
+    fn swap_preserving(&mut self, target: &std::path::Path, cur: &str, pos: f64) -> Result<(), String> {
+        let paused = self.pb.paused;
+        self.player.swap_file_preserve_pos(target, cur, pos, paused)?;
+        self.loaded_at = Instant::now();
+        self.seen_active = false;
+        self.smooth_pos = pos;
+        self.pb.pos = pos;
+        Ok(())
+    }
+
     fn toggle_surround_51(&mut self) {
         if !self.lib.surround_51 && !surround::available() {
             self.start_surround_setup();
@@ -2599,7 +2683,7 @@ impl App {
                 if surround::has_ac3(&self.dir, &cur) {
                     let target = surround::ac3_path(&self.dir, &cur);
                     let pos = self.smooth_pos.max(self.pb.pos);
-                    if self.player.swap_file_preserve_pos(&target, &cur, pos, self.pb.paused).is_ok() {
+                    if self.swap_preserving(&target, &cur, pos).is_ok() {
                         self.set_notice("AI 5.1 Surround ON — playing Dolby Digital 5.1 AC-3");
                     }
                 } else {
@@ -2611,7 +2695,7 @@ impl App {
                 if self.player.playing_surround {
                     let target = self.dir.join(&cur);
                     let pos = self.smooth_pos.max(self.pb.pos);
-                    let _ = self.player.swap_file_preserve_pos(&target, &cur, pos, self.pb.paused);
+                    let _ = self.swap_preserving(&target, &cur, pos);
                 }
                 self.set_notice("AI 5.1 Surround OFF — restored stereo playback");
             }
@@ -3617,7 +3701,7 @@ impl App {
                     {
                         let ac3 = surround::ac3_path(&self.dir, &fname);
                         let pos = self.smooth_pos.max(self.pb.pos);
-                        if self.player.swap_file_preserve_pos(&ac3, &fname, pos, self.pb.paused).is_ok() {
+                        if self.swap_preserving(&ac3, &fname, pos).is_ok() {
                             self.set_notice(format!(
                                 "AI 5.1 AC-3 ready ({}, {:.1}s) — switched to Dolby Digital 5.1",
                                 info.device, info.elapsed_sec
@@ -6653,11 +6737,11 @@ fn main() {
             .collect();
         files.sort();
         if files.is_empty() {
-            eprintln!("No songs match \"{query}\". Usage: itmp hyper-analyze <song name | all>");
+            eprintln!("No songs match \"{query}\". Usage: pear-music hyper-analyze <song name | all>");
             std::process::exit(1);
         }
         if query.is_empty() && files.len() > 1 {
-            eprintln!("Usage: itmp hyper-analyze <song name | all>");
+            eprintln!("Usage: pear-music hyper-analyze <song name | all>");
             std::process::exit(1);
         }
         for f in files {
@@ -6715,7 +6799,7 @@ fn main() {
         }
         "surround" => {
             if !surround::available() {
-                eprintln!("Run `itmp setup-surround` first.");
+                eprintln!("Run `pear-music setup-surround` first.");
                 std::process::exit(1);
             }
             if let Some(first) = args.get(1) {
@@ -6764,7 +6848,7 @@ fn main() {
         }
         "sync" => {
             if !sync::available() {
-                eprintln!("Run `itmp setup-sync` first.");
+                eprintln!("Run `pear-music setup-sync` first.");
                 std::process::exit(1);
             }
             let lib = load_and_sync_library(&dir);
@@ -6790,7 +6874,7 @@ fn main() {
         "import" => {
             let raw = args[1..].join(" ");
             if raw.is_empty() {
-                eprintln!("Usage: itmp import <spotify-url | music-url | local-file-or-folder | export.csv>");
+                eprintln!("Usage: pear-music import <spotify-url | music-url | local-file-or-folder | export.csv>");
                 std::process::exit(1);
             }
             if expand_local_path(&raw).exists() {
@@ -6915,7 +6999,7 @@ fn main() {
         "add" | "dl" => {
             let query = args[1..].join(" ");
             if query.is_empty() {
-                eprintln!("Usage: itmp add <song name or URL>");
+                eprintln!("Usage: pear-music add <song name or URL>");
                 std::process::exit(1);
             }
             match search_songs(&query) {
@@ -6989,7 +7073,7 @@ fn main() {
                 let key = args.get(2).cloned().unwrap_or_default();
                 let secret = args.get(3).cloned().unwrap_or_default();
                 if key.is_empty() || secret.is_empty() {
-                    eprintln!("Usage: itmp lastfm login <api-key> <api-secret>");
+                    eprintln!("Usage: pear-music lastfm login <api-key> <api-secret>");
                     eprintln!("Create a free Last.fm API key at: {}", scrobble::LASTFM_CREATE_KEY_URL);
                     std::process::exit(1);
                 }
@@ -7002,7 +7086,7 @@ fn main() {
                             eprintln!("error: {e}");
                             std::process::exit(1);
                         }
-                        println!("Connected Last.fm as '{user}'! Plays in itmp will scrobble automatically.");
+                        println!("Connected Last.fm as '{user}'! Plays in Pear Music will scrobble automatically.");
                     }
                     Err(e) => {
                         eprintln!("error: {e}");
@@ -7027,11 +7111,11 @@ fn main() {
                         cfg.lastfm.pending.len()
                     );
                 } else {
-                    println!("Last.fm: not connected (run `itmp lastfm login <api-key> <api-secret>` or connect in Settings)");
+                    println!("Last.fm: not connected (run `pear-music lastfm login <api-key> <api-secret>` or connect in Settings)");
                 }
             }
             _ => {
-                eprintln!("Usage: itmp lastfm <login <api-key> <api-secret> | status | logout>");
+                eprintln!("Usage: pear-music lastfm <login <api-key> <api-secret> | status | logout>");
                 std::process::exit(1);
             }
         },
@@ -7039,7 +7123,7 @@ fn main() {
             Some("login") => {
                 let tok = args.get(2).cloned().unwrap_or_default();
                 if tok.is_empty() {
-                    eprintln!("Usage: itmp listenbrainz login <user-token>");
+                    eprintln!("Usage: pear-music listenbrainz login <user-token>");
                     eprintln!("Copy your user token at: {}", scrobble::LISTENBRAINZ_SETTINGS_URL);
                     std::process::exit(1);
                 }
@@ -7052,7 +7136,7 @@ fn main() {
                             eprintln!("error: {e}");
                             std::process::exit(1);
                         }
-                        println!("Connected ListenBrainz as '{user}'! Listens in itmp will submit automatically.");
+                        println!("Connected ListenBrainz as '{user}'! Listens in Pear Music will submit automatically.");
                     }
                     Err(e) => {
                         eprintln!("error: {e}");
@@ -7077,11 +7161,11 @@ fn main() {
                         cfg.listenbrainz.pending.len()
                     );
                 } else {
-                    println!("ListenBrainz: not connected (run `itmp listenbrainz login <user-token>` or connect in Settings)");
+                    println!("ListenBrainz: not connected (run `pear-music listenbrainz login <user-token>` or connect in Settings)");
                 }
             }
             _ => {
-                eprintln!("Usage: itmp listenbrainz <login <user-token> | status | logout>");
+                eprintln!("Usage: pear-music listenbrainz <login <user-token> | status | logout>");
                 std::process::exit(1);
             }
         },
@@ -7089,7 +7173,7 @@ fn main() {
             Some("login") => {
                 let cid = args.get(2).cloned().unwrap_or_default();
                 if cid.is_empty() {
-                    eprintln!("Usage: itmp spotify login <spotify-client-id>");
+                    eprintln!("Usage: pear-music spotify login <spotify-client-id>");
                     eprintln!("Set Redirect URI in https://developer.spotify.com/dashboard to:");
                     eprintln!("  {SPOTIFY_REDIRECT_URI}");
                     std::process::exit(1);
@@ -7111,11 +7195,11 @@ fn main() {
                 if sess.is_logged_in() {
                     println!("Spotify: logged in as '{}'", sess.display_name);
                 } else {
-                    println!("Spotify: not logged in (open Settings -> Link Spotify URL/CSV or run `itmp spotify login <client-id>`)");
+                    println!("Spotify: not logged in (open Settings -> Link Spotify URL/CSV or run `pear-music spotify login <client-id>`)");
                 }
             }
             _ => {
-                eprintln!("Usage: itmp spotify <login <client-id> | status | logout>");
+                eprintln!("Usage: pear-music spotify <login <client-id> | status | logout>");
                 std::process::exit(1);
             }
         },
@@ -7129,24 +7213,24 @@ fn main() {
             );
         }
         _ => {
-            println!("itmp (in-terminal music player) - lightweight Rust TUI music player & 500 MB LRU cache");
-            println!("  itmp                             Launch music player TUI");
-            println!("  itmp spotify login <client-id>   Log in to Spotify (OAuth PKCE, Redirect URI {SPOTIFY_REDIRECT_URI})");
-            println!("  itmp spotify status|logout       Check or clear Spotify login");
-            println!("  itmp lastfm login <key> <secret> Connect Last.fm for live scrobbling");
-            println!("  itmp lastfm status|logout        Check or disconnect Last.fm");
-            println!("  itmp listenbrainz login <token>  Connect ListenBrainz (1-paste token)");
-            println!("  itmp listenbrainz status|logout  Check or disconnect ListenBrainz");
-            println!("  itmp import <spotify|url|path>   Import from Spotify URL/CSV/JSON, music URL, or local files/folder");
-            println!("  itmp add <query|url>             Download track + cover art + synced lyrics");
-            println!("  itmp list                        List cached tracks, covers, lyrics & playlists");
-            println!("  itmp stats [today|7d|30d|all]    Show listening time, top artists, tracks & history");
-            println!("  itmp repair                      Restore lost or mangled song names");
-            println!("  itmp setup-sync                  Install word-level lyric sync (local Whisper)");
-            println!("  itmp sync                        Sync lyrics for every downloaded song now");
-            println!("  itmp setup-surround              Install AI 5.1 spatial surround AC-3 encoder (HTDemucs)");
-            println!("  itmp surround [file [out.ac3]]   Encode a file or all cached songs to Dolby Digital 5.1 AC-3");
-            println!("  itmp prune                       Prune least-recently-used tracks to <=500 MB");
+            println!("Pear Music - a fast Rust music player with synced lyrics, Cinema mode & a 500 MB LRU cache (`pear-music --tui` for the terminal UI)");
+            println!("  pear-music                             Open Pear Music");
+            println!("  pear-music spotify login <client-id>   Log in to Spotify (OAuth PKCE, Redirect URI {SPOTIFY_REDIRECT_URI})");
+            println!("  pear-music spotify status|logout       Check or clear Spotify login");
+            println!("  pear-music lastfm login <key> <secret>  Connect Last.fm for live scrobbling");
+            println!("  pear-music lastfm status|logout        Check or disconnect Last.fm");
+            println!("  pear-music listenbrainz login <token>  Connect ListenBrainz (1-paste token)");
+            println!("  pear-music listenbrainz status|logout  Check or disconnect ListenBrainz");
+            println!("  pear-music import <spotify|url|path>   Import from Spotify URL/CSV/JSON, music URL, or local files/folder");
+            println!("  pear-music add <query|url>             Download track + cover art + synced lyrics");
+            println!("  pear-music list                        List cached tracks, covers, lyrics & playlists");
+            println!("  pear-music stats [today|7d|30d|all]    Show listening time, top artists, tracks & history");
+            println!("  pear-music repair                      Restore lost or mangled song names");
+            println!("  pear-music setup-sync                  Install word-level lyric sync (local Whisper)");
+            println!("  pear-music sync                        Sync lyrics for every downloaded song now");
+            println!("  pear-music setup-surround              Install AI 5.1 spatial surround AC-3 encoder (HTDemucs)");
+            println!("  pear-music surround [file [out.ac3]]   Encode a file or all cached songs to Dolby Digital 5.1 AC-3");
+            println!("  pear-music prune                       Prune least-recently-used tracks to <=500 MB");
         }
     }
 }

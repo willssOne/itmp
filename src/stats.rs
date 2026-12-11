@@ -1328,7 +1328,7 @@ pub fn print_cli_stats(dir: &Path, lib: &Library, args: &[String]) {
     let sum = stats.summarize(range, sort, None, now);
 
     println!(
-        "itmp Listening Stats — {} (sorted by {})",
+        "Pear Music Listening Stats — {} (sorted by {})",
         range.label(),
         sort.label()
     );

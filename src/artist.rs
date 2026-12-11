@@ -70,7 +70,7 @@ pub fn curl_get_text(url: &str, timeout_secs: u32) -> Option<String> {
             "--max-time",
             &timeout_secs.to_string(),
             "-A",
-            "itmp/0.2 (https://github.com/willssOne/itmp)",
+            "pear-music/0.5 (https://github.com/willssOne/itmp)",
             url,
         ])
         .output()

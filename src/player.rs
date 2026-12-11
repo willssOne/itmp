@@ -464,10 +464,15 @@ impl MpvPlayer {
             return Err("mpv rejected the audio filter".into());
         }
         self.apply_tune();
-        let start = format!("{:.3}", pos_sec.max(0.0));
-        self.send_cmd(json!(["set_property", "start", start]));
-        self.send_cmd(json!(["loadfile", path_str, "replace"]));
+        // `loadfile` is asynchronous: setting the global `start` property and resetting it
+        // right after races the load, and the new file used to begin at 0:00. A per-file
+        // option travels with the load itself (mpv 0.38+: url, flags, index, options).
+        let start = format!("start={:.3}", pos_sec.max(0.0));
         self.send_cmd(json!(["set_property", "start", "none"]));
+        if self.send_cmd(json!(["loadfile", path_str, "replace", -1, start.clone()])).is_none_or(|r| r["error"] != "success") {
+            // mpv < 0.38 takes the options as the third argument.
+            self.send_cmd(json!(["loadfile", path_str, "replace", start]));
+        }
         self.send_cmd(json!(["set_property", "volume", self.volume]));
         self.send_cmd(json!(["set_property", "pause", paused]));
         self.current_file = Some(filename.to_string());

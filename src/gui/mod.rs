@@ -6,7 +6,10 @@
 //! popup (via `view`, `input_mode`, `show_*`), the GUI notices and draws it.
 
 mod bar;
+mod browse;
+mod listens;
 mod cinema;
+mod glyphs;
 mod input;
 mod library;
 mod lyrics;
@@ -60,6 +63,7 @@ actions!(
         OpenStats,
         OpenStudio,
         OpenCinema,
+        NavForward,
         ToggleDownloads,
         NewPlaylist,
         ImportMusic,
@@ -231,6 +235,37 @@ pub struct Player {
     /// Song to add to the playlist being created from a song's menu.
     popover_pending_file: Option<String>,
     cinema: cinema::Surface,
+    /// Lyric lines with a Genius annotation: (lyrics file, annotations loaded, per line).
+    genius_marks: Option<(String, bool, Vec<bool>)>,
+    genius_requested: std::collections::HashSet<String>,
+    queue_drop_at: Option<Instant>,
+    /// App page shown instead of the engine's view (Home, Albums, an album...).
+    page: browse::Page,
+    back: Vec<browse::NavState>,
+    fwd: Vec<browse::NavState>,
+    index: browse::LibIndex,
+    listens: listens::Listens,
+    /// Albums page sort: 0 recently added, 1 title, 2 artist.
+    album_sort: u8,
+    /// Sidebar selection pill: animated (y, h) and each item's measured (y, h).
+    pill: (f32, f32),
+    pill_target: Rc<RefCell<std::collections::HashMap<&'static str, (f32, f32)>>>,
+    side_top: Rc<Cell<f32>>,
+    /// When the play state / like last changed (button pop animations).
+    play_pop: Option<Instant>,
+    like_pop: Option<(String, Instant)>,
+    /// When the artwork last changed (crossfade).
+    art_changed: (Option<String>, Instant),
+    /// When `view_epoch` last changed (list entrance cascade).
+    view_epoch_at: Instant,
+    /// `PEAR_TEST="play;wait;albums;..."`: scripted steps for headless screenshots.
+    test_steps: std::collections::VecDeque<String>,
+    test_next: Instant,
+    /// Seek to apply once a resumed song has loaded.
+    pending_seek: Option<(String, f64)>,
+    session_saved: Instant,
+    /// Full-player artwork size (eases between playing and paused).
+    art_scale: f32,
     thumbs: thumbs::Thumbs,
     last_frame: Instant,
     started: Instant,
@@ -330,6 +365,7 @@ impl Player {
         focus.focus(window);
         let now = Instant::now();
         let last_view = eng.view.clone();
+        let eng_dir = eng.dir.clone();
         let mut p = Self {
             eng,
             focus,
@@ -362,6 +398,27 @@ impl Player {
             popover: None,
             popover_pending_file: None,
             cinema: cinema::Surface::new(),
+            genius_marks: None,
+            genius_requested: Default::default(),
+            queue_drop_at: None,
+            page: browse::Page::Home,
+            back: Vec::new(),
+            fwd: Vec::new(),
+            index: browse::LibIndex::default(),
+            listens: listens::Listens::new(&eng_dir),
+            album_sort: 0,
+            pill: (-1., 0.),
+            pill_target: Default::default(),
+            side_top: Rc::new(Cell::new(0.)),
+            play_pop: None,
+            like_pop: None,
+            art_changed: (None, now),
+            view_epoch_at: now,
+            art_scale: 400.,
+            pending_seek: None,
+            session_saved: now,
+            test_steps: std::env::var("PEAR_TEST").map(|v| v.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
+            test_next: now + Duration::from_millis(1500),
             thumbs: thumbs::Thumbs::default(),
             last_frame: now,
             started: now,
@@ -393,7 +450,20 @@ impl Player {
     // ----- navigation -------------------------------------------------------
 
     fn go(&mut self, view: View, cx: &mut Context<Self>) {
-        self.eng.view = view;
+        if self.page != browse::Page::Engine || self.eng.view != view {
+            let here = self.nav_state();
+            if self.back.last() != Some(&here) {
+                self.back.push(here);
+            }
+            self.fwd.clear();
+        }
+        let changed = self.page != browse::Page::Engine;
+        self.page = browse::Page::Engine;
+        self.eng.view = view.clone();
+        self.last_view = view;
+        if changed {
+            self.page_changed();
+        }
         self.eng.focus = Focus::Main;
         self.eng.input_mode = InputMode::Normal;
         self.eng.rebuild_track_list();
@@ -405,6 +475,7 @@ impl Player {
     /// Runs an engine button action, closing transient menus first.
     fn act(&mut self, a: ButtonAction, cx: &mut Context<Self>) {
         self.ctx_menu = None;
+        self.popover = None;
         self.eng.trigger_button(a);
         cx.notify();
     }
@@ -419,6 +490,7 @@ impl Player {
         self.row_picked = false;
         if matches!(self.eng.view, View::Search) {
             self.view_epoch += 1;
+            self.view_epoch_at = Instant::now();
             self.list.reset();
         }
         self.full_player = false;
@@ -495,6 +567,9 @@ impl Player {
             Some((e.liked, e.title.clone()))
         });
         if let Some((liked, title)) = done {
+            if liked {
+                self.like_pop = Some((fname.to_string(), Instant::now()));
+            }
             self.eng.rebuild_track_list();
             self.eng.set_notice(format!("{}: {title}", if liked { "Loved" } else { "Removed from Loved" }));
         }
@@ -535,6 +610,8 @@ impl Player {
         if open && self.eng.player.current_file.is_none() {
             return;
         }
+        self.popover = None;
+        self.ctx_menu = None;
         if open != self.full_player {
             self.full_player = open;
             self.full_epoch += 1;
@@ -567,12 +644,72 @@ impl Player {
         true
     }
 
+    fn run_test_step(&mut self, cx: &mut Context<Self>) {
+        use browse::Page;
+        let Some(step) = self.test_steps.pop_front() else { return };
+        self.test_next = Instant::now() + Duration::from_millis(1200);
+        let (cmd, arg) = step.split_once(':').unwrap_or((step.as_str(), ""));
+        match cmd {
+            "wait" => self.test_next = Instant::now() + Duration::from_millis(arg.parse().unwrap_or(2000)),
+            "play" => {
+                let f = if arg.is_empty() {
+                    self.eng.track_list.first().cloned()
+                } else {
+                    self.eng.lib.entries.values().find(|e| e.title.to_lowercase().contains(&arg.to_lowercase())).map(|e| e.filename.clone())
+                };
+                if let Some(f) = f {
+                    self.eng.play_filename(&f, true);
+                }
+            }
+            "seek" => self.seek_to(arg.parse().unwrap_or(30.)),
+            "pause" => self.act(ButtonAction::PlayPause, cx),
+            "home" => self.open_page(Page::Home, cx),
+            "albums" => self.open_page(Page::Albums, cx),
+            "artists" => self.open_page(Page::Artists, cx),
+            "recent" => self.open_page(Page::RecentlyAdded, cx),
+            "dups" => self.open_page(Page::Duplicates, cx),
+            "album" => {
+                self.index.refresh(&self.eng);
+                if let Some(k) = self.index.albums.iter().max_by_key(|a| a.files.len()).map(|a| a.key.clone()) {
+                    self.open_page(Page::Album(k), cx);
+                }
+            }
+            "artist" => {
+                self.index.refresh(&self.eng);
+                if let Some(n) = self.index.artists.iter().max_by_key(|a| a.files.len()).map(|a| a.name.clone()) {
+                    self.open_page(Page::Artist(n), cx);
+                }
+            }
+            "songs" => self.go(View::AllTracks, cx),
+            "full" => self.open_full_player(true, cx),
+            "unfull" => self.open_full_player(false, cx),
+            "cinema" => self.act(ButtonAction::OpenCinema, cx),
+            "settings" => self.act(ButtonAction::Settings, cx),
+            "effects" => self.act(ButtonAction::SettingsTab(crate::SettingsTab::Effects), cx),
+            "lyrics" => self.set_panel(Panel::Lyrics, cx),
+            "queue" => self.set_panel(Panel::Queue, cx),
+            "menu" => {
+                if let Some(f) = self.eng.track_list.get(2).cloned() {
+                    self.open_ctx_menu(f, gpui::point(px(700.), px(300.)), cx);
+                }
+            }
+            "more" => self.open_popover(overlays::PopKind::More, gpui::point(px(1300.), px(60.)), cx),
+            "back" => self.nav_back(cx),
+            "quit" => cx.quit(),
+            _ => {}
+        }
+        cx.notify();
+    }
+
     fn go_back(&mut self, cx: &mut Context<Self>) {
         if !self.eng.library_filter.is_empty()
             && matches!(self.eng.view, View::AllTracks | View::Liked | View::Playlist(_))
         {
             self.filter_q.update(cx, |i, cx| i.set_text("", cx));
             self.eng.trigger_button(ButtonAction::ClearLibraryFilter);
+        } else if !self.back.is_empty() {
+            self.nav_back(cx);
+            return;
         } else if matches!(self.eng.view, View::Album) {
             self.eng.trigger_button(ButtonAction::AlbumBack);
         } else if matches!(self.eng.view, View::Settings) && self.eng.spotify_open_col.is_some() {
@@ -597,8 +734,36 @@ impl Player {
         self.eng.poll_worker();
         self.eng.tick_playback();
         self.thumbs.pump(&self.eng, cx);
+        if self.listens.pump() {
+            cx.notify();
+        }
+        self.listens.enabled = !self.eng.lib.ui.hide_listen_counts;
+        if self.art_changed.0 != self.eng.player.current_file {
+            self.art_changed = (self.eng.player.current_file.clone(), now);
+        }
         self.sync_with_engine(window, cx);
         self.apply_theme();
+        if let Some((f, at)) = self.pending_seek.clone() {
+            if self.eng.player.current_file.as_deref() != Some(f.as_str()) {
+                self.pending_seek = None;
+            } else if self.eng.pb.active && self.eng.pb.dur > 0. {
+                self.pending_seek = None;
+                self.seek_to(at.min(self.eng.pb.dur - 1.));
+            }
+        }
+        if now.duration_since(self.session_saved) > Duration::from_secs(10) {
+            self.session_saved = now;
+            if let Some(snap) = self.eng.session_snapshot() {
+                let old = self.eng.lib.ui.session.clone();
+                let moved = old.as_ref().is_none_or(|o| o.file != snap.file || o.queue != snap.queue || (o.pos - snap.pos).abs() > 8.);
+                if moved {
+                    self.eng.edit(|lib| lib.ui.session = Some(snap));
+                }
+            }
+        }
+        if !self.test_steps.is_empty() && now >= self.test_next {
+            self.run_test_step(cx);
+        }
 
         let mut moving = self.list.step(dt);
         moving |= self.queue_scroll.step(dt);
@@ -607,6 +772,13 @@ impl Player {
         if self.full_player {
             moving |= self.full_lyr.step(dt, &self.eng, pos);
         }
+        moving |= self.step_pill(dt);
+        let art_target = if self.is_playing() || !self.eng.pb.active { 400. } else { 352. };
+        self.art_scale += (art_target - self.art_scale) * if reduced_motion() { 1. } else { ease_k(dt, 9.) };
+        moving |= self.full_player && (self.art_scale - art_target).abs() > 0.5;
+        moving |= self.art_changed.1.elapsed() < Duration::from_millis(700);
+        moving |= self.play_pop.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        moving |= self.like_pop.as_ref().is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(600));
         let toast = self.eng.status_at.elapsed() < Duration::from_millis(4200) && !self.eng.status.is_empty();
         let live_view = matches!(self.eng.view, View::Visualizer | View::Cinema);
         moving
@@ -624,8 +796,15 @@ impl Player {
     /// Reacts to engine-side changes of view, panel and prompt mode.
     fn sync_with_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.eng.view != self.last_view {
+            let prev = browse::NavState { page: self.page.clone(), view: self.last_view.clone() };
+            if self.back.last() != Some(&prev) {
+                self.back.push(prev);
+                self.fwd.clear();
+            }
+            self.page = browse::Page::Engine;
             self.last_view = self.eng.view.clone();
             self.view_epoch += 1;
+            self.view_epoch_at = Instant::now();
             self.row_picked = false;
             self.list.reset();
             self.ctx_menu = None;
@@ -692,6 +871,7 @@ impl Player {
             0xfa2d48
         };
         set_accent(accent);
+        set_reduced_motion(self.eng.lib.ui.reduced_motion);
     }
 
     fn palette_move(&mut self, d: isize, cx: &mut Context<Self>) {
@@ -831,9 +1011,20 @@ impl Render for Player {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &GoToArtist, _, cx| {
+                if this.page == browse::Page::Engine && matches!(this.eng.view, View::AllTracks | View::Liked | View::Playlist(_)) {
+                    let sel = this.eng.track_state.selected().and_then(|i| this.eng.track_list.get(i).cloned());
+                    if let Some(a) = sel.and_then(|f| this.eng.lib.entries.get(&f).map(|e| e.artist.clone())) {
+                        let first = browse::split_artists(&a).into_iter().find(|(_, l)| *l).map(|(n, _)| n).unwrap_or(a);
+                        this.goto_artist(&first, cx);
+                        return;
+                    }
+                }
                 this.eng.open_selected_or_playing_artist();
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &NavForward, _, cx| this.nav_forward(cx)))
+            .on_mouse_down(gpui::MouseButton::Navigate(gpui::NavigationDirection::Back), cx.listener(|this, _, _, cx| this.nav_back(cx)))
+            .on_mouse_down(gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward), cx.listener(|this, _, _, cx| this.nav_forward(cx)))
             .on_action(cx.listener(|this, _: &JumpToPlaying, _, cx| this.jump_to_playing(cx)))
             .on_action(cx.listener(|this, _: &StepAbLoop, _, cx| this.act(ButtonAction::StepAbLoop, cx)))
             .on_action(cx.listener(|this, _: &ClearAbLoop, _, cx| this.act(ButtonAction::ClearAbLoop, cx)))
@@ -990,19 +1181,40 @@ impl Player {
 
 /// Animated entrance: fade in while sliding up a few pixels.
 pub(crate) fn fade_up<E: IntoElement + Styled + 'static>(el: E, id: impl Into<gpui::ElementId>, ms: u64, dist: f32) -> impl IntoElement {
+    let dist = slide(dist);
     el.with_animation(
         id,
-        Animation::new(Duration::from_millis(ms)).with_easing(gpui::ease_out_quint()),
+        Animation::new(Duration::from_millis(anim_ms(ms))).with_easing(gpui::ease_out_quint()),
         move |el, d| el.opacity(d).mt(px((1. - d) * dist)),
     )
 }
 
-/// Animated pop-in for sheets and menus: fade while growing from 96%.
-pub(crate) fn pop_in<E: IntoElement + Styled + 'static>(el: E, id: impl Into<gpui::ElementId>, ms: u64) -> impl IntoElement {
+/// Like `fade_up`, but starts after `delay_ms` (staggered list entrances).
+pub(crate) fn fade_up_delayed<E: IntoElement + Styled + 'static>(
+    el: E,
+    id: impl Into<gpui::ElementId>,
+    ms: u64,
+    delay_ms: u64,
+    dist: f32,
+) -> impl IntoElement {
+    let (ms, delay_ms, dist) = if reduced_motion() { (anim_ms(ms), 0, 0.) } else { (ms, delay_ms, dist) };
+    let total = (ms + delay_ms).max(1);
+    let lead = delay_ms as f32 / total as f32;
+    let ease = gpui::ease_out_quint();
     el.with_animation(
         id,
-        Animation::new(Duration::from_millis(ms)).with_easing(gpui::ease_out_quint()),
-        move |el, d| el.opacity(d).mt(px((1. - d) * 8.)),
+        Animation::new(Duration::from_millis(total)).with_easing(move |t| ease(((t - lead) / (1. - lead).max(1e-3)).clamp(0., 1.))),
+        move |el, d| el.opacity(d).mt(px((1. - d) * dist)),
+    )
+}
+
+/// Animated pop-in for sheets and menus: fade while dropping in a few pixels.
+pub(crate) fn pop_in<E: IntoElement + Styled + 'static>(el: E, id: impl Into<gpui::ElementId>, ms: u64) -> impl IntoElement {
+    let dist = slide(8.);
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(anim_ms(ms))).with_easing(ease_out_back),
+        move |el, d| el.opacity(d.min(1.)).mt(px((1. - d) * dist)),
     )
 }
 
@@ -1043,6 +1255,9 @@ pub fn run(env_max_mb: Option<u64>) {
             KeyBinding::new("escape", Dismiss, keys),
             KeyBinding::new("backspace", GoBack, keys),
             KeyBinding::new(&k("["), GoBack, player),
+            KeyBinding::new(&k("]"), NavForward, player),
+            KeyBinding::new("alt-left", GoBack, player),
+            KeyBinding::new("alt-right", NavForward, player),
             KeyBinding::new("/", FilterLibrary, keys),
             KeyBinding::new("l", LikeCurrent, keys),
             KeyBinding::new("m", ToggleMute, keys),
@@ -1083,18 +1298,18 @@ pub fn run(env_max_mb: Option<u64>) {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("itmp".into()),
+                    title: Some("Pear Music".into()),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
                 window_min_size: Some(size(px(900.), px(580.))),
-                app_id: Some("itmp".into()),
+                app_id: Some("pear-music".into()),
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| Player::new(env_max_mb, window, cx)),
         );
         if let Err(e) = opened {
-            eprintln!("itmp: could not open a window: {e}");
+            eprintln!("Pear Music: could not open a window: {e}");
             cx.quit();
             return;
         }

@@ -78,7 +78,7 @@ impl Art {
             Some(ProtocolType::Sixel) => "full resolution (sixel)",
             Some(ProtocolType::Kitty) => "full resolution (kitty graphics)",
             Some(_) => "full resolution",
-            None => "block characters (run itmp in foot for full resolution)",
+            None => "block characters (run pear-music --tui in foot for full resolution)",
         }
     }
 

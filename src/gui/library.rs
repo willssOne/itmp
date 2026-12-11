@@ -1,5 +1,7 @@
 //! Sidebar, the song table (custom-virtualized with smooth scrolling) and search results.
 
+use std::time::Duration;
+
 use gpui::{
     div, hsla, img, prelude::*, px, AnyElement, ClickEvent, Context, Div, Focusable as _,
     ObjectFit, ScrollWheelEvent, SharedString, Window,
@@ -9,6 +11,13 @@ use super::{bar::bounds_probe_h, fade_up, overlays::PopKind, style::*, Player};
 use crate::{ButtonAction, View};
 
 pub(super) const ROW_H: f32 = 54.;
+/// Sidebar keys for playlists (the pill tracks items by key).
+const PL_KEYS: [&str; 64] = [
+    "pl0", "pl1", "pl2", "pl3", "pl4", "pl5", "pl6", "pl7", "pl8", "pl9", "pl10", "pl11", "pl12", "pl13", "pl14", "pl15",
+    "pl16", "pl17", "pl18", "pl19", "pl20", "pl21", "pl22", "pl23", "pl24", "pl25", "pl26", "pl27", "pl28", "pl29", "pl30", "pl31",
+    "pl32", "pl33", "pl34", "pl35", "pl36", "pl37", "pl38", "pl39", "pl40", "pl41", "pl42", "pl43", "pl44", "pl45", "pl46", "pl47",
+    "pl48", "pl49", "pl50", "pl51", "pl52", "pl53", "pl54", "pl55", "pl56", "pl57", "pl58", "pl59", "pl60", "pl61", "pl62", "pl63",
+];
 const HEADER_H: f32 = 156.;
 const COLS_H: f32 = 30.;
 
@@ -20,19 +29,34 @@ pub(super) fn row_top(i: usize) -> f32 {
 impl Player {
     // ----- sidebar ----------------------------------------------------------
 
-    fn side_item(&self, id: impl Into<gpui::ElementId>, icon_name: &'static str, label: String, active: bool) -> gpui::Stateful<Div> {
+    fn side_item(&self, id: impl Into<gpui::ElementId>, key: &'static str, icon_name: &'static str, label: String, active: bool) -> gpui::Stateful<Div> {
         let ic = if active { accent_h() } else { accent_h().opacity(0.9) };
+        let probe = self.pill_target.clone();
+        let top = self.side_top.clone();
         div()
             .id(id)
+            .relative()
             .flex()
             .items_center()
             .gap(px(9.))
             .h(px(30.))
+            .mb(px(2.))
             .px(px(9.))
             .rounded(px(7.))
             .cursor_pointer()
-            .when(active, |d| d.bg(selected()))
             .when(!active, |d| d.hover(|s| s.bg(hover())))
+            .child(
+                gpui::canvas(
+                    move |b, _, _| {
+                        probe.borrow_mut().insert(key, (f32::from(b.origin.y) - top.get(), f32::from(b.size.height)));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .child(icon(icon_name).size(px(15.)).text_color(ic))
             .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(SharedString::from(label)))
     }
@@ -48,8 +72,52 @@ impl Player {
             .child(label)
     }
 
+    /// Sidebar key of what the main area shows (drives the sliding selection pill).
+    pub(super) fn side_key(&self) -> Option<&'static str> {
+        use super::browse::Page;
+        Some(match (&self.page, &self.eng.view) {
+            (Page::Home, _) => "home",
+            (Page::RecentlyAdded, _) => "recent",
+            (Page::Albums, _) | (Page::Album(_), _) => "albums",
+            (Page::Artists, _) | (Page::Artist(_), _) => "artists",
+            (Page::Engine, View::AllTracks) => "songs",
+            (Page::Engine, View::Liked) => "loved",
+            (Page::Engine, View::Search) => "search",
+            (Page::Engine, View::Settings) => "settings",
+            (Page::Engine, View::Playlist(i)) => PL_KEYS.get(*i).copied()?,
+            _ => return None,
+        })
+    }
+
+    /// Glides the selection pill toward the active item. Returns true while moving.
+    pub(super) fn step_pill(&mut self, dt: f32) -> bool {
+        let Some(key) = self.side_key() else {
+            self.pill.1 = 0.;
+            return false;
+        };
+        let Some(&(y, h)) = self.pill_target.borrow().get(key) else { return false };
+        if self.pill.0 < 0. || self.pill.1 <= 0. || reduced_motion() {
+            self.pill = (y, h);
+            return false;
+        }
+        let k = ease_k(dt, 18.);
+        let dy = y - self.pill.0;
+        self.pill.0 += dy * k;
+        self.pill.1 += (h - self.pill.1) * k;
+        if dy.abs() < 0.3 {
+            self.pill.0 = y;
+            false
+        } else {
+            true
+        }
+    }
+
     pub(super) fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use super::browse::Page;
         let view = self.eng.view.clone();
+        let page = self.page.clone();
+        let on = |p: Page| page == p;
+        let eng_view = |v: View| page == Page::Engine && view == v;
         let liked = self.eng.lib.entries.values().filter(|e| e.liked).count();
         let search_focus = self.search.focus_handle(cx);
         let focused = search_focus.is_focused(window);
@@ -70,84 +138,63 @@ impl Player {
             .child(icon("search").size(px(13.)).text_color(text2()))
             .child(div().flex_1().min_w_0().text_size(px(13.)).child(self.search.clone()));
 
-        let queued = self.eng.queue.len();
+        let side_top = self.side_top.clone();
         let mut list = div()
             .id("sidebar-scroll")
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .px(px(10.))
-            .child(Self::side_header("Library"))
             .child(
-                self.side_item("nav-songs", "note", "Songs".into(), view == View::AllTracks)
-                    .on_click(cx.listener(|this, _, _, cx| this.go(View::AllTracks, cx))),
-            )
-            .child(
-                self.side_item("nav-liked", "heart", format!("Loved Songs  ·  {liked}"), view == View::Liked)
-                    .on_click(cx.listener(|this, _, _, cx| this.go(View::Liked, cx))),
-            )
-            .child(
-                self.side_item("nav-queue", "queue", if queued > 0 { format!("Queue  ·  {queued}") } else { "Queue".into() }, view == View::Queue)
-                    .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::OpenQueue, cx))),
-            )
+                gpui::canvas(move |b, _, _| side_top.set(f32::from(b.origin.y)), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(0.)),
+            );
+        // Sliding selection pill, drawn under the items.
+        if self.side_key().is_some() && self.pill.1 > 0. {
+            list = list.child(
+                div()
+                    .absolute()
+                    .left(px(10.))
+                    .right(px(10.))
+                    .top(px(self.pill.0))
+                    .h(px(self.pill.1))
+                    .rounded(px(7.))
+                    .bg(selected()),
+            );
+        }
+        list = list
+            .child(div().h(px(6.)))
+            .child(self.side_item("nav-home", "home", "home", "Home".into(), on(Page::Home)).on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Home, cx))))
             .when(!self.eng.search_results.is_empty() || !self.eng.search_albums_list.is_empty() || self.eng.busy, |d| {
                 d.child(
-                    self.side_item("nav-search", "search", "Search Results".into(), view == View::Search)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.full_player = false;
-                            this.eng.view = View::Search;
-                            cx.notify();
-                        })),
+                    self.side_item("nav-search", "search", "search", "Search Results".into(), eng_view(View::Search))
+                        .on_click(cx.listener(|this, _, _, cx| this.go(View::Search, cx))),
                 )
             })
-            .when(self.eng.artist_profile.is_some() || self.eng.artist_loading_name.is_some(), |d| {
-                let name = self
-                    .eng
-                    .artist_profile
-                    .as_ref()
-                    .map(|a| a.name.clone())
-                    .or_else(|| self.eng.artist_loading_name.clone())
-                    .unwrap_or_default();
-                d.child(
-                    self.side_item("nav-artist", "user", name, view == View::Artist).on_click(cx.listener(|this, _, _, cx| {
-                        this.full_player = false;
-                        this.eng.view = View::Artist;
-                        cx.notify();
-                    })),
-                )
-            })
-            .when(self.eng.album_detail.is_some() || self.eng.album_loading_name.is_some(), |d| {
-                let name = self
-                    .eng
-                    .album_detail
-                    .as_ref()
-                    .map(|a| a.title.clone())
-                    .or_else(|| self.eng.album_loading_name.clone())
-                    .unwrap_or_default();
-                d.child(
-                    self.side_item("nav-album", "disc", name, view == View::Album).on_click(cx.listener(|this, _, _, cx| {
-                        this.full_player = false;
-                        this.eng.view = View::Album;
-                        cx.notify();
-                    })),
-                )
-            })
-            .child(Self::side_header("Discover"))
+            .child(Self::side_header("Library"))
             .child(
-                self.side_item("nav-stats", "chart", "Listening Stats".into(), view == View::Stats)
-                    .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::OpenStats, cx))),
+                self.side_item("nav-recent", "recent", "clock-plus", "Recently Added".into(), on(Page::RecentlyAdded))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::RecentlyAdded, cx))),
             )
             .child(
-                self.side_item("nav-studio", "sliders", "EQ & Visualizer".into(), view == View::Visualizer)
-                    .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::OpenVisualizer, cx))),
+                self.side_item("nav-artists", "artists", "mic-artist", "Artists".into(), matches!(page, Page::Artists | Page::Artist(_)))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Artists, cx))),
             )
             .child(
-                self.side_item("nav-cinema", "film", "Cinema".into(), view == View::Cinema).on_click(cx.listener(|this, _, _, cx| {
-                    this.full_player = false;
-                    this.act(ButtonAction::OpenCinema, cx)
-                })),
+                self.side_item("nav-albums", "albums", "album", "Albums".into(), matches!(page, Page::Albums | Page::Album(_)))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Albums, cx))),
+            )
+            .child(self.side_item("nav-songs", "songs", "note", "Songs".into(), eng_view(View::AllTracks)).on_click(cx.listener(|this, _, _, cx| this.go(View::AllTracks, cx))))
+            .child(
+                self.side_item("nav-liked", "loved", "heart", format!("Loved Songs  ·  {liked}"), eng_view(View::Liked))
+                    .on_click(cx.listener(|this, _, _, cx| this.go(View::Liked, cx))),
             );
 
         let n_pl = self.eng.lib.playlists.len();
@@ -165,9 +212,10 @@ impl Player {
                 ),
         );
         for (i, pl) in self.eng.lib.playlists.iter().enumerate() {
-            let active = view == View::Playlist(i);
+            let active = eng_view(View::Playlist(i));
+            let key = PL_KEYS.get(i).copied().unwrap_or("pl-x");
             list = list.child(
-                self.side_item(("nav-pl", i), "playlist", pl.name.clone(), active)
+                self.side_item(("nav-pl", i), key, "playlist", pl.name.clone(), active)
                     .on_click(cx.listener(move |this, _, _, cx| this.go(View::Playlist(i), cx)))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                         cx.stop_propagation();
@@ -177,45 +225,12 @@ impl Player {
         }
         if n_pl == 0 {
             list = list.child(
-                self.side_item("pl-new-row", "plus", "New Playlist".into(), false)
+                self.side_item("pl-new-row", "pl-new", "plus", "New Playlist".into(), false)
                     .text_color(text2())
                     .on_click(cx.listener(|this, _, _, cx| this.new_playlist(None, cx))),
             );
         }
-
-        if !self.eng.lib.liked_artists.is_empty() {
-            list = list.child(Self::side_header("Artists"));
-            let cur_artist = self.eng.artist_profile.as_ref().map(|a| a.name.clone());
-            for (i, ar) in self.eng.lib.liked_artists.clone().iter().enumerate() {
-                let name = ar.name.clone();
-                let id = ar.spotify_id.clone();
-                let avatar = self.thumbs.artist(&ar.name);
-                let active = view == View::Artist && cur_artist.as_deref() == Some(ar.name.as_str());
-                list = list.child(
-                    div()
-                        .id(("nav-ar", i))
-                        .flex()
-                        .items_center()
-                        .gap(px(9.))
-                        .h(px(30.))
-                        .px(px(7.))
-                        .rounded(px(7.))
-                        .cursor_pointer()
-                        .when(active, |d| d.bg(selected()))
-                        .when(!active, |d| d.hover(|s| s.bg(hover())))
-                        .child(match avatar {
-                            Some(p) => img(p).size(px(20.)).rounded_full().object_fit(ObjectFit::Cover).into_any_element(),
-                            None => art_placeholder_icon(20., 10., "user").into_any_element(),
-                        })
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(SharedString::from(ar.name.clone())))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.full_player = false;
-                            this.eng.open_artist_profile(&name, id.as_deref());
-                            cx.notify();
-                        })),
-                );
-            }
-        }
+        list = list.child(div().h(px(12.)));
 
         let footer = div()
             .flex()
@@ -226,8 +241,20 @@ impl Player {
             .border_t_1()
             .border_color(separator())
             .child(
-                self.side_item("nav-settings", "gear", "Settings".into(), view == View::Settings)
+                div()
+                    .id("nav-settings")
+                    .flex()
                     .flex_1()
+                    .items_center()
+                    .gap(px(9.))
+                    .h(px(30.))
+                    .px(px(9.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(eng_view(View::Settings), |d| d.bg(selected()))
+                    .hover(|s| s.bg(hover()))
+                    .child(icon("gear").size(px(15.)).text_color(accent_h()))
+                    .child(div().text_size(px(13.)).child("Settings"))
                     .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::Settings, cx))),
             )
             .child(icon_button("nav-import", "inbox", 14., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::Import, cx))))
@@ -298,7 +325,10 @@ impl Player {
     // ----- main area --------------------------------------------------------
 
     pub(super) fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body: AnyElement = match self.eng.view {
+        let body: AnyElement = if self.page != super::browse::Page::Engine {
+            self.render_page(cx)
+        } else {
+            match self.eng.view {
             View::Search => self.render_search(cx).into_any_element(),
             View::Artist => self.render_artist(cx).into_any_element(),
             View::Album => self.render_album(cx).into_any_element(),
@@ -306,7 +336,26 @@ impl Player {
             View::Settings => self.render_settings(window, cx).into_any_element(),
             View::Visualizer => self.render_studio(cx).into_any_element(),
             _ => self.render_songs(window, cx).into_any_element(),
+            }
         };
+        let can_back = !self.back.is_empty();
+        let can_fwd = !self.fwd.is_empty();
+        let nav = div()
+            .absolute()
+            .top(px(6.))
+            .left(px(8.))
+            .flex()
+            .gap(px(2.))
+            .child(
+                icon_button("nav-back", "chevron-left", 14., if can_back { text() } else { text3().opacity(0.5) })
+                    .bg(hsla(0., 0., 0., 0.25))
+                    .on_click(cx.listener(|this, _, _, cx| this.nav_back(cx))),
+            )
+            .child(
+                icon_button("nav-fwd", "chevron-right", 14., if can_fwd { text() } else { text3().opacity(0.5) })
+                    .bg(hsla(0., 0., 0., 0.25))
+                    .on_click(cx.listener(|this, _, _, cx| this.nav_forward(cx))),
+            );
         div()
             .id("main")
             .relative()
@@ -317,6 +366,7 @@ impl Player {
             .h_full()
             .overflow_hidden()
             .child(body)
+            .child(nav)
     }
 
     fn list_title(&self) -> String {
@@ -425,6 +475,7 @@ impl Player {
             .child(div().w(px(64.)).flex_none())
             .child(div().flex_1().min_w_0().child("Title"))
             .child(div().w(gpui::relative(0.3)).flex_none().child("Album"))
+            .child(div().w(px(64.)).flex_none().flex().justify_end().pr(px(8.)).child("Plays"))
             .child(div().w(px(36.)).flex_none())
             .child(div().w(px(56.)).flex_none().flex().justify_end().child(icon("clock").size(px(12.)).text_color(text3())));
 
@@ -470,7 +521,7 @@ impl Player {
                 .left(px(20.))
                 .right(px(20.))
                 .top(px(y))
-                .h(px(ROW_H))
+                .h(px(ROW_H - 2.))
                 .flex()
                 .items_center()
                 .px(px(12.))
@@ -530,9 +581,10 @@ impl Player {
                         .flex_1()
                         .min_w_0()
                         .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).text_color(title_c).child(SharedString::from(e.title.clone())))
-                        .child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(e.artist.clone()))),
+                        .child(self.artist_links(format!("row-ar{ix}"), &e.artist, 12., text2(), cx)),
                 )
-                .child(div().w(gpui::relative(0.3)).flex_none().pr(px(12.)).truncate().text_size(px(12.5)).text_color(text2()).child(SharedString::from(e.album.clone())))
+                .child(div().w(gpui::relative(0.3)).flex_none().pr(px(12.)).child(self.album_link(format!("row-al{ix}"), &e.artist, &e.album, 12.5, text2(), cx)))
+                .child(super::browse::listen_cell(if self.eng.lib.ui.hide_listen_counts { None } else { self.listens.track(&e.artist, &e.title) }))
                 .child(
                     div()
                         .w(px(36.))
@@ -576,7 +628,14 @@ impl Player {
                         )
                         .child(div().text_size(px(12.)).text_color(text2()).child(if e.duration_sec > 0 { fmt_time(e.duration_sec as f64) } else { String::new() })),
                 );
-            rows.push(row.into_any_element());
+            // Rows cascade in when the list opens (only those visible at the time).
+            if self.list.offset < 1. && ix < 16 && self.view_epoch_at.elapsed() < Duration::from_millis(900) {
+                rows.push(
+                    super::fade_up_delayed(row, ("row-in", self.view_epoch * 64 + ix), 340, ix as u64 * 22, 10.).into_any_element(),
+                );
+            } else {
+                rows.push(row.into_any_element());
+            }
         }
 
         let empty = n == 0;

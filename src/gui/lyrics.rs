@@ -175,6 +175,98 @@ fn word_ranges(line: &crate::lyrics::LrcLine) -> (String, Vec<std::ops::Range<us
     (s, out)
 }
 
+/// Width of the soft edge of the karaoke fill, in characters. A wide feather fades letters
+/// in instead of switching them on one by one, which also hides small timing errors.
+const FEATHER: f32 = 3.2;
+/// How far (in characters) the fill runs ahead of the exact timing.
+const LEAD: f32 = 0.6;
+
+/// Character position of the "voice" inside the line at time `pos`: interpolated through each
+/// word's timing, and across the gap between words, so the fill moves continuously.
+fn sung_chars(line: &crate::lyrics::LrcLine, spans: &[(usize, usize)], pos: f64) -> f32 {
+    let mut p = 0f32;
+    for (i, (w, &(c0, c1))) in line.words.iter().zip(spans).enumerate() {
+        if pos < w.start {
+            // Inside the pause before this word: glide over the spaces / punctuation.
+            let prev_end = if i > 0 { line.words[i - 1].end } else { w.start - 0.12 };
+            let gap = (w.start - prev_end).max(0.001);
+            let t = (((pos - prev_end) / gap.min(0.18)).clamp(0., 1.)) as f32;
+            let from = if i > 0 { spans[i - 1].1 as f32 } else { c0 as f32 };
+            return from + (c0 as f32 - from) * t;
+        }
+        if pos < w.end {
+            let frac = ((pos - w.start) / (w.end - w.start).max(0.05)).clamp(0., 1.) as f32;
+            return c0 as f32 + (c1 - c0) as f32 * frac;
+        }
+        p = c1 as f32;
+    }
+    p + FEATHER
+}
+
+/// Highlight runs for the line being sung: a smooth gradient several letters wide travels
+/// along the text instead of a hard per-letter edge.
+fn feathered_fill(
+    s: &str,
+    line: &crate::lyrics::LrcLine,
+    ranges: &[std::ops::Range<usize>],
+    pos: f64,
+    sung: Hsla,
+    waiting: Hsla,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    // Byte ranges -> char ranges.
+    let byte_to_char: Vec<usize> = {
+        let mut v = vec![0usize; s.len() + 1];
+        let mut ci = 0;
+        for (b, ch) in s.char_indices() {
+            for k in b..b + ch.len_utf8() {
+                v[k] = ci;
+            }
+            ci += 1;
+        }
+        v[s.len()] = ci;
+        v
+    };
+    let spans: Vec<(usize, usize)> = ranges
+        .iter()
+        .map(|r| (byte_to_char[r.start.min(s.len())], byte_to_char[r.end.min(s.len())]))
+        .collect();
+    let adlib_at = |ci: usize| -> bool {
+        line.words.iter().zip(&spans).any(|(w, &(a, b))| w.is_adlib && ci >= a && ci < b)
+    };
+    let p = sung_chars(line, &spans, pos) + LEAD;
+    const LEVELS: f32 = 24.;
+    let mut hl = Vec::new();
+    let mut run: Option<(usize, usize, u32, bool)> = None;
+    for (ci, (b, ch)) in s.char_indices().enumerate() {
+        let x = ((p - ci as f32) / FEATHER + 0.5).clamp(0., 1.);
+        let t = x * x * (3. - 2. * x);
+        let q = (t * LEVELS).round() as u32;
+        let it = adlib_at(ci);
+        let (b0, b1) = (b, b + ch.len_utf8());
+        match run.as_mut() {
+            Some((_, e, rq, ri)) if *rq == q && *ri == it => *e = b1,
+            _ => {
+                if let Some((s0, e0, rq, ri)) = run.take() {
+                    hl.push((s0..e0, fill_style(waiting, sung, rq as f32 / LEVELS, ri)));
+                }
+                run = Some((b0, b1, q, it));
+            }
+        }
+    }
+    if let Some((s0, e0, rq, ri)) = run {
+        hl.push((s0..e0, fill_style(waiting, sung, rq as f32 / LEVELS, ri)));
+    }
+    hl
+}
+
+fn fill_style(waiting: Hsla, sung: Hsla, t: f32, italic: bool) -> HighlightStyle {
+    HighlightStyle {
+        color: Some(lerp_a(waiting, sung, t)),
+        font_style: italic.then_some(FontStyle::Italic),
+        ..Default::default()
+    }
+}
+
 fn white(a: f32) -> Hsla {
     hsla(0., 0., 1., a.clamp(0., 1.))
 }
@@ -189,6 +281,42 @@ impl Player {
         }
     }
 
+    /// Which lyric lines have a Genius annotation. Annotations are fetched once per song in
+    /// the background; lines get a "?" button once they are known.
+    fn refresh_genius_marks(&mut self) {
+        let Some(cur) = self.eng.current_track_entry().cloned() else { return };
+        let Some(file) = self.eng.lrc_file.clone() else { return };
+        if self.eng.lrc_lines.is_empty() {
+            return;
+        }
+        let key = format!("{}|{}", cur.artist, cur.title);
+        let cached = self.eng.meta_cache.get_genius(&key).cloned();
+        let have = cached.is_some();
+        let n = self.eng.lrc_lines.len();
+        if self.genius_marks.as_ref().is_some_and(|m| m.0 == file && m.1 == have && m.2.len() == n) {
+            return;
+        }
+        let marks = match &cached {
+            Some(song) => self
+                .eng
+                .lrc_lines
+                .iter()
+                .map(|l| !l.text.trim().is_empty() && crate::genius::match_lyric_annotation(song, &l.text).is_some())
+                .collect(),
+            None => {
+                if self.genius_requested.insert(key.clone()) {
+                    let (title, artist, tx) = (cur.title.clone(), cur.artist.clone(), self.eng.tx.clone());
+                    std::thread::spawn(move || {
+                        let res = crate::genius::fetch_song_annotations(&title, &artist);
+                        let _ = tx.send(crate::WorkerMsg::GeniusLoaded(key, String::new(), res));
+                    });
+                }
+                vec![false; n]
+            }
+        };
+        self.genius_marks = Some((file, have, marks));
+    }
+
     pub(super) fn render_lyrics_body(&mut self, full: bool, cx: &mut Context<Self>) -> AnyElement {
         let pos = self.eng.lyric_position();
         let nudge = self
@@ -196,10 +324,7 @@ impl Player {
             .current_track_entry()
             .map(|e| e.lrc_offset_ms as f64 / 1000.)
             .unwrap_or(0.);
-        let anim = if full { &self.full_lyr } else { &self.lyr };
-        let lines = &self.eng.lrc_lines;
-
-        if lines.is_empty() {
+        if self.eng.lrc_lines.is_empty() {
             let (head, sub) = if self.eng.player.current_file.is_some() {
                 ("Lyrics aren't available", "Synced lyrics are fetched automatically when they exist.")
             } else {
@@ -219,6 +344,10 @@ impl Player {
                 .into_any_element();
         }
 
+        self.refresh_genius_marks();
+        let marks = self.genius_marks.as_ref().map(|m| m.2.clone()).unwrap_or_default();
+        let anim = if full { &self.full_lyr } else { &self.lyr };
+        let lines = &self.eng.lrc_lines;
         let active = active_line(&self.eng, pos);
         let font_px = if full { 34. } else { 23. };
         let tops = anim.tops.clone();
@@ -258,54 +387,7 @@ impl Player {
                 // quotes and punctuation read exactly as written ("doesn't", not "doesn 't").
                 let (s, ranges) = word_ranges(line);
                 let s = self.clean(s);
-                let mut hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
-                let mut prev_end = 0usize;
-                let mut prev_lit = true;
-                for (w, r) in line.words.iter().zip(&ranges) {
-                    let (start, end) = (r.start, r.end);
-                    // Gap before this word (spaces, punctuation) follows the previous word
-                    if start > prev_end {
-                        hl.push((prev_end..start, HighlightStyle { color: Some(if prev_lit { sung } else { waiting }), ..Default::default() }));
-                    }
-                    let style = |c: Hsla| HighlightStyle {
-                        color: Some(c),
-                        font_style: w.is_adlib.then_some(FontStyle::Italic),
-                        ..Default::default()
-                    };
-                    let wt = &s[start..end];
-                    if pos >= w.end {
-                        hl.push((start..end, style(sung)));
-                    } else if pos < w.start {
-                        hl.push((start..end, style(waiting)));
-                    } else {
-                        // Smooth sweep: fully lit, one or two part-lit letters, then waiting
-                        let frac = ((pos - w.start) / (w.end - w.start).max(0.06)).clamp(0., 1.) as f32;
-                        let sweep = wt.chars().count() as f32 * frac;
-                        let mut run: Option<(usize, usize, u32)> = None;
-                        for (k, (b, ch)) in wt.char_indices().enumerate() {
-                            let t = (sweep - k as f32).clamp(0., 1.);
-                            let q = (t * 16.).round() as u32;
-                            let (b0, b1) = (start + b, start + b + ch.len_utf8());
-                            match run.as_mut() {
-                                Some((_, e, rq)) if *rq == q => *e = b1,
-                                _ => {
-                                    if let Some((s0, e0, rq)) = run.take() {
-                                        hl.push((s0..e0, style(lerp_a(waiting, sung, rq as f32 / 16.))));
-                                    }
-                                    run = Some((b0, b1, q));
-                                }
-                            }
-                        }
-                        if let Some((s0, e0, rq)) = run {
-                            hl.push((s0..e0, style(lerp_a(waiting, sung, rq as f32 / 16.))));
-                        }
-                    }
-                    prev_end = end;
-                    prev_lit = pos >= w.end;
-                }
-                if s.len() > prev_end {
-                    hl.push((prev_end..s.len(), HighlightStyle { color: Some(if prev_lit { sung } else { waiting }), ..Default::default() }));
-                }
+                let hl = feathered_fill(&s, line, &ranges, pos, sung, waiting);
                 div()
                     .text_color(waiting)
                     .child(StyledText::new(SharedString::from(s)).with_highlights(hl))
@@ -313,9 +395,40 @@ impl Player {
             };
             let tops_i = tops.clone();
             let seek_t = (line.time_sec - nudge).max(0.);
+            let annotated = marks.get(i).copied().unwrap_or(false);
+            let group = SharedString::from(format!("lyrg{}{i}", if full { "f" } else { "p" }));
+            let q_size = if full { 18. } else { 14. };
+            let explain = div()
+                .id(("lyr-q", i))
+                .flex_none()
+                .mt(px(font_px * 0.22))
+                .size(px(q_size + 10.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(white(0.10))
+                .opacity(if active == Some(i) { 0.85 } else { 0. })
+                .group_hover(group.clone(), |s| s.opacity(1.))
+                .hover(|s| s.bg(white(0.22)))
+                .cursor_pointer()
+                .child(div().text_size(px(q_size * 0.8)).font_weight(gpui::FontWeight::BOLD).text_color(gold()).child("?"))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.eng.open_genius_for_lyric(i);
+                    cx.notify();
+                }));
+            let text_el = div()
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .child(div().flex_1().min_w_0().child(text_el))
+                .when(annotated, |d| d.child(explain));
             col = col.child(
                 div()
                     .id(("lyr", i))
+                    .group(group)
                     .relative()
                     .px(px(if full { 18. } else { 14. }))
                     .py(px(if full { 8. } else { 6. }))

@@ -14,6 +14,8 @@ use super::Player;
 use crate::App as Engine;
 
 const THUMB_PX: u32 = 112;
+/// Album cards and artist heroes.
+pub const LARGE_PX: u32 = 384;
 const MAX_IN_FLIGHT: usize = 6;
 
 #[derive(Default)]
@@ -42,12 +44,37 @@ impl Thumbs {
 
     /// Thumbnail for a track's cover if it is ready; queues it otherwise.
     pub fn get(&mut self, eng: &Engine, fname: &str) -> Option<PathBuf> {
+        self.get_sized(eng, fname, THUMB_PX)
+    }
+
+    /// A sharper thumbnail for big artwork (album cards).
+    pub fn get_large(&mut self, eng: &Engine, fname: &str) -> Option<PathBuf> {
+        self.get_sized(eng, fname, LARGE_PX)
+    }
+
+    fn get_sized(&mut self, eng: &Engine, fname: &str, size: u32) -> Option<PathBuf> {
         let cover = eng.lib.entries.get(fname)?.cover.as_ref()?;
-        match self.ready.get(cover) {
+        let key = if size == THUMB_PX { cover.clone() } else { format!("{cover}@{size}") };
+        match self.ready.get(&key) {
             Some(p) => p.clone(),
             None => {
-                if !self.pending.contains(cover) && !self.wanted.iter().any(|w| w == cover) {
-                    self.wanted.push(cover.clone());
+                if !self.pending.contains(&key) && !self.wanted.iter().any(|w| w == &key) {
+                    self.wanted.push(key);
+                }
+                None
+            }
+        }
+    }
+
+    /// Blurred, dithered, full-window backdrop made from a song's cover.
+    pub fn backdrop(&mut self, eng: &Engine, fname: &str) -> Option<PathBuf> {
+        let cover = eng.lib.entries.get(fname)?.cover.as_ref()?;
+        let key = format!("{cover}@backdrop");
+        match self.ready.get(&key) {
+            Some(p) => p.clone(),
+            None => {
+                if !self.pending.contains(&key) && !self.wanted.iter().any(|w| w == &key) {
+                    self.wanted.push(key);
                 }
                 None
             }
@@ -57,13 +84,28 @@ impl Thumbs {
     /// Starts background work for queued thumbnails (newest requests first).
     pub fn pump(&mut self, eng: &Engine, cx: &mut Context<Player>) {
         while self.pending.len() < MAX_IN_FLIGHT {
-            let Some(cover) = self.wanted.pop() else { break };
-            self.pending.insert(cover.clone());
+            let Some(key) = self.wanted.pop() else { break };
+            self.pending.insert(key.clone());
+            let cover = key.split('@').next().unwrap_or(&key).to_string();
+            let kind = key.rsplit_once('@').map(|(_, k)| k.to_string());
             let src = eng.dir.join(&cover);
-            let dst = eng.dir.join(".thumbs").join(thumb_name(&cover));
             let bg = cx.background_executor().clone();
+            let thumbs_dir = eng.dir.join(".thumbs");
+            let cover_c = key.clone();
             cx.spawn(async move |this, cx| {
-                let made = bg.spawn(async move { make_thumb(&src, &dst) }).await;
+                let made = bg
+                    .spawn(async move {
+                        match kind.as_deref() {
+                            Some("backdrop") => make_backdrop(&src, &thumbs_dir.join(backdrop_name(&cover))),
+                            Some(n) => {
+                                let px: u32 = n.parse().unwrap_or(THUMB_PX);
+                                make_thumb(&src, &thumbs_dir.join(thumb_name(&cover, px)), px)
+                            }
+                            None => make_thumb(&src, &thumbs_dir.join(thumb_name(&cover, THUMB_PX)), THUMB_PX),
+                        }
+                    })
+                    .await;
+                let cover = cover_c;
                 let _ = this.update(cx, |p, cx| {
                     p.thumbs.pending.remove(&cover);
                     p.thumbs.ready.insert(cover, made);
@@ -80,15 +122,64 @@ impl Thumbs {
     }
 }
 
-fn thumb_name(cover: &str) -> String {
-    let safe: String = cover
+fn safe_name(cover: &str) -> String {
+    cover
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
-        .collect();
-    format!("{safe}.{THUMB_PX}.jpg")
+        .collect()
 }
 
-fn make_thumb(src: &Path, dst: &Path) -> Option<PathBuf> {
+fn thumb_name(cover: &str, px: u32) -> String {
+    format!("{}.{px}.jpg", safe_name(cover))
+}
+
+fn backdrop_name(cover: &str) -> String {
+    format!("{}.backdrop2.png", safe_name(cover))
+}
+
+fn is_fresh(src: &Path, dst: &Path) -> bool {
+    let (Ok(sm), Ok(m)) = (std::fs::metadata(src), std::fs::metadata(dst)) else { return false };
+    let fresh = match (m.modified(), sm.modified()) {
+        (Ok(t), Ok(s)) => t >= s,
+        _ => true,
+    };
+    fresh && m.len() > 0
+}
+
+/// Full-window backdrop: the cover shrunk, blurred twice (small then large, so there are no
+/// blocky edges), slightly saturated and darkened, and dithered so dark gradients don't band.
+fn make_backdrop(src: &Path, dst: &Path) -> Option<PathBuf> {
+    use image::{imageops, Rgb, RgbImage};
+    if is_fresh(src, dst) {
+        return Some(dst.to_path_buf());
+    }
+    let img = image::open(src).ok()?.to_rgb8();
+    let small = imageops::resize(&img, 48, 48, imageops::FilterType::Triangle);
+    let small = imageops::blur(&small, 2.2);
+    let big = imageops::resize(&small, 768, 768, imageops::FilterType::CatmullRom);
+    let big = imageops::blur(&big, 9.);
+    let mut out = RgbImage::new(768, 768);
+    let mut seed: u32 = 0x9e37_79b9;
+    for (x, y, p) in big.enumerate_pixels() {
+        let [r, g, b] = p.0.map(|v| v as f32);
+        // Saturation boost around the luma, then a gentle darken.
+        let l = 0.299 * r + 0.587 * g + 0.114 * b;
+        let sat = |c: f32| (l + (c - l) * 1.35) * 0.82;
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let n = (seed & 0xff) as f32 / 255. * 2. - 1.;
+        let px = |c: f32| (sat(c) + n * 1.6).round().clamp(0., 255.) as u8;
+        out.put_pixel(x, y, Rgb([px(r), px(g), px(b)]));
+    }
+    std::fs::create_dir_all(dst.parent()?).ok()?;
+    let tmp = dst.with_extension("tmp");
+    out.save_with_format(&tmp, image::ImageFormat::Png).ok()?;
+    std::fs::rename(&tmp, dst).ok()?;
+    Some(dst.to_path_buf())
+}
+
+fn make_thumb(src: &Path, dst: &Path, px: u32) -> Option<PathBuf> {
     let src_meta = std::fs::metadata(src).ok()?;
     if let Ok(m) = std::fs::metadata(dst) {
         let fresh = match (m.modified(), src_meta.modified()) {
@@ -104,7 +195,7 @@ fn make_thumb(src: &Path, dst: &Path) -> Option<PathBuf> {
     let (w, h) = (img.width(), img.height());
     let side = w.min(h);
     let square = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
-    let small = square.thumbnail(THUMB_PX, THUMB_PX).to_rgb8();
+    let small = square.resize_exact(px, px, image::imageops::FilterType::Lanczos3).to_rgb8();
     std::fs::create_dir_all(dst.parent()?).ok()?;
     let tmp = dst.with_extension("tmp");
     small.save_with_format(&tmp, image::ImageFormat::Jpeg).ok()?;

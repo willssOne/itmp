@@ -150,7 +150,7 @@ pub fn needs_encode(dir: &Path, filename: &str) -> bool {
 /// Encodes any local audio file to a 6-channel 48 kHz Dolby Digital 5.1 AC-3 file.
 pub fn encode_file(input: &Path, output: &Path) -> Result<EncodeInfo, String> {
     if !available() {
-        return Err("AI 5.1 Surround is not installed (run `itmp setup-surround`)".into());
+        return Err("AI 5.1 Surround is not installed (run `pear-music setup-surround`)".into());
     }
     if !input.is_file() {
         return Err(format!("input audio file not found: {}", input.display()));
@@ -234,7 +234,7 @@ pub fn encode_batch(dir: &Path, filenames: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if !available() {
-        return Err("Run `itmp setup-surround` first.".into());
+        return Err("Run `pear-music setup-surround` first.".into());
     }
     let home = surround_home();
     fs::create_dir_all(&home).map_err(|e| e.to_string())?;

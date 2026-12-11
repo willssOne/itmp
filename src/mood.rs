@@ -559,7 +559,7 @@ pub fn fetch_mood_backdrop(mood: Mood, variant: usize) -> Option<(PathBuf, Backd
         "https://api.openverse.org/v1/images/?q={q}&page_size=6&aspect_ratio=wide&mature=false"
     );
     let out = Command::new("curl")
-        .args(["-sSL", "--max-time", "8", "-A", "itmp/0.3", &api_url])
+        .args(["-sSL", "--max-time", "8", "-A", "pear-music/0.5", &api_url])
         .output()
         .ok()?;
     if !out.status.success() {

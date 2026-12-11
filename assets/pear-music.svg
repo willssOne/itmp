@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fb5c74"/>
+      <stop offset="1" stop-color="#fa233b"/>
+    </linearGradient>
+    <linearGradient id="pear" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#ffe4e8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <!-- pear body -->
+  <path d="M128 62c-16 0-26 13-26 30 0 14-6 22-15 33-11 13-17 27-17 44 0 33 26 55 58 55s58-22 58-55c0-17-6-31-17-44-9-11-15-19-15-33 0-17-10-30-26-30z" fill="url(#pear)"/>
+  <!-- stem + leaf -->
+  <path d="M128 64c0-10 2-18 7-25" stroke="#ffffff" stroke-width="7" stroke-linecap="round" fill="none"/>
+  <path d="M136 44c10-12 26-15 38-10-6 12-20 19-38 10z" fill="#ffffff"/>
+  <!-- music note -->
+  <path d="M138 118v52.5a15 15 0 1 1-8-13.3V128l-0 0V112l26-6v12z" fill="#fa233b"/>
+</svg>

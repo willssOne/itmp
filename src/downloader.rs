@@ -847,13 +847,20 @@ pub fn fetch_spotify_metadata(input: &str) -> Result<SpotifyImportBundle, String
 
     // If logged in to Spotify, use the official authenticated Web API first (supports private playlists!)
     let mut sess = crate::spotify::load_session();
+    let mut api_err: Option<String> = None;
     if sess.is_logged_in() {
-        if let Ok(bundle) = crate::spotify::fetch_url_authenticated(&mut sess, &kind, &id) {
-            if !bundle.tracks.is_empty() {
-                return Ok(bundle);
-            }
+        match crate::spotify::fetch_url_authenticated(&mut sess, &kind, &id) {
+            Ok(bundle) if !bundle.tracks.is_empty() => return Ok(bundle),
+            Ok(_) => {}
+            Err(e) => api_err = Some(e),
         }
     }
+    // Spotify (2025+) only answers Web API calls for developer apps whose owner has Premium.
+    let premium_note = api_err
+        .as_deref()
+        .filter(|e| e.to_lowercase().contains("premium"))
+        .map(|_| " Your Spotify login can't help: Spotify now blocks the Web API unless the developer app's owner has Premium.")
+        .unwrap_or("");
     let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
     let out = Command::new("curl")
         .args([
@@ -871,6 +878,12 @@ pub fn fetch_spotify_metadata(input: &str) -> Result<SpotifyImportBundle, String
         return Err("Failed to fetch Spotify embed page".into());
     }
     let html = String::from_utf8_lossy(&out.stdout);
+    if html.contains("\"status\":404") || html.contains("Page not found") {
+        return Err(format!(
+            "Spotify says this {kind} is private or doesn't exist. Make it public in Spotify (… → Make public), \
+             or export it as CSV with exportify.app and import the .csv file.{premium_note}"
+        ));
+    }
     let marker = "<script id=\"__NEXT_DATA__\"";
     let start = html
         .find(marker)
@@ -978,7 +991,7 @@ fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
 
 fn lrclib(endpoint: &str, params: &[(&str, &str)]) -> Option<Value> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-sG", "--max-time", "8", "-A", "itmp/0.2"]);
+    cmd.args(["-sG", "--max-time", "8", "-A", "pear-music/0.5"]);
     for (key, value) in params {
         cmd.arg("--data-urlencode").arg(format!("{key}={value}"));
     }
@@ -986,54 +999,230 @@ fn lrclib(endpoint: &str, params: &[(&str, &str)]) -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
+/// Title with every bracketed group removed ("Endless Fashion [OG] (No … feature)" -> "Endless Fashion").
+fn bare_title(title: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for c in title.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let lower = out.to_lowercase();
+    let mut end = out.len();
+    for marker in [" feat. ", " feat ", " ft. ", " ft ", " - slowed", " - sped", " (slowed"] {
+        if let Some(i) = lower.find(marker) {
+            end = end.min(i);
+        }
+    }
+    out[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Slowed / sped-up edits: lyrics from the original can be rescaled to the edit's length.
+fn is_speed_edit(title: &str) -> bool {
+    let t = names::fold_str(title);
+    ["slowed", "sped up", "speed up", "nightcore", "reverb"].iter().any(|k| t.contains(k))
+}
+
+/// How well a lyric record matches (lower is better); `None` if it is another song.
+/// Returns (penalty, record duration).
+fn lyric_match_score(name: &str, by: &str, length: u64, title: &str, artist: &str, dur: u64) -> Option<(u64, u64)> {
+    let exact = names::title_key(name, by) == names::title_key(title, artist);
+    let bare = !exact && {
+        let (a, b) = (names::norm(&bare_title(name)), names::norm(&bare_title(title)));
+        !a.is_empty() && a == b
+    };
+    if !exact && !bare {
+        return None;
+    }
+    if !artist.trim().is_empty() && !by.trim().is_empty() && !names::same_artist(by, artist) {
+        return None;
+    }
+    let gap = if dur > 0 && length > 0 { dur.abs_diff(length) } else { 3 };
+    let limit = if is_speed_edit(title) { 90 } else if exact { 8 } else { 4 };
+    (gap <= limit).then_some((gap + if exact { 0 } else { 2 }, length))
+}
+
 /// Synced lyrics from an LRCLIB record, only if it really is this song.
-fn lyrics_if_match<'a>(item: &'a Value, title: &str, artist: &str, dur: u64) -> Option<(u64, &'a str)> {
+fn lyrics_if_match(item: &Value, title: &str, artist: &str, dur: u64) -> Option<(u64, u64, String)> {
     let text = item.get("syncedLyrics")?.as_str()?;
     if text.trim().is_empty() {
         return None;
     }
     let name = item.get("trackName").and_then(|v| v.as_str())?;
     let by = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("");
-    if names::title_key(name, by) != names::title_key(title, artist) {
-        return None;
+    let length = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as u64;
+    let (score, len) = lyric_match_score(name, by, length, title, artist, dur)?;
+    Some((score, len, text.to_string()))
+}
+
+/// NetEase Cloud Music: a big public catalogue with synced LRC for a lot of rap / non-English
+/// music LRCLIB lacks. No account needed.
+fn netease_lyrics(title: &str, artist: &str, dur: u64) -> Option<(u64, u64, String)> {
+    let first_artist = artist.split(',').next().unwrap_or(artist).trim();
+    let mut best: Option<(u64, u64, String)> = None;
+    for q in [format!("{first_artist} {}", bare_title(title)), format!("{first_artist} {}", names::fold_str(&bare_title(title)))] {
+        let out = Command::new("curl")
+            .args(["-sG", "--max-time", "8", "-A", "Mozilla/5.0"])
+            .arg("--data-urlencode").arg(format!("s={q}"))
+            .args(["--data-urlencode", "type=1", "--data-urlencode", "limit=8"])
+            .arg("https://music.163.com/api/search/get")
+            .output()
+            .ok()?;
+        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let songs = v.pointer("/result/songs").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+        let mut cands: Vec<(u64, u64, u64)> = songs
+            .iter()
+            .filter_map(|s| {
+                let name = s.get("name")?.as_str()?;
+                let by = s
+                    .get("artists")
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.get("name").and_then(|n| n.as_str())).collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default();
+                let len = s.get("duration").and_then(|d| d.as_u64()).unwrap_or(0) / 1000;
+                let (score, len) = lyric_match_score(name, &by, len, title, artist, dur)?;
+                Some((score, len, s.get("id")?.as_u64()?))
+            })
+            .collect();
+        cands.sort();
+        for (score, len, id) in cands.into_iter().take(3) {
+            if best.as_ref().is_some_and(|b| b.0 <= score) {
+                continue;
+            }
+            let out = Command::new("curl")
+                .args(["-s", "--max-time", "8", "-A", "Mozilla/5.0"])
+                .arg(format!("https://music.163.com/api/song/lyric?id={id}&lv=1&kv=1&tv=-1"))
+                .output()
+                .ok()?;
+            let lv: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+            let lrc = lv.pointer("/lrc/lyric").and_then(|l| l.as_str()).unwrap_or("");
+            // Needs real timestamps on most lines (some entries are a single credits line).
+            let timed = lrc.lines().filter(|l| l.starts_with('[') && l.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())).count();
+            let credit = |l: &str| l.contains("作词") || l.contains("作曲") || l.contains("编曲") || l.contains("制作人");
+            if timed >= 6 {
+                let cleaned: String = lrc.lines().filter(|l| !credit(l)).collect::<Vec<_>>().join("\n");
+                best = Some((score + 1, len, cleaned));
+            }
+        }
+        if best.is_some() {
+            break;
+        }
     }
-    if !artist.trim().is_empty() && !names::same_artist(by, artist) {
-        return None;
+    best
+}
+
+/// Rescales every `[mm:ss.xx]` stamp by `k` (lyrics of the original on a slowed / sped edit).
+fn rescale_lrc(lrc: &str, k: f64) -> String {
+    let mut out = String::with_capacity(lrc.len());
+    for line in lrc.lines() {
+        let mut rest = line;
+        while let Some(stripped) = rest.strip_prefix('[') {
+            let Some(end) = stripped.find(']') else { break };
+            let tag = &stripped[..end];
+            match tag.split_once(':').and_then(|(m, s)| Some(m.parse::<f64>().ok()? * 60. + s.parse::<f64>().ok()?)) {
+                Some(t) => {
+                    let t = t * k;
+                    out.push_str(&format!("[{:02}:{:05.2}]", (t / 60.) as u64, t % 60.));
+                }
+                None => out.push_str(&format!("[{tag}]")),
+            }
+            rest = &stripped[end + 1..];
+        }
+        out.push_str(rest);
+        out.push('\n');
     }
-    let length = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-    let gap = if dur > 0 && length > 0 { dur.abs_diff(length) } else { 3 };
-    (gap <= 8).then_some((gap, text))
+    out
 }
 
 pub fn fetch_synced_lrc(dir: &Path, stem: &str, title: &str, artist: &str, target_dur_sec: u64) -> bool {
+    fetch_synced_lrc_with_album(dir, stem, title, artist, "", target_dur_sec)
+}
+
+/// Looks hard for time-synced lyrics: LRCLIB's exact lookup, LRCLIB searches over several
+/// spellings of the title (cleaned, bracket-free, diacritics folded), then NetEase.
+pub fn fetch_synced_lrc_with_album(dir: &Path, stem: &str, title: &str, artist: &str, album: &str, target_dur_sec: u64) -> bool {
     let lrc_path = dir.join(format!("{stem}.lrc"));
     if lrc_path.is_file() {
         return true;
     }
     let q_title = names::clean_title(title, artist);
     let q_artist = crate::cache::clean_artist_name(artist);
-    let first_artist = q_artist.split(',').next().unwrap_or("").trim();
-    let free = format!("{first_artist} {q_title}");
-    let queries: [&[(&str, &str)]; 3] = [
-        &[("track_name", &q_title), ("artist_name", first_artist)],
-        &[("q", &free)],
-        &[("track_name", &q_title)],
-    ];
-    for params in queries {
-        let Some(found) = lrclib("search", params) else {
-            continue;
+    let first_artist = q_artist.split(',').next().unwrap_or("").trim().to_string();
+    let save = |(_, len, lrc): (u64, u64, String)| -> bool {
+        let lrc = if is_speed_edit(title) && len > 0 && target_dur_sec > 0 && len.abs_diff(target_dur_sec) > 3 {
+            rescale_lrc(&lrc, target_dur_sec as f64 / len as f64)
+        } else {
+            lrc
         };
-        let best = found
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| lyrics_if_match(item, title, artist, target_dur_sec))
-            .min_by_key(|(gap, _)| *gap);
-        if let Some((_, lrc)) = best {
-            return fs::write(lrc_path, lrc).is_ok();
+        fs::write(&lrc_path, lrc).is_ok()
+    };
+
+    // 1. Exact signature lookup (track + artist + album + duration).
+    let dur_s = target_dur_sec.to_string();
+    let mut exact: Vec<(&str, &str)> = vec![("track_name", &q_title), ("artist_name", &first_artist)];
+    if !album.trim().is_empty() {
+        exact.push(("album_name", album));
+    }
+    if target_dur_sec > 0 {
+        exact.push(("duration", &dur_s));
+    }
+    if let Some(hit) = lrclib("get", &exact).and_then(|v| lyrics_if_match(&v, title, artist, target_dur_sec)) {
+        return save(hit);
+    }
+
+    // 2. Searches over title variants.
+    let bare = bare_title(title);
+    let mut variants: Vec<String> = vec![q_title.clone()];
+    for v in [bare.clone(), names::fold_str(&q_title), names::fold_str(&bare)] {
+        if !v.trim().is_empty() && !variants.iter().any(|x| x.eq_ignore_ascii_case(&v)) {
+            variants.push(v);
         }
     }
-    false
+    let mut best: Option<(u64, u64, String)> = None;
+    for v in &variants {
+        let free = format!("{first_artist} {v}");
+        let queries: [Vec<(&str, &str)>; 2] = [vec![("track_name", v.as_str()), ("artist_name", first_artist.as_str())], vec![("q", free.as_str())]];
+        for params in &queries {
+            let Some(found) = lrclib("search", params) else { continue };
+            if let Some(hit) = found
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| lyrics_if_match(item, title, artist, target_dur_sec))
+                .min_by_key(|h| h.0)
+            {
+                if best.as_ref().is_none_or(|b| hit.0 < b.0) {
+                    best = Some(hit);
+                }
+            }
+        }
+        if best.as_ref().is_some_and(|b| b.0 <= 2) {
+            break;
+        }
+    }
+    if best.is_none() {
+        if let Some(found) = lrclib("search", &[("track_name", q_title.as_str())]) {
+            best = found
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| lyrics_if_match(item, title, artist, target_dur_sec))
+                .min_by_key(|h| h.0);
+        }
+    }
+    // 3. NetEase when LRCLIB has nothing (or only a loose match).
+    if best.as_ref().is_none_or(|b| b.0 > 4) {
+        if let Some(n) = netease_lyrics(title, artist, target_dur_sec) {
+            if best.as_ref().is_none_or(|b| n.0 < b.0) {
+                best = Some(n);
+            }
+        }
+    }
+    best.is_some_and(save)
 }
 
 /// Higher is better; `None` means the track is not this song at all.

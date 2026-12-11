@@ -160,7 +160,9 @@ impl Player {
             .relative()
             .flex()
             .items_center()
-            .h(px(12.))
+            // The compact bar's strip stays thin so it doesn't swallow clicks on the
+            // artist / album links just above it.
+            .h(px(if full { 12. } else { 7. }))
             .w_full()
             .cursor_pointer()
             .child(bounds_probe(cell))
@@ -247,6 +249,19 @@ impl Player {
             None => (String::new(), String::new()),
         };
 
+        let _ = sub;
+        let lcd_sub = match &entry {
+            Some(e) => {
+                let mut row = div().flex().max_w_full().min_w_0().overflow_hidden().justify_center().child(self.artist_links("lcd-ar", &e.artist, 12., text2(), cx));
+                if !e.album.trim().is_empty() {
+                    row = row
+                        .child(div().flex_none().text_size(px(12.)).text_color(text3()).child("\u{a0}—\u{a0}"))
+                        .child(self.album_link("lcd-al", &e.artist, &e.album, 12., text2(), cx));
+                }
+                row
+            }
+            None => div(),
+        };
         let lcd_inner = if entry.is_some() {
             div()
                 .relative()
@@ -256,6 +271,7 @@ impl Player {
                 .flex_col()
                 .justify_center()
                 .px(px(12.))
+                .pb(px(5.))
                 .child(
                     div()
                         .flex()
@@ -269,8 +285,23 @@ impl Player {
                                 .min_w_0()
                                 .flex_col()
                                 .items_center()
-                                .child(div().max_w_full().truncate().font_weight(gpui::FontWeight::MEDIUM).text_size(px(13.)).child(SharedString::from(title)))
-                                .child(div().max_w_full().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(sub))),
+                                .child(
+                                    div()
+                                        .id("lcd-title")
+                                        .max_w_full()
+                                        .truncate()
+                                        .cursor_pointer()
+                                        .hover(|s| s.underline())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_size(px(13.))
+                                        .child(SharedString::from(title))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(f) = this.eng.player.current_file.clone() {
+                                                this.reveal_song(&f, cx);
+                                            }
+                                        })),
+                                )
+                                .child(lcd_sub),
                         )
                         .child(
                             div()
@@ -283,7 +314,7 @@ impl Player {
                                 .child(if dur > 0. { format!("-{}", fmt_time((dur - pos).max(0.))) } else { String::new() }),
                         ),
                 )
-                .child(div().absolute().left(px(8.)).right(px(8.)).bottom(px(-3.)).child(self.seek_bar("seek", false, cx)))
+                .child(div().absolute().left(px(8.)).right(px(8.)).bottom(px(-1.)).child(self.seek_bar("seek", false, cx)))
         } else {
             div()
                 .flex()
@@ -398,6 +429,29 @@ impl Player {
                     .on_click(cx.listener(|this, _, _, cx| this.set_panel(super::Panel::Queue, cx))),
             )
             .child(
+                icon_button("btn-cinema", "film", 15., if matches!(self.eng.view, crate::View::Cinema) { accent_h() } else { text2() })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if matches!(this.eng.view, crate::View::Cinema) {
+                            this.act(ButtonAction::Home, cx)
+                        } else {
+                            this.act(ButtonAction::OpenCinema, cx)
+                        }
+                    })),
+            )
+            .child(
+                icon_button("btn-more", "more-h", 16., if self.popover.as_ref().is_some_and(|p| matches!(p.kind, PopKind::More)) { accent_h() } else { text2() })
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if this.popover.as_ref().is_some_and(|p| matches!(p.kind, PopKind::More)) {
+                            this.popover = None;
+                            cx.notify();
+                        } else {
+                            let pos = gpui::point(ev.position.x - px(236.), ev.position.y + px(18.));
+                            this.open_popover(PopKind::More, pos, cx);
+                        }
+                    })),
+            )
+            .child(
                 div()
                     .relative()
                     .child(
@@ -444,29 +498,41 @@ impl Player {
         let dur = self.eng.pb.dur;
         let liked = entry.as_ref().map(|e| e.liked).unwrap_or(false);
 
-        // A tiny thumbnail stretched to the window is a cheap, natural blur.
+        // Pre-blurred, dithered backdrop (made off-thread from the full cover); the tiny
+        // thumbnail stands in until it is ready. It drifts slowly unless motion is reduced.
+        let soft = self.thumbs.backdrop(&self.eng, &cur);
+        let still = reduced_motion() || self.eng.lib.ui.static_backdrop;
+        let t = self.elapsed();
+        let (dx, dy) = if still { (0., 0.) } else { ((t * 0.045).sin() * 46., (t * 0.031).cos() * 34.) };
+        let since = self.art_changed.1.elapsed().as_secs_f32();
+        let fade_in = if reduced_motion() { 1. } else { (since / 0.7).clamp(0., 1.) };
+        let layer = |src: std::path::PathBuf, op: f32, x: f32, y: f32, grow: f32| {
+            div()
+                .absolute()
+                .top(px(-grow + y))
+                .left(px(-grow + x))
+                .right(px(-grow - x))
+                .bottom(px(-grow - y))
+                .child(img(src).size_full().object_fit(ObjectFit::Cover).opacity(op))
+        };
         let backdrop = div()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .bg(gpui::rgb(0x101012))
-            .when_some(thumb, |d, t| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(-80.))
-                        .left(px(-80.))
-                        .right(px(-80.))
-                        .bottom(px(-80.))
-                        .child(img(t).size_full().object_fit(ObjectFit::Cover).opacity(0.62)),
-                )
+            .map(|d| match (soft, thumb) {
+                (Some(b), _) => d
+                    .child(layer(b.clone(), 0.95 * fade_in, dx, dy, 140.))
+                    .when(!still, |d| d.child(layer(b, 0.35 * fade_in, -dx * 1.4, -dy * 1.2, 260.))),
+                (None, Some(t)) => d.child(layer(t, 0.5 * fade_in, 0., 0., 80.)),
+                _ => d,
             })
             .child(
                 div().absolute().top_0().left_0().size_full().bg(gpui::linear_gradient(
                     180.,
-                    gpui::linear_color_stop(hsla(0., 0., 0.04, 0.58), 0.),
-                    gpui::linear_color_stop(hsla(0., 0., 0.02, 0.82), 1.),
+                    gpui::linear_color_stop(hsla(0., 0., 0.04, 0.38), 0.),
+                    gpui::linear_color_stop(hsla(0., 0., 0.02, 0.72), 1.),
                 )),
             );
 
@@ -480,6 +546,9 @@ impl Player {
             .map(|e| (e.title.clone(), e.artist.clone(), e.album.clone()))
             .unwrap_or_default();
 
+        // Apple-style: the artwork shrinks a little while paused.
+        let art_px = self.art_scale.clamp(300., 400.);
+        let heart = bump(self.like_pop.as_ref().filter(|(f, _)| *f == cur).map(|(_, t)| *t), 0.55);
         let fav_file = cur.clone();
         let left = div()
             .flex()
@@ -488,12 +557,15 @@ impl Player {
             .w(px(400.))
             .gap(px(18.))
             .child(
-                div()
-                    .size(px(400.))
-                    .rounded(px(12.))
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .child(artwork),
+                div().size(px(400.)).flex().items_center().justify_center().child(
+                    div()
+                        .size(px(art_px))
+                        .rounded(px(12.))
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .opacity(0.35 + 0.65 * fade_in)
+                        .child(artwork),
+                ),
             )
             .child(
                 div()
@@ -507,10 +579,18 @@ impl Player {
                             .flex_1()
                             .min_w_0()
                             .child(div().truncate().font_family(FONT_DISPLAY).text_size(px(22.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(title)))
-                            .child(div().truncate().text_size(px(16.)).text_color(hsla(0., 0., 1., 0.68)).child(SharedString::from(if album.trim().is_empty() { artist } else { format!("{artist} — {album}") }))),
+                            .child({
+                                let mut row = div().flex().min_w_0().overflow_hidden().child(self.artist_links("f-ar", &artist, 16., hsla(0., 0., 1., 0.68), cx));
+                                if !album.trim().is_empty() {
+                                    row = row
+                                        .child(div().flex_none().text_size(px(16.)).text_color(hsla(0., 0., 1., 0.45)).child("\u{a0}—\u{a0}"))
+                                        .child(self.album_link("f-al", &artist, &album, 16., hsla(0., 0., 1., 0.68), cx));
+                                }
+                                row
+                            }),
                     )
                     .child(
-                        icon_button("f-like", if liked { "heart-fill" } else { "heart" }, 20., if liked { accent_h() } else { hsla(0., 0., 1., 0.75) })
+                        icon_button("f-like", if liked { "heart-fill" } else { "heart" }, 20. * (1. + 0.35 * heart), if liked { accent_h() } else { hsla(0., 0., 1., 0.75) })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let f = fav_file.clone();
                                 this.toggle_like_file(&f, cx)

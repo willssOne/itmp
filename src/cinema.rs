@@ -295,6 +295,8 @@ pub struct CinemaState {
     pub style: CinemaStyle,
     pub auto_vibe_name: String,
     pub show_hud: bool,
+    /// Multiplies beat shake (1.0 normal, small under Reduced Motion).
+    pub shake_scale: f32,
     built_key: String,
     built_style: CinemaStyle,
     built_len: usize,
@@ -424,6 +426,7 @@ impl Default for CinemaState {
             style: CinemaStyle::Whip90,
             auto_vibe_name: "Auto Director".into(),
             show_hud: true,
+            shake_scale: 1.0,
             built_key: String::new(),
             built_style: CinemaStyle::Whip90,
             built_len: 0,
@@ -807,6 +810,8 @@ impl CinemaState {
     /// Beat-synced camera hit: a sharp shove in a random direction (+ a little twist) that
     /// snaps back within ~0.15s, so it hits hard but the text is still readable between beats.
     fn kick_shake(&mut self, amp: f32) {
+        // Reduced Motion: keep a faint nudge so beats still register, without the jolt.
+        let amp = amp * self.shake_scale;
         let a = self.next_rand_f32() * 2.0 * PI;
         self.shake_x += a.cos() * amp;
         self.shake_y += a.sin() * amp * 0.8;
@@ -2664,7 +2669,7 @@ impl CinemaState {
         if let Some(gpu) = &self.gpu {
             gpu.short_label()
         } else if self.gpu_tried {
-            "No GPU (see `itmp gpu-info`)".into()
+            "No GPU (see `pear-music gpu-info`)".into()
         } else {
             "3D WGSL".into()
         }

@@ -518,7 +518,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         &mut app.hits.buttons,
         x,
         row.y,
-        " > itmp ",
+        " > Pear Music ",
         pill(&t, home, t.accent),
         ButtonAction::Home,
     ) + 2;
@@ -685,7 +685,7 @@ fn sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 f.render_widget(block, parts[1]);
                 app.art.queue(path, art);
             }
-            None => empty_state(f, &t, parts[1], block, "itmp", "No cover"),
+            None => empty_state(f, &t, parts[1], block, "Pear Music", "No cover"),
         }
     }
 }
@@ -2966,7 +2966,7 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
         let sync = if crate::sync::available() {
             "Word-level lyric sync: on"
         } else {
-            "Word-level lyric sync: off (run `itmp setup-sync`)"
+            "Word-level lyric sync: off (run `pear-music setup-sync`)"
         };
         let lines = vec![
             Line::from(Span::styled(
@@ -4018,7 +4018,7 @@ fn hyper_info_panel(f: &mut Frame, app: &mut App, body: Rect) {
             "Runs automatically before songs play (Settings → Auto Hyper-Analyze). y re-runs it.",
             fg(t.dim),
         )),
-        Line::from(Span::styled("Batch: itmp hyper-analyze all", fg(t.dim))),
+        Line::from(Span::styled("Batch: pear-music hyper-analyze all", fg(t.dim))),
     ];
     if let Some((_, note)) = app.cinema.hyper_now() {
         lines.push(Line::from(""));
@@ -5458,7 +5458,7 @@ fn help_popup(f: &mut Frame, app: &mut App) {
     app.hits.popup_rect = r;
     f.render_widget(Clear, r);
 
-    f.render_widget(overlay(&t, "itmp Shortcuts & Studio Guide".into(), t.accent), r);
+    f.render_widget(overlay(&t, "Pear Music Shortcuts & Studio Guide".into(), t.accent), r);
     button(
         f,
         &mut app.hits.buttons,

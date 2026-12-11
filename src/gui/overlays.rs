@@ -31,6 +31,8 @@ pub enum PopKind {
     Playlist(usize),
     /// Library sort order.
     Sort,
+    /// Toolbar "…": Cinema, Studio, Replay and other full-window experiences.
+    More,
 }
 
 #[derive(Clone)]
@@ -156,6 +158,7 @@ impl Player {
     /// Opens the right-click menu for a song.
     pub(super) fn open_ctx_menu(&mut self, file: String, pos: Point<Pixels>, cx: &mut Context<Self>) {
         self.popover = None;
+        clear_sole_hover();
         self.ctx_menu = Some(CtxMenu { pos, file, epoch: self.modal_epoch + self.view_epoch * 7 + 1 });
         self.modal_epoch += 1;
         cx.notify();
@@ -163,6 +166,7 @@ impl Player {
 
     pub(super) fn open_popover(&mut self, kind: PopKind, pos: Point<Pixels>, cx: &mut Context<Self>) {
         self.ctx_menu = None;
+        clear_sole_hover();
         self.modal_epoch += 1;
         self.popover = Some(Popover { pos, kind, epoch: self.modal_epoch });
         cx.notify();
@@ -305,7 +309,6 @@ impl Player {
                     .rounded(px(8.))
                     .cursor_pointer()
                     .when(on, |d| d.bg(accent_h().opacity(0.22)))
-                    .when(!on, |d| d.hover(|s| s.bg(hover())))
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.eng.palette_state.selected() != Some(ix) {
                             this.eng.palette_state.select(Some(ix));
@@ -465,7 +468,7 @@ impl Player {
         for (i, pl) in self.eng.lib.playlists.iter().enumerate() {
             let f = file.clone();
             let has = pl.tracks.iter().any(|t| t == &file);
-            list = list.child(
+            list = list.child(sole_hover(
                 div()
                     .id(("pick", i))
                     .flex()
@@ -475,7 +478,6 @@ impl Player {
                     .px(px(12.))
                     .rounded(px(8.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(hover()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.eng.add_file_to_playlist(i, &f);
                         this.eng.input_mode = InputMode::Normal;
@@ -485,10 +487,13 @@ impl Player {
                     .child(div().flex_1().truncate().child(SharedString::from(pl.name.clone())))
                     .child(div().text_size(px(11.5)).text_color(text3()).child(format!("{} songs", pl.tracks.len())))
                     .when(has, |d| d.child(icon("check").size(px(13.)).text_color(accent_h()))),
-            );
+                format!("pick{i}"),
+                hover(),
+                None,
+            ));
         }
         let f_new = file.clone();
-        list = list.child(
+        list = list.child(sole_hover(
             div()
                 .id("pick-new")
                 .flex()
@@ -498,11 +503,13 @@ impl Player {
                 .px(px(12.))
                 .rounded(px(8.))
                 .cursor_pointer()
-                .hover(|s| s.bg(hover()))
                 .on_click(cx.listener(move |this, _, _, cx| this.new_playlist(Some(f_new.clone()), cx)))
                 .child(icon("plus").size(px(15.)).text_color(text2()))
                 .child(div().text_color(text2()).child("New Playlist…")),
-        );
+            "pick-new",
+            hover(),
+            None,
+        ));
         let sheet = Self::sheet(420.)
             .child(
                 div()
@@ -531,7 +538,9 @@ impl Player {
         danger_item: bool,
     ) -> Stateful<Div> {
         let c = if danger_item { danger() } else { text() };
-        div()
+        let id: gpui::ElementId = id.into();
+        let key = SharedString::from(format!("menu:{id}"));
+        let el = div()
             .id(id)
             .flex()
             .items_center()
@@ -542,9 +551,9 @@ impl Player {
             .cursor_pointer()
             .text_size(px(13.))
             .text_color(c)
-            .hover(|s| s.bg(accent_h()).text_color(hsla(0., 0., 1., 1.)))
             .child(icon(glyph).size(px(14.)).text_color(if danger_item { danger() } else { text2() }))
-            .child(label.into())
+            .child(label.into());
+        sole_hover(el, key, accent_h(), Some(hsla(0., 0., 1., 1.)))
     }
 
     fn menu_sep() -> Div {
@@ -633,16 +642,39 @@ impl Player {
         m = m.child(Self::menu_sep());
         if !e.artist.trim().is_empty() {
             let artist = e.artist.clone();
-            m = m.child(item!("m-artist", "user", "Go to Artist", false, |this, _f, cx| {
-                this.eng.open_artist_profile(&artist, None);
+            m = m.child(item!("m-artist", "mic-artist", "Go to Artist", false, |this, _f, cx| {
+                this.goto_artist(&super::browse::split_artists(&artist).into_iter().find(|(_, l)| *l).map(|(a, _)| a).unwrap_or(artist.clone()), cx);
             }));
         }
         if !e.album.trim().is_empty() {
             let (artist, album) = (e.artist.clone(), e.album.clone());
-            m = m.child(item!("m-album", "disc", "Go to Album", false, |this, _f, cx| {
-                this.eng.open_album_by_name(&artist, &album);
+            m = m.child(item!("m-album", "album", "Go to Album", false, |this, _f, cx| {
+                this.goto_album(&artist, &album, cx);
             }));
         }
+        m = m.child(item!("m-reveal", "note", "Show in Songs", false, |this, f, cx| {
+            this.reveal_song(&f, cx);
+        }));
+        let share = format!("{} — {}", e.title, e.artist);
+        m = m.child(item!("m-copy", "copy", "Copy Song & Artist", false, |this, _f, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(share.clone()));
+            this.eng.set_notice("Copied to clipboard".to_string());
+        }));
+        let hidden = self.eng.lib.ui.hidden.contains(&file);
+        m = m.child(item!("m-hide", "eye-off", if hidden { "Include in Shuffle" } else { "Hide from Shuffle" }, false, |this, f, cx| {
+            let now_hidden = this.eng.edit(|lib| {
+                if let Some(i) = lib.ui.hidden.iter().position(|h| *h == f) {
+                    lib.ui.hidden.remove(i);
+                    false
+                } else {
+                    lib.ui.hidden.push(f.clone());
+                    true
+                }
+            });
+            let cur = this.eng.player.current_file.clone();
+            this.eng.rebuild_upcoming(cur.as_deref());
+            this.eng.set_notice(if now_hidden { "Won't play in shuffle or autoplay" } else { "Back in shuffle" }.to_string());
+        }));
         m = m.child(item!("m-lyr", "refresh", "Refresh Lyrics", false, |this, f, cx| {
             this.eng.refresh_lyrics_for(&f);
         }));
@@ -668,8 +700,52 @@ impl Player {
             PopKind::Playback => self.playback_options(cx).into_any_element(),
             PopKind::Playlist(i) => self.playlist_menu(i, cx).into_any_element(),
             PopKind::Sort => self.sort_menu(cx).into_any_element(),
+            PopKind::More => self.more_menu(cx).into_any_element(),
         };
         self.float_at(pos, "popover", pop_in(div().child(body), ("pop-in", epoch), 180)).into_any_element()
+    }
+
+    fn more_menu(&mut self, cx: &mut Context<Self>) -> Div {
+        let row = |id: &'static str, glyph: &'static str, label: &'static str, hint: &'static str| {
+            Self::menu_item(id, glyph, label, false).child(div().flex_1()).child(div().text_size(px(11.)).text_color(text3()).child(hint))
+        };
+        let playing = self.eng.player.current_file.is_some();
+        Self::menu_shell()
+            .w(px(250.))
+            .child(div().px(px(10.)).pt(px(4.)).pb(px(6.)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text3()).child("EXPERIENCES"))
+            .child(row("more-cinema", "film", "Cinema", "Ctrl ⇧ C").on_click(cx.listener(|this, _, _, cx| {
+                this.popover = None;
+                this.act(ButtonAction::OpenCinema, cx);
+            })))
+            .child(row("more-full", "expand", "Full Player", "Ctrl ⇧ F").when(!playing, |d| d.opacity(0.45)).on_click(cx.listener(|this, _, _, cx| {
+                this.popover = None;
+                this.open_full_player(true, cx);
+            })))
+            .child(row("more-studio", "wave", "EQ & Visualizer", "Ctrl E").on_click(cx.listener(|this, _, _, cx| {
+                this.popover = None;
+                this.act(ButtonAction::OpenVisualizer, cx);
+            })))
+            .child(row("more-stats", "chart", "Replay & Stats", "Ctrl I").on_click(cx.listener(|this, _, _, cx| {
+                this.popover = None;
+                this.act(ButtonAction::OpenStats, cx);
+            })))
+            .child(Self::menu_sep())
+            .child(row("more-dups", "copy", "Find Duplicates", "").on_click(cx.listener(|this, _, _, cx| {
+                this.popover = None;
+                this.open_page(super::browse::Page::Duplicates, cx);
+            })))
+            .child(row("more-queue", "queue", "Queue", "").on_click(cx.listener(|this, _, _, cx| {
+                this.popover = None;
+                this.set_panel(super::Panel::Queue, cx);
+            })))
+            .child(row("more-import", "inbox", "Import Music…", "").on_click(cx.listener(|this, _, _, cx| {
+                this.popover = None;
+                this.act(ButtonAction::Import, cx);
+            })))
+            .child(row("more-settings", "gear", "Settings", "").on_click(cx.listener(|this, _, _, cx| {
+                this.popover = None;
+                this.act(ButtonAction::Settings, cx);
+            })))
     }
 
     fn sort_menu(&mut self, cx: &mut Context<Self>) -> Div {

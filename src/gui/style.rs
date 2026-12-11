@@ -1,6 +1,6 @@
 //! Apple-style dark palette, fonts, icons and small reusable pieces.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use gpui::{div, hsla, prelude::*, px, rgb, svg, Div, Hsla, Rgba, SharedString, Stateful, Svg};
 
@@ -58,6 +58,34 @@ pub fn gold() -> Hsla {
 thread_local! {
     /// The accent follows the chosen theme (Apple Music pink-red by default).
     static ACCENT: Cell<u32> = const { Cell::new(0xfa2d48) };
+}
+
+thread_local! {
+    /// "Reduced Motion": entrances become quick fades, glides become instant.
+    static REDUCED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn set_reduced_motion(on: bool) {
+    REDUCED.with(|r| r.set(on));
+}
+
+pub fn reduced_motion() -> bool {
+    REDUCED.with(|r| r.get())
+}
+
+/// Animation length for `ms`, shortened under Reduced Motion.
+pub fn anim_ms(ms: u64) -> u64 {
+    if reduced_motion() { (ms / 3).clamp(1, 120) } else { ms }
+}
+
+/// Distance of a slide, zero under Reduced Motion.
+pub fn slide(px_: f32) -> f32 {
+    if reduced_motion() { 0. } else { px_ }
+}
+
+/// Speed of an exponential glide, near-instant under Reduced Motion.
+pub fn glide(speed: f32) -> f32 {
+    if reduced_motion() { speed.max(60.) } else { speed }
 }
 
 pub fn set_accent(rgb_hex: u32) {
@@ -119,7 +147,9 @@ impl gpui::AssetSource for Assets {
             "gear", "sliders", "filter", "film", "user", "disc", "more", "trash", "chevron-left",
             "chevron-right", "help", "mute", "moon", "loop", "sparkles", "command", "check",
             "link", "external", "refresh", "info", "gauge", "wave", "inbox", "play-next", "eye",
-            "zap", "minus", "grid", "mic", "palette",
+            "zap", "minus", "grid", "mic", "palette", "grip", "home", "clock-plus", "album",
+            "mic-artist", "more-h", "eye-off", "radio", "save", "chevron-up", "arrow-up-top", "mini", "share",
+            "copy", "headphones",
         );
         Ok(bytes.map(std::borrow::Cow::Borrowed))
     }
@@ -359,9 +389,27 @@ pub fn fmt_time(secs: f64) -> String {
     }
 }
 
+/// Overshooting ease: settles with a small, springy bounce.
+pub fn ease_out_back(t: f32) -> f32 {
+    let c1 = 1.1_f32;
+    let c3 = c1 + 1.;
+    let u = t - 1.;
+    1. + c3 * u * u * u + c1 * u * u
+}
+
+/// 0 → 1 → 0 bump over `secs` since `at` (heart pops, button presses).
+pub fn bump(at: Option<std::time::Instant>, secs: f32) -> f32 {
+    if reduced_motion() {
+        return 0.;
+    }
+    let Some(at) = at else { return 0. };
+    let t = at.elapsed().as_secs_f32() / secs;
+    if t >= 1. { 0. } else { (t * std::f32::consts::PI).sin() * (1. - t) }
+}
+
 /// Exponential smoothing factor for a frame of `dt` seconds (frame-rate independent).
 pub fn ease_k(dt: f32, speed: f32) -> f32 {
-    1. - (-dt * speed).exp()
+    1. - (-dt * glide(speed)).exp()
 }
 
 /// ratatui colour -> GPUI colour (the engine's themes and cover tints are ratatui colours).
@@ -412,4 +460,38 @@ pub fn xterm256(i: u8) -> u32 {
 
 pub fn hex(c: u32) -> Hsla {
     rgb(c).into()
+}
+
+thread_local! {
+    static SOLE_HOVER: RefCell<Option<SharedString>> = const { RefCell::new(None) };
+}
+
+/// Forgets the hovered menu item (call when a menu opens).
+pub fn clear_sole_hover() {
+    SOLE_HOVER.with(|h| *h.borrow_mut() = None);
+}
+
+/// Hover highlight that only one item can have at a time. GPUI's own `.hover()` tests
+/// bounds inclusively and per element, so two touching items could both light up.
+pub fn sole_hover(el: Stateful<Div>, key: impl Into<SharedString>, bg: Hsla, fg: Option<Hsla>) -> Stateful<Div> {
+    let key: SharedString = key.into();
+    let on = SOLE_HOVER.with(|h| h.borrow().as_ref() == Some(&key));
+    el.when(on, |d| d.bg(bg).when_some(fg, |d, c| d.text_color(c))).on_hover(move |hovered, window, _| {
+        let changed = SOLE_HOVER.with(|h| {
+            let mut h = h.borrow_mut();
+            if *hovered {
+                if h.as_ref() != Some(&key) {
+                    *h = Some(key.clone());
+                    return true;
+                }
+            } else if h.as_ref() == Some(&key) {
+                *h = None;
+                return true;
+            }
+            false
+        });
+        if changed {
+            window.refresh();
+        }
+    })
 }
