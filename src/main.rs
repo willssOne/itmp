@@ -629,6 +629,9 @@ struct App {
     /// (file, lyrics fingerprint) we last tried loading a cached Hyper plan for
     hyper_checked: Option<(String, u64)>,
     show_hyper_info: bool,
+    /// Last import's input, and a Spotify link Spotify refused to show us (GUI explains why).
+    last_import_input: String,
+    import_failure: Option<(String, String)>,
     /// Songs already checked/analyzed this session by the background Hyper worker
     hyper_done: std::collections::HashSet<String>,
     hyper_sweep: Vec<String>,
@@ -812,6 +815,8 @@ impl App {
             hyper_running: None,
             hyper_checked: None,
             show_hyper_info: false,
+            last_import_input: String::new(),
+            import_failure: None,
             hyper_done: std::collections::HashSet::new(),
             hyper_sweep: Vec::new(),
             hyper_sweep_built: false,
@@ -3666,6 +3671,10 @@ impl App {
                 }
                 WorkerMsg::ImportDone(Err(e)) => {
                     self.busy = false;
+                    let input = self.last_import_input.clone();
+                    if input.contains("open.spotify.com/") || input.starts_with("spotify:") {
+                        self.import_failure = Some((input, e.clone()));
+                    }
                     self.set_notice(format!("Import failed: {e}"));
                 }
                 WorkerMsg::LyricsAligned(fname, lines) => {
@@ -4521,6 +4530,8 @@ impl App {
         }
         self.busy = true;
         self.input_mode = InputMode::Normal;
+        self.last_import_input = input.clone();
+        self.import_failure = None;
         let dir = self.dir.clone();
         let max_bytes = self.max_bytes;
         let tx = self.tx.clone();

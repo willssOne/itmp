@@ -196,6 +196,10 @@ impl Player {
             }
             _ => {}
         }
+        if self.eng.import_failure.is_some() {
+            layer = layer.child(self.render_import_help(cx));
+            any = true;
+        }
         if self.eng.show_help {
             layer = layer.child(self.render_help(cx));
             any = true;
@@ -460,6 +464,126 @@ impl Player {
             .size_full()
             .child(self.scrim("prompt-scrim", cx, |p, cx| p.close_modal(cx)))
             .child(self.centered(pop_in(sheet, ("prompt-in", self.modal_epoch), 240), "prompt-sheet"))
+    }
+
+    /// Spotify refused a playlist: say why in plain words and offer the ways that work.
+    fn render_import_help(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (url, err) = self.eng.import_failure.clone().unwrap_or_default();
+        let private = err.contains("private or doesn't exist");
+        let premium = err.to_lowercase().contains("premium");
+        let step = |n: &'static str, title: &'static str, body: &'static str| {
+            div()
+                .flex()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .size(px(22.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(accent_h().opacity(0.2))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(accent_h())
+                        .child(n),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_size(px(12.)).text_color(text2()).child(body)),
+                )
+        };
+        let (u1, u2) = (url.clone(), url.clone());
+        let sheet = Self::sheet(520.)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .p(px(20.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(icon("playlist").size(px(20.)).text_color(accent_h()))
+                            .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD).child(if private {
+                                "Spotify won't share this playlist"
+                            } else {
+                                "Couldn't import from Spotify"
+                            })),
+                    )
+                    .child(div().text_size(px(12.5)).text_color(text2()).child(SharedString::from(if private {
+                        format!(
+                            "Spotify shows this playlist as \"Page not found\" to anyone but you, so it's private (or deleted).{}",
+                            if premium {
+                                " Your Spotify login can't read it either: since 2025 Spotify only lets apps use its Web API when the developer account has Premium."
+                            } else {
+                                ""
+                            }
+                        )
+                    } else {
+                        err.clone()
+                    })))
+                    .child(step("1", "Make it public, then Try Again", "In Spotify: open the playlist, click the three dots, then Make public. Pear Music can then read every song."))
+                    .child(step("2", "Or import an Exportify CSV", "Exportify signs in with your Spotify account (it works for private playlists) and saves a .csv. Choose that file here."))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .pt(px(4.))
+                            .child(pill_button("imp-retry", "refresh", "Try Again", true).h(px(30.)).on_click(cx.listener(move |this, _, _, cx| {
+                                this.eng.import_failure = None;
+                                this.eng.start_smart_import(u1.clone());
+                                cx.notify();
+                            })))
+                            .child(soft_button("imp-open", Some("external"), "Open in Spotify").h(px(30.)).on_click(move |_, _, _| {
+                                crate::spotify::open_url_in_browser(&u2);
+                            }))
+                            .child(soft_button("imp-exportify", Some("external"), "Open Exportify").h(px(30.)).on_click(|_, _, _| {
+                                crate::spotify::open_url_in_browser("https://exportify.app/");
+                            }))
+                            .child(soft_button("imp-csv", Some("inbox"), "Choose CSV…").h(px(30.)).on_click(cx.listener(|_this, _, _, cx| {
+                                let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+                                cx.spawn(async move |this, cx| {
+                                    if let Ok(Ok(Some(paths))) = rx.await {
+                                        if let Some(p) = paths.first() {
+                                            let p = p.display().to_string();
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.eng.import_failure = None;
+                                                this.eng.start_smart_import(p);
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                })
+                                .detach();
+                            })))
+                            .child(div().flex_1())
+                            .child(soft_button("imp-close", None, "Close").h(px(30.)).on_click(cx.listener(|this, _, _, cx| {
+                                this.eng.import_failure = None;
+                                cx.notify();
+                            }))),
+                    ),
+            );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(self.scrim("imp-scrim", cx, |p, cx| {
+                p.eng.import_failure = None;
+                cx.notify();
+            }))
+            .child(self.centered(pop_in(sheet, ("imp-in", self.modal_epoch), 260), "imp-sheet"))
     }
 
     fn render_playlist_picker(&mut self, file: String, cx: &mut Context<Self>) -> impl IntoElement {
