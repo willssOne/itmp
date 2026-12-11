@@ -1,6 +1,6 @@
 //! Everything that floats above the window: the command palette, prompts (import, new
 //! playlist, logins), the playlist picker, song context menus, the playback options popover,
-//! downloads, help, Genius explanations and the Hyper-Analyze sheet.
+//! downloads, help and Genius explanations.
 
 use gpui::{
     anchored, deferred, div, hsla, img, prelude::*, Focusable as _, px, AnyElement, Context, Div, MouseButton,
@@ -84,8 +84,6 @@ pub fn palette_items(p: &Player) -> Vec<PaletteItem> {
     all.push(PaletteItem { cat: "PLAY", label: "Pitch: down".into(), act: PaletteAct::Engine(ButtonAction::Pitch(false)) });
     all.push(PaletteItem { cat: "PLAY", label: "Link speed & pitch: toggle".into(), act: PaletteAct::Engine(ButtonAction::ToggleTuneLink) });
     all.push(PaletteItem { cat: "PLAY", label: "Reset speed & pitch".into(), act: PaletteAct::Engine(ButtonAction::ResetTune) });
-    all.push(PaletteItem { cat: "CINE", label: "Hyper-Analyze this song".into(), act: PaletteAct::Engine(ButtonAction::HyperAnalyze) });
-    all.push(PaletteItem { cat: "CINE", label: "What Hyper-Analyze does / found".into(), act: PaletteAct::Engine(ButtonAction::ToggleHyperInfo) });
 
     // App entries are filtered here; the engine's own catalogue (vibes, DSP, QoL, stats,
     // scrobbling, views, themes, effects, EQ) is already filtered by `input_buf`.
@@ -206,10 +204,6 @@ impl Player {
         }
         if self.eng.genius_popup.is_some() {
             layer = layer.child(self.render_genius(cx));
-            any = true;
-        }
-        if self.eng.show_hyper_info {
-            layer = layer.child(self.render_hyper_info(cx));
             any = true;
         }
         if self.ctx_menu.is_some() {
@@ -1348,97 +1342,4 @@ impl Player {
             .child(self.centered(pop_in(sheet, ("genius-in", self.modal_epoch), 240), "genius-sheet"))
     }
 
-    // ----- Hyper-Analyze ------------------------------------------------------
-
-    fn render_hyper_info(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let steps: [(&str, &str); 12] = [
-            ("Listens", "decodes the track: loudness, bass & every drum hit"),
-            ("Beat grid", "finds the tempo and downbeats; the camera pulses on real beats"),
-            ("Structure", "repeated lyrics = chorus; energy finds intro, build, drop, bridge"),
-            ("Directs", "calm parts get slow moves; drops and choruses get turns, flashes and echo words"),
-            ("Punches", "the word on the hardest hit gets the impact"),
-            ("Repeats", "every chorus replays its own choreography"),
-            ("Flow", "reads each line's delivery: chopper, fast, melodic, chant, triplets"),
-            ("Words", "rhymes glow gold, held notes shimmer, the hook becomes the echo"),
-            ("Timing", "moves start on a beat; shake and snap scale with the section"),
-            ("Breaks", "instrumental gaps: the camera orbits and hits every beat"),
-            ("Look", "picks the song's own palette, grade and camera feel"),
-            ("Models", "builds 3D models for objects the lyrics name"),
-        ];
-        let mut list = div().flex().flex_col().gap(px(5.));
-        for (i, (k, d)) in steps.iter().enumerate() {
-            list = list.child(
-                div()
-                    .flex()
-                    .gap(px(10.))
-                    .child(div().w(px(18.)).flex_none().text_size(px(11.)).text_color(text3()).child(format!("{}", i + 1)))
-                    .child(div().w(px(78.)).flex_none().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(gold()).child(*k))
-                    .child(div().flex_1().text_size(px(12.5)).text_color(text2()).child(*d)),
-            );
-        }
-        let mut found = div().flex().flex_col().gap(px(4.));
-        if let Some((_, note)) = self.eng.cinema.hyper_now() {
-            found = found.child(div().text_size(px(12.5)).child(SharedString::from(format!("Right now: {note}"))));
-        }
-        if let Some(plan) = &self.eng.cinema.hyper {
-            found = found.child(div().pt(px(6.)).text_size(px(12.)).font_weight(gpui::FontWeight::BOLD).text_color(accent_h()).child("What it found in this song"));
-            for s in &plan.summary {
-                found = found.child(div().text_size(px(12.5)).text_color(hsla(0., 0., 1., 0.85)).child(SharedString::from(format!("• {s}"))));
-            }
-        } else if self.eng.hyper_running.is_some() {
-            found = found.child(div().text_size(px(12.5)).text_color(accent_h()).child("Analyzing this song right now…"));
-        } else {
-            found = found.child(div().text_size(px(12.5)).text_color(accent_h()).child(if self.eng.lib.hyper_auto_off {
-                "Not analyzed yet. Turn on Auto Hyper-Analyze in Settings, or run it now."
-            } else {
-                "Analyzing in the background; it kicks in within a second or two."
-            }));
-        }
-        let sheet = Self::sheet(620.)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(22.))
-                    .pt(px(16.))
-                    .pb(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(icon("zap").size(px(16.)).text_color(gold()))
-                            .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD).child("Hyper-Analyze")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.))
-                            .child(soft_button("hyper-run", Some("zap"), "Analyze now").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::HyperAnalyze, cx))))
-                            .child(icon_button("hyper-close", "x", 13., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleHyperInfo, cx)))),
-                    ),
-            )
-            .child(
-                div()
-                    .id("hyper-scroll")
-                    .max_h(px(500.))
-                    .overflow_y_scroll()
-                    .px(px(22.))
-                    .pb(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(div().text_size(px(12.5)).text_color(text2()).child("A deep pass over the whole song that plans the Cinema edit like a music-video editor would, instead of guessing line by line."))
-                    .child(list)
-                    .child(found),
-            );
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .child(self.scrim("hyper-scrim", cx, |p, _| p.eng.show_hyper_info = false))
-            .child(self.centered(pop_in(sheet, ("hyper-in", self.modal_epoch), 240), "hyper-sheet"))
-    }
 }

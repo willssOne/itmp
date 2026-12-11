@@ -97,13 +97,6 @@ impl Player {
         let sync_ok = crate::sync::available();
         let s51_ok = crate::surround::available();
         let s51_gpu = crate::surround::gpu_upgrade_available();
-        let hyper_detail = if lib.hyper_auto_off {
-            "Off: run it per song from the command palette".to_string()
-        } else if let Some(f) = &self.eng.hyper_running {
-            format!("Analyzing {}", f.rsplit(['/', '\\']).next().unwrap_or(f))
-        } else {
-            format!("{} song plans ready · plans Cinema's camera from the music", self.eng.hyper_stats.0)
-        };
         let audio = group_card()
             .child(
                 group_row(
@@ -122,7 +115,6 @@ impl Player {
                     group_row("Censor sound", None).child(chip("censor-style", lib.censor_style.label(), true).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::CensorStyle, cx)))),
                 )
             })
-            .child(row_switch("hyper", "Auto Hyper-Analyze", Some(hyper_detail), !lib.hyper_auto_off).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleHyperAuto, cx))))
             .child(
                 group_row(
                     "AI 5.1 Surround",
@@ -405,10 +397,6 @@ impl Player {
             viz = viz.child(chip(("vizm", i), m.label(), m == lib.viz_mode).on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::VizMode(m), cx))));
         }
 
-        let mut cine = div().flex().flex_wrap().gap(px(8.)).p(px(14.));
-        for (i, s) in crate::cinema::CinemaStyle::ALL.into_iter().enumerate() {
-            cine = cine.child(chip(("cines", i), s.label(), s == lib.cinema_style).on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::CinemaStyle(s), cx))));
-        }
 
         let mut fx = group_card();
         for (i, id) in EffectId::ALL.into_iter().enumerate() {
@@ -424,13 +412,6 @@ impl Player {
         }
 
         let ui = self.eng.lib.ui.clone();
-        let mut quality = div().flex().flex_wrap().gap(px(8.)).p(px(14.));
-        for (i, (q, label)) in [(1u8, "Standard · fastest"), (0, "High"), (2, "Ultra · sharpest, most GPU")].into_iter().enumerate() {
-            quality = quality.child(chip(("cineq", i), label, ui.cinema_quality == q).on_click(cx.listener(move |this, _, _, cx| {
-                this.eng.edit(|lib| lib.ui.cinema_quality = q);
-                cx.notify();
-            })));
-        }
         let motion = group_card()
             .child(
                 row_switch("reduced", "Reduce Motion", Some("Turns off slides, bounces, drifting backgrounds and Cinema shake; things fade instead".into()), ui.reduced_motion)
@@ -458,26 +439,7 @@ impl Player {
             .child(section(
                 "Cinema",
                 group_card()
-                    .child({
-                        let classic = ui.cinema_classic;
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .px(px(14.))
-                            .pt(px(14.))
-                            .child(chip("look-edit", "Edit · cover footage, clean type", !classic).on_click(cx.listener(|this, _, _, cx| {
-                                this.eng.edit(|lib| lib.ui.cinema_classic = false);
-                                cx.notify();
-                            })))
-                            .child(chip("look-3d", "3D Director", classic).on_click(cx.listener(|this, _, _, cx| {
-                                this.eng.edit(|lib| lib.ui.cinema_classic = true);
-                                cx.notify();
-                            })))
-                    })
-                    .child(cine)
-                    .child(row_switch("cine-hud", "Show HUD", Some("Song info and timing overlay in Cinema".into()), self.eng.cinema.show_hud).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCinemaHud, cx))))
-                    .child(div().px(px(14.)).pt(px(10.)).text_size(px(12.)).text_color(text2()).child("Background quality — higher is smoother but costs more GPU time"))
-                    .child(quality),
+                    .child(row_switch("cine-hud", "Show HUD", Some("Song info and timing overlay in Cinema".into()), self.eng.cinema.show_hud).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCinemaHud, cx)))),
             ))
             .child(section("Effects", fx))
     }

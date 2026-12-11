@@ -30,8 +30,6 @@ pub struct Effects {
     pub mono_studio: bool,
     /// Show the live mini-visualizer strip above synced lyrics.
     pub mini_viz: bool,
-    /// Show mood-matched edit photography behind Cinema kinetic lyrics.
-    pub edit_backdrops: bool,
     /// Render a live song-wide audio loudness waveform skyline inside the seek bar.
     pub waveform_bar: bool,
     /// Show auto-detected tempo (BPM) with live beat pulse in the player bar.
@@ -54,7 +52,6 @@ impl Default for Effects {
             vinyl_spin: false,
             mono_studio: false,
             mini_viz: true,
-            edit_backdrops: true,
             waveform_bar: false,
             live_bpm: true,
             rainbow_spectrum: false,
@@ -75,14 +72,13 @@ pub enum EffectId {
     VinylSpin,
     MonoStudio,
     MiniViz,
-    EditBackdrops,
     WaveformBar,
     LiveBpm,
     RainbowSpectrum,
 }
 
 impl EffectId {
-    pub const ALL: [EffectId; 15] = [
+    pub const ALL: [EffectId; 14] = [
         EffectId::AdlibFx,
         EffectId::AdlibFloat,
         EffectId::LyricGlow,
@@ -94,7 +90,6 @@ impl EffectId {
         EffectId::VinylSpin,
         EffectId::MonoStudio,
         EffectId::MiniViz,
-        EffectId::EditBackdrops,
         EffectId::WaveformBar,
         EffectId::LiveBpm,
         EffectId::RainbowSpectrum,
@@ -113,7 +108,6 @@ impl EffectId {
             EffectId::VinylSpin => "Vinyl Spin",
             EffectId::MonoStudio => "Monochrome Console",
             EffectId::MiniViz => "Mini Visualizer",
-            EffectId::EditBackdrops => "Cinema Edit Backdrops",
             EffectId::WaveformBar => "Waveform Seekbar",
             EffectId::LiveBpm => "Live BPM Pulse",
             EffectId::RainbowSpectrum => "Prism Spectrum",
@@ -133,7 +127,6 @@ impl EffectId {
             EffectId::VinylSpin => "Speed-synced spinning turntable indicator while playing",
             EffectId::MonoStudio => "High-contrast obsidian, silver & crisp white mastering look",
             EffectId::MiniViz => "Show the live spectrum visualizer strip above synced lyrics",
-            EffectId::EditBackdrops => "Mood & lyric-matched photography backdrops in Cinema mode (K)",
             EffectId::WaveformBar => "Render a song-wide loudness waveform skyline on the seek bar so drops pop",
             EffectId::LiveBpm => "Auto-detect track BPM (speed-adjusted) with a pulsing tempo badge",
             EffectId::RainbowSpectrum => "Optional rotating rainbow spectrum on the visualizer",
@@ -174,7 +167,6 @@ impl Effects {
             EffectId::VinylSpin => self.vinyl_spin,
             EffectId::MonoStudio => self.mono_studio,
             EffectId::MiniViz => self.mini_viz,
-            EffectId::EditBackdrops => self.edit_backdrops,
             EffectId::WaveformBar => self.waveform_bar,
             EffectId::LiveBpm => self.live_bpm,
             EffectId::RainbowSpectrum => self.rainbow_spectrum,
@@ -194,7 +186,6 @@ impl Effects {
             EffectId::VinylSpin => &mut self.vinyl_spin,
             EffectId::MonoStudio => &mut self.mono_studio,
             EffectId::MiniViz => &mut self.mini_viz,
-            EffectId::EditBackdrops => &mut self.edit_backdrops,
             EffectId::WaveformBar => &mut self.waveform_bar,
             EffectId::LiveBpm => &mut self.live_bpm,
             EffectId::RainbowSpectrum => &mut self.rainbow_spectrum,
@@ -218,7 +209,6 @@ impl Effects {
                     vinyl_spin: false,
                     mono_studio: false,
                     mini_viz: false,
-                    edit_backdrops: false,
                     waveform_bar: false,
                     live_bpm: false,
                     rainbow_spectrum: false,
@@ -237,7 +227,6 @@ impl Effects {
                     vinyl_spin: false,
                     mono_studio: false,
                     mini_viz: true,
-                    edit_backdrops: true,
                     waveform_bar: false,
                     live_bpm: true,
                     rainbow_spectrum: false,
@@ -256,7 +245,6 @@ impl Effects {
                     vinyl_spin: true,
                     mono_studio: false,
                     mini_viz: true,
-                    edit_backdrops: true,
                     waveform_bar: false,
                     live_bpm: true,
                     rainbow_spectrum: false,
@@ -275,7 +263,6 @@ impl Effects {
                     vinyl_spin: true,
                     mono_studio: true,
                     mini_viz: true,
-                    edit_backdrops: true,
                     waveform_bar: false,
                     live_bpm: true,
                     rainbow_spectrum: false,

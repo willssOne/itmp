@@ -90,8 +90,6 @@ actions!(
         SelectUp,
         SelectDown,
         ExplainLyric,
-        CinemaCamera,
-        CinemaBackdrops,
         CinemaHud
     ]
 );
@@ -235,7 +233,6 @@ pub struct Player {
     popover: Option<overlays::Popover>,
     /// Song to add to the playlist being created from a song's menu.
     popover_pending_file: Option<String>,
-    cinema: cinema::Surface,
     edit: edit::EditFx,
     /// Lyric lines with a Genius annotation: (lyrics file, annotations loaded, per line).
     genius_marks: Option<(String, bool, Vec<bool>)>,
@@ -403,7 +400,6 @@ impl Player {
             ctx_menu: None,
             popover: None,
             popover_pending_file: None,
-            cinema: cinema::Surface::new(),
             edit: edit::EditFx::new(),
             genius_marks: None,
             genius_requested: Default::default(),
@@ -638,8 +634,6 @@ impl Player {
             self.eng.genius_popup = None;
         } else if self.eng.show_downloads_menu {
             self.eng.show_downloads_menu = false;
-        } else if self.eng.show_hyper_info {
-            self.eng.show_hyper_info = false;
         } else if !matches!(self.eng.input_mode, InputMode::Normal | InputMode::SearchResults | InputMode::Search) {
             self.close_modal(cx);
         } else if self.full_player {
@@ -847,9 +841,6 @@ impl Player {
             self.row_picked = false;
             self.list.reset();
             self.ctx_menu = None;
-            if !matches!(self.eng.view, View::Cinema) {
-                self.cinema.reset();
-            }
         }
         let panel = self.panel();
         if panel != self.last_panel {
@@ -1100,16 +1091,6 @@ impl Render for Player {
                 }
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &CinemaCamera, _, cx| {
-                if matches!(this.eng.view, View::Cinema) {
-                    this.act(ButtonAction::CycleCinemaStyle, cx)
-                }
-            }))
-            .on_action(cx.listener(|this, _: &CinemaBackdrops, _, cx| {
-                if matches!(this.eng.view, View::Cinema) {
-                    this.act(ButtonAction::ToggleEditBackdrops, cx)
-                }
-            }))
             .on_action(cx.listener(|this, _: &CinemaHud, _, cx| {
                 if matches!(this.eng.view, View::Cinema) {
                     this.act(ButtonAction::ToggleCinemaHud, cx)
@@ -1324,8 +1305,6 @@ pub fn run(env_max_mb: Option<u64>) {
             KeyBinding::new("up", SelectUp, keys),
             KeyBinding::new("down", SelectDown, keys),
             KeyBinding::new("shift-/", ExplainLyric, keys),
-            KeyBinding::new("c", CinemaCamera, keys),
-            KeyBinding::new("i", CinemaBackdrops, keys),
             KeyBinding::new("h", CinemaHud, keys),
             KeyBinding::new(&k("q"), Quit, None),
         ]);

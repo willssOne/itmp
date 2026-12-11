@@ -1,6 +1,6 @@
 # Pear Music
 
-A fast music player written in Rust, with word-by-word synced lyrics, album art, Spotify import, an EQ and visualizer, and a 3D lyric "Cinema" mode.
+A fast music player written in Rust, with word-by-word synced lyrics, album art, Spotify import, an EQ and visualizer, and a lyric-video "Cinema" mode.
 
 `pear-music` opens a GPU-rendered desktop window built with [GPUI](https://gpui.rs) (Zed's UI framework). If you'd rather stay in the terminal, the same player also runs as a full terminal UI with `pear-music --tui`.
 
@@ -18,7 +18,7 @@ A fast music player written in Rust, with word-by-word synced lyrics, album art,
   - Parenthesized adlibs `( ... )` animate on their own timeline alongside the main vocals.
   - Per-track sync nudge (`[` / `]` / `\`), saved automatically.
   - Genius annotations: ask what a lyric means with `?`.
-- **Cinema mode**: a 3D, audio-reactive lyric video for whatever's playing, with an auto-director camera, 3D props, moods, particles and bass-driven camera shake. `pear-music hyper-analyze` pre-analyzes songs for lyric-driven scenes.
+- **Cinema mode**: a lyric edit for whatever's playing: the song's cover as footage (blurred plate, slow Ken Burns, graded with its colour), words popping in on time and beat-driven zoom punches.
 - **Spotify, YouTube Music & SoundCloud**: search and download songs, open Spotify artist profiles and top tracks, like artists, and import Spotify playlists/albums, CSV/JSON exports or local folders. Optional OAuth PKCE login.
 - **10-band EQ & visualizer**: 10 octave bands (`31 Hz` to `16 kHz`, `-12` to `+12 dB`) applied live in `mpv`, 9 presets, and a 60 fps audio-reactive visualizer (Bars, Mirror, Wave, Pulse).
 - **Speed & pitch**: `0.50x` to `2.00x`, up to an octave either way. Linked by default like a record player, or unlinked to change them separately. Lyrics stay in sync. Needs mpv 0.40 or newer.
@@ -114,7 +114,6 @@ pear-music listenbrainz status|logout      # Check or disconnect ListenBrainz
 pear-music list                            # List cached tracks, lyrics, covers & playlists
 pear-music stats [today|7d|30d|all]        # Listening minutes, top artists, tracks & history
 pear-music prune                           # Prune cache to <= ITMP_CACHE_MB
-pear-music hyper-analyze <song | all>      # Pre-analyze songs for Cinema
 ```
 
 Maintenance and optional extras:

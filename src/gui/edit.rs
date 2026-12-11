@@ -396,10 +396,6 @@ impl Player {
             .opacity(if hud { 1. } else { 0. })
             .hover(|s| s.opacity(1.))
             .child(soft_button("edit-exit", Some("chevron-left"), "Exit").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::Home, cx))))
-            .child(chip("edit-look", "Look: Edit", true).on_click(cx.listener(|this, _, _, cx| {
-                this.eng.edit(|lib| lib.ui.cinema_classic = true);
-                cx.notify();
-            })))
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(hsla(0., 0., 1., 0.7)).child(SharedString::from(title)))
             .child(icon_button("edit-hud", "eye", 14., hsla(0., 0., 1., 0.7)).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCinemaHud, cx))));
 

@@ -3,21 +3,16 @@ mod artist;
 mod cache;
 mod censor;
 mod cinema;
-mod cinema_gpu;
 mod downloader;
 mod dsp;
 mod effects;
 mod eq;
 mod genius;
 mod gui;
-mod hyper;
 mod lyrics;
 mod metacache;
-mod modelgen;
-mod mood;
 mod names;
 mod player;
-mod props3d;
 mod qol;
 mod repair;
 mod scrobble;
@@ -275,10 +270,6 @@ enum WorkerMsg {
     SurroundDone(String, Result<surround::EncodeInfo, String>),
     SurroundSetupDone(Result<(), String>),
     SpectrumReady(String, Option<visualizer::AudioSpectrum>),
-    /// (file, result, started by hand?)
-    HyperDone(String, Result<hyper::HyperPlan, String>, bool),
-    MoodBackdropReady(mood::Mood, usize, mood::BackdropImage),
-    CoverBackdropReady(String, mood::BackdropImage),
     SpotifyLoginDone(Result<SpotifySession, String>),
     SpotifyCollectionsDone(Result<Vec<SpotifyCollection>, String>),
     SpotifyTracksDone(Result<(SpotifyCollection, Vec<SpotifyTrackSpec>), String>),
@@ -409,13 +400,7 @@ enum ButtonAction {
     ResetTune,
     OpenVisualizer,
     OpenCinema,
-    CinemaStyle(cinema::CinemaStyle),
-    CycleCinemaStyle,
     ToggleCinemaHud,
-    HyperAnalyze,
-    ToggleHyperInfo,
-    ToggleHyperAuto,
-    ToggleEditBackdrops,
     VizMode(visualizer::VizMode),
     CycleVizMode,
     ToggleEq,
@@ -624,20 +609,9 @@ struct App {
     show_downloads_menu: bool,
     meta_cache: metacache::MetaCache,
     genius_popup: Option<GeniusPopup>,
-    /// Song currently being Hyper-Analyzed (runs in the background)
-    hyper_running: Option<String>,
-    /// (file, lyrics fingerprint) we last tried loading a cached Hyper plan for
-    hyper_checked: Option<(String, u64)>,
-    show_hyper_info: bool,
     /// Last import's input, and a Spotify link Spotify refused to show us (GUI explains why).
     last_import_input: String,
     import_failure: Option<(String, String)>,
-    /// Songs already checked/analyzed this session by the background Hyper worker
-    hyper_done: std::collections::HashSet<String>,
-    hyper_sweep: Vec<String>,
-    hyper_sweep_built: bool,
-    /// (songs with a plan, songs with lyrics) for the Settings readout
-    hyper_stats: (usize, usize),
     viz: visualizer::VisualizerState,
     cinema: cinema::CinemaState,
     eq_band: usize,
@@ -812,15 +786,8 @@ impl App {
             show_downloads_menu: false,
             meta_cache,
             genius_popup: None,
-            hyper_running: None,
-            hyper_checked: None,
-            show_hyper_info: false,
             last_import_input: String::new(),
             import_failure: None,
-            hyper_done: std::collections::HashSet::new(),
-            hyper_sweep: Vec::new(),
-            hyper_sweep_built: false,
-            hyper_stats: (0, 0),
             viz: visualizer::VisualizerState::default(),
             cinema: cinema::CinemaState::default(),
             eq_band: 0,
@@ -855,7 +822,6 @@ impl App {
         app.player.set_tune(app.lib.tune);
         app.lib.eq = app.lib.eq.sanitized();
         app.player.set_eq_and_dsp(app.lib.eq, app.lib.dsp);
-        app.cinema.style = app.lib.cinema_style;
         app.refresh_effective_theme();
         app.index_saved();
         app.rebuild_track_list();
@@ -1826,16 +1792,6 @@ impl App {
         // Lyrics first, so the filter is in place before the first sample plays.
         self.refresh_lyrics_for(fname);
         self.refresh_cover_accent(Some(fname));
-        self.cinema.cover_backdrop = None;
-        if let Some(cover_path) = self.cover_path_for(fname) {
-            let tx = self.tx.clone();
-            let track_name = fname.to_string();
-            thread::spawn(move || {
-                if let Some(bg) = mood::BackdropImage::load_from_path(&cover_path) {
-                    let _ = tx.send(WorkerMsg::CoverBackdropReady(track_name, bg));
-                }
-            });
-        }
         if self.viz.spectrum_file.as_deref() != Some(fname) {
             self.viz.spectrum = None;
             self.viz.spectrum_file = Some(fname.to_string());
@@ -3083,13 +3039,6 @@ impl App {
                 ButtonAction::VizMode(mode),
             ));
         }
-        for style in cinema::CinemaStyle::ALL {
-            all.push((
-                "CINE".into(),
-                format!("Cinema Camera: {}", style.label()),
-                ButtonAction::CinemaStyle(style),
-            ));
-        }
 
         // 5. Color Themes
         for preset in theme::ThemePreset::ALL {
@@ -3174,81 +3123,6 @@ impl App {
             self.focus = Focus::Main;
             self.input_mode = InputMode::Normal;
         }
-    }
-
-    fn start_hyper_analyze(&mut self) {
-        if self.hyper_running.is_some() {
-            self.set_notice("Hyper-Analyze is already running…");
-            return;
-        }
-        let Some(fname) = self.lrc_file.clone().or_else(|| self.player.current_file.clone()) else {
-            self.set_notice("Play a song first, then Hyper-Analyze it");
-            return;
-        };
-        if self.lrc_lines.is_empty() {
-            self.set_notice("Hyper-Analyze needs synced lyrics for this song");
-            return;
-        }
-        self.set_notice("Re-running Hyper-Analyze on this song…");
-        self.spawn_hyper(fname, true);
-    }
-
-    /// Analyze one song in the background (raw lyrics from disk, plan saved next to it).
-    fn spawn_hyper(&mut self, fname: String, manual: bool) {
-        let dir = self.dir.clone();
-        let tx = self.tx.clone();
-        self.hyper_running = Some(fname.clone());
-        thread::spawn(move || {
-            let lines = load_lrc(&dir, &fname, None);
-            let res = if lines.is_empty() {
-                Err("no synced lyrics".to_string())
-            } else if let (false, Some(plan)) = (manual, hyper::load(&dir, &fname, &lines)) {
-                Ok(plan)
-            } else {
-                hyper::analyze(&dir.join(&fname), &lines).inspect(|plan| {
-                    let _ = hyper::save(&dir, &fname, plan, &lines);
-                })
-            };
-            let _ = tx.send(WorkerMsg::HyperDone(fname, res, manual));
-        });
-    }
-
-    /// Auto Hyper-Analyze: keeps one background job going — the song playing now first,
-    /// then the queue, then the rest of the library — so plans are ready before songs play.
-    fn pump_hyper(&mut self) {
-        if self.lib.hyper_auto_off || self.hyper_running.is_some() {
-            return;
-        }
-        if !self.hyper_sweep_built {
-            self.hyper_sweep_built = true;
-            let mut all: Vec<String> = self.lib.entries.keys().cloned().collect();
-            all.sort();
-            all.reverse();
-            self.hyper_stats.1 = all.len();
-            self.hyper_sweep = all;
-        }
-        let mut cands: Vec<String> = Vec::new();
-        if let Some(c) = self.lrc_file.clone().or_else(|| self.player.current_file.clone()) {
-            cands.push(c);
-        }
-        cands.extend(self.queue.iter().take(6).cloned());
-        let next = cands.into_iter().find(|f| !self.hyper_done.contains(f)).or_else(|| loop {
-            match self.hyper_sweep.pop() {
-                Some(f) if self.hyper_done.contains(&f) => continue,
-                other => break other,
-            }
-        });
-        if let Some(f) = next {
-            self.hyper_done.insert(f.clone());
-            self.spawn_hyper(f, false);
-        }
-    }
-
-    fn set_cinema_style(&mut self, style: cinema::CinemaStyle) {
-        self.cinema.style = style;
-        self.cinema.auto_vibe_name = format!("Mode: {}", style.label());
-        self.edit(|lib| lib.cinema_style = style);
-        self.set_notice(format!("Cinema camera: {}", style.label()));
     }
 
     fn refresh_effective_theme(&mut self) {
@@ -3426,48 +3300,12 @@ impl App {
                 self.set_notice("Sleep timer finished — playback paused");
             }
         }
-        self.pump_hyper();
         self.viz.tick(
             dt as f32,
             self.smooth_pos,
             self.pb.active && !self.pb.paused,
             &self.lib.eq,
         );
-        if matches!(self.view, View::Cinema) {
-            let key = self
-                .lrc_file
-                .as_deref()
-                .or(self.player.current_file.as_deref())
-                .unwrap_or("none");
-            let title = self
-                .current_track_entry()
-                .map(|e| e.title.clone())
-                .unwrap_or_default();
-            let sig = hyper::lyrics_sig(&self.lrc_lines);
-            let check = (key.to_string(), sig);
-            if self.hyper_checked.as_ref() != Some(&check) {
-                self.cinema.hyper = hyper::load(&self.dir, key, &self.lrc_lines);
-                self.hyper_checked = Some(check);
-            }
-            if let Some(needed) = self.cinema.ensure_scene(key, &title, &self.lrc_lines) {
-                let tx = self.tx.clone();
-                thread::spawn(move || {
-                    for (m, v) in needed {
-                        if let Some((_, bg)) = mood::fetch_mood_backdrop(m, v) {
-                            let _ = tx.send(WorkerMsg::MoodBackdropReady(m, v, bg));
-                        }
-                    }
-                });
-            }
-            let lyric_pos = self.lyric_position();
-            self.cinema.tick(
-                dt as f32,
-                lyric_pos,
-                self.viz.bass,
-                self.pb.active && !self.pb.paused,
-                &self.lrc_lines,
-            );
-        }
 
         if self.last_pb_poll.elapsed() < Duration::from_millis(110) {
             return;
@@ -3654,7 +3492,6 @@ impl App {
                     }
                 }
                 WorkerMsg::LyricsFetched(file, found) => {
-                    self.hyper_done.remove(&file);
                     if self.lrc_file.as_deref() == Some(file.as_str()) {
                         if found {
                             self.lrc_file = None;
@@ -3678,8 +3515,6 @@ impl App {
                     self.set_notice(format!("Import failed: {e}"));
                 }
                 WorkerMsg::LyricsAligned(fname, lines) => {
-                    // New word timings -> the plan must be redone
-                    self.hyper_done.remove(&fname);
                     let cur_aligned = self.lrc_lines.iter().any(|l| l.aligned);
                     let new_aligned = lines.iter().any(|l| l.aligned);
                     if self.lrc_file.as_deref() == Some(fname.as_str())
@@ -3742,37 +3577,11 @@ impl App {
                     self.busy = false;
                     self.set_notice(format!("AI 5.1 setup failed: {e}"));
                 }
-                WorkerMsg::HyperDone(fname, res, manual) => {
-                    self.hyper_running = None;
-                    self.hyper_done.insert(fname.clone());
-                    match res {
-                        Ok(plan) => {
-                            self.hyper_stats.0 += 1;
-                            let current = self.lrc_file.as_deref() == Some(fname.as_str());
-                            if current && plan.lyrics_sig == hyper::lyrics_sig(&self.lrc_lines) {
-                                self.cinema.hyper = Some(plan);
-                            }
-                            if manual {
-                                self.set_notice("Hyper-Analyze done — the Cinema edit is re-planned");
-                            }
-                        }
-                        Err(e) if manual => self.set_notice(format!("Hyper-Analyze failed: {e}")),
-                        Err(_) => {}
-                    }
-                }
                 WorkerMsg::SpectrumReady(fname, spec) => {
                     if self.player.current_file.as_deref() == Some(fname.as_str())
                         || self.viz.spectrum_file.as_deref() == Some(fname.as_str())
                     {
                         self.viz.spectrum = spec;
-                    }
-                }
-                WorkerMsg::MoodBackdropReady(m, v, bg) => {
-                    self.cinema.mood_backdrops.insert((m, v), bg);
-                }
-                WorkerMsg::CoverBackdropReady(fname, bg) => {
-                    if self.player.current_file.as_deref() == Some(fname.as_str()) {
-                        self.cinema.cover_backdrop = Some(bg);
                     }
                 }
                 WorkerMsg::SpotifyLoginDone(Ok(sess)) => {
@@ -4780,31 +4589,8 @@ impl App {
             ButtonAction::ResetTune => self.change_tune(tempo::Tune::reset),
             ButtonAction::OpenVisualizer => self.open_visualizer_view(),
             ButtonAction::OpenCinema => self.open_cinema_view(),
-            ButtonAction::CinemaStyle(style) => self.set_cinema_style(style),
-            ButtonAction::CycleCinemaStyle => {
-                let next = self.cinema.style.next();
-                self.set_cinema_style(next);
-            }
             ButtonAction::ToggleCinemaHud => {
                 self.cinema.show_hud = !self.cinema.show_hud;
-            }
-            ButtonAction::HyperAnalyze => self.start_hyper_analyze(),
-            ButtonAction::ToggleHyperAuto => {
-                let off = self.edit(|lib| {
-                    lib.hyper_auto_off = !lib.hyper_auto_off;
-                    lib.hyper_auto_off
-                });
-                self.set_notice(if off {
-                    "Auto Hyper-Analyze off"
-                } else {
-                    "Auto Hyper-Analyze on: songs are analyzed in the background before they play"
-                });
-            }
-            ButtonAction::ToggleHyperInfo => {
-                self.show_hyper_info = !self.show_hyper_info;
-            }
-            ButtonAction::ToggleEditBackdrops => {
-                self.toggle_effect(effects::EffectId::EditBackdrops);
             }
             ButtonAction::VizMode(mode) => self.set_viz_mode(mode),
             ButtonAction::CycleVizMode => {
@@ -5950,12 +5736,6 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                         }
                         break;
                     }
-                    if app.show_hyper_info
-                        && matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Y') | KeyCode::Char('?') | KeyCode::Enter)
-                    {
-                        app.show_hyper_info = false;
-                        break;
-                    }
                     // Dismiss Genius popup or Downloads dropdown cleanly on Esc
                     if key.code == KeyCode::Esc {
                         if app.genius_popup.is_some() {
@@ -6351,20 +6131,8 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             KeyCode::Char('K') => {
                                 app.trigger_button(ButtonAction::OpenCinema);
                             }
-                            KeyCode::Char('c') if matches!(app.view, View::Cinema) => {
-                                app.trigger_button(ButtonAction::CycleCinemaStyle);
-                            }
                             KeyCode::Char('h') if matches!(app.view, View::Cinema) => {
                                 app.trigger_button(ButtonAction::ToggleCinemaHud);
-                            }
-                            KeyCode::Char('i') if matches!(app.view, View::Cinema) => {
-                                app.trigger_button(ButtonAction::ToggleEditBackdrops);
-                            }
-                            KeyCode::Char('y') if matches!(app.view, View::Cinema) => {
-                                app.trigger_button(ButtonAction::HyperAnalyze);
-                            }
-                            KeyCode::Char('Y') if matches!(app.view, View::Cinema) => {
-                                app.trigger_button(ButtonAction::ToggleHyperInfo);
                             }
                             KeyCode::Char('v') if !matches!(app.view, View::Settings) => {
                                 app.trigger_button(ButtonAction::CycleVizMode);
@@ -6731,62 +6499,6 @@ fn main() {
         .or_else(|| load_and_sync_library(&dir).max_cache_mb)
         .unwrap_or(DEFAULT_MAX_MB);
     let max_bytes = max_mb * 1_048_576;
-
-    if args[0] == "hyper-analyze" {
-        let lib = load_and_sync_library(&dir);
-        let query = args[1..].join(" ").to_lowercase();
-        let mut files: Vec<String> = lib
-            .entries
-            .iter()
-            .filter(|(f, e)| {
-                query.is_empty()
-                    || query == "all"
-                    || f.to_lowercase().contains(&query)
-                    || e.title.to_lowercase().contains(&query)
-            })
-            .map(|(f, _)| f.clone())
-            .collect();
-        files.sort();
-        if files.is_empty() {
-            eprintln!("No songs match \"{query}\". Usage: pear-music hyper-analyze <song name | all>");
-            std::process::exit(1);
-        }
-        if query.is_empty() && files.len() > 1 {
-            eprintln!("Usage: pear-music hyper-analyze <song name | all>");
-            std::process::exit(1);
-        }
-        for f in files {
-            let lines = load_lrc(&dir, &f, None);
-            if lines.is_empty() {
-                println!("· {f}: skipped (no synced lyrics)");
-                continue;
-            }
-            print!("⚡ {f}: analyzing… ");
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            match hyper::analyze(&dir.join(&f), &lines) {
-                Ok(plan) => {
-                    let _ = hyper::save(&dir, &f, &plan, &lines);
-                    println!("done");
-                    for line in &plan.summary {
-                        println!("    {line}");
-                    }
-                }
-                Err(e) => println!("failed: {e}"),
-            }
-        }
-        return;
-    }
-
-    if args[0] == "gpu-info" {
-        match cinema_gpu::CinemaGpu::init_detailed() {
-            Ok(g) => println!("Cinema renders on the GPU: {}", g.short_label()),
-            Err(e) => {
-                eprintln!("Cinema can't use the GPU: {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
 
     match args[0].as_str() {
         "setup-sync" => {

@@ -77,9 +77,6 @@ pub struct Library {
     /// Optional visual & lyric effects.
     #[serde(default)]
     pub effects: crate::effects::Effects,
-    /// Procedural Cinema lyrics camera style.
-    #[serde(default)]
-    pub cinema_style: crate::cinema::CinemaStyle,
     /// Real-time audio DSP effects rack (reverb, 8D spatial, stereo width, tone, karaoke, normalizer).
     #[serde(default)]
     pub dsp: crate::dsp::AudioDsp,
@@ -92,9 +89,6 @@ pub struct Library {
     /// Persisted playback volume (0..=100).
     #[serde(default)]
     pub volume: Option<i32>,
-    /// Auto Hyper-Analyze is ON unless this is set
-    #[serde(default)]
-    pub hyper_auto_off: bool,
     /// Optional AI spatial 5.1 surround (Dolby Digital AC-3) encoder & playback.
     #[serde(default)]
     pub surround_51: bool,
@@ -109,9 +103,6 @@ pub struct UiPrefs {
     /// Replace slides, glides and pops with simple fades / instant changes.
     #[serde(default)]
     pub reduced_motion: bool,
-    /// Cinema backdrop resolution: 0 = High (default), 1 = Standard, 2 = Ultra.
-    #[serde(default)]
-    pub cinema_quality: u8,
     /// Moves every song's lyrics earlier (-) or later (+), on top of per-song nudges.
     #[serde(default)]
     pub lyrics_offset_ms: i32,
@@ -127,9 +118,6 @@ pub struct UiPrefs {
     /// What was playing last time, so Home can offer to pick up where you left off.
     #[serde(default)]
     pub session: Option<SavedSession>,
-    /// Cinema uses the original 3D director instead of the 2D "Edit" look.
-    #[serde(default)]
-    pub cinema_classic: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

@@ -127,9 +127,6 @@ pub struct Assets;
 
 impl gpui::AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        if path.starts_with("cine/") {
-            return Ok(super::cinema::glyph_svg(path).map(std::borrow::Cow::Owned));
-        }
         macro_rules! icons {
             ($($name:literal),* $(,)?) => {
                 match path {
