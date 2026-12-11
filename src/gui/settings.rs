@@ -458,6 +458,22 @@ impl Player {
             .child(section(
                 "Cinema",
                 group_card()
+                    .child({
+                        let classic = ui.cinema_classic;
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .px(px(14.))
+                            .pt(px(14.))
+                            .child(chip("look-edit", "Edit · cover footage, clean type", !classic).on_click(cx.listener(|this, _, _, cx| {
+                                this.eng.edit(|lib| lib.ui.cinema_classic = false);
+                                cx.notify();
+                            })))
+                            .child(chip("look-3d", "3D Director", classic).on_click(cx.listener(|this, _, _, cx| {
+                                this.eng.edit(|lib| lib.ui.cinema_classic = true);
+                                cx.notify();
+                            })))
+                    })
                     .child(cine)
                     .child(row_switch("cine-hud", "Show HUD", Some("Song info and timing overlay in Cinema".into()), self.eng.cinema.show_hud).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCinemaHud, cx))))
                     .child(div().px(px(14.)).pt(px(10.)).text_size(px(12.)).text_color(text2()).child("Background quality — higher is smoother but costs more GPU time"))

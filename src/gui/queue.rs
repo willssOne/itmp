@@ -1,5 +1,6 @@
 //! "Playing Next" panel: your manual queue, then what plays next from the current source.
 
+use gpui::AnimationExt as _;
 use gpui::{
     div, hsla, img, prelude::*, px, AnyElement, Context, DragMoveEvent, ObjectFit, ScrollWheelEvent, SharedString, Window,
 };
@@ -235,6 +236,12 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
                                     })),
                             )
                         })
+                        // Rows fade in when they appear or change place (adds, drops, reorders).
+                        .with_animation(
+                            SharedString::from(format!("qr{ix}-{file}")),
+                            gpui::Animation::new(std::time::Duration::from_millis(anim_ms(300))).with_easing(gpui::ease_out_quint()),
+                            |el, d| el.opacity(0.2 + 0.8 * d),
+                        )
                         .into_any_element(),
                 );
             }

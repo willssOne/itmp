@@ -2,6 +2,7 @@
 
 use std::{cell::Cell, rc::Rc};
 
+use gpui::AnimationExt as _;
 use gpui::{
     canvas, div, hsla, img, prelude::*, px, Bounds, Context, Div, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, SharedString, Stateful, Window,
@@ -231,7 +232,15 @@ impl Player {
         let dur = self.eng.pb.dur;
 
         let art: gpui::AnyElement = match thumb {
-            Some(p) => img(p).size(px(46.)).object_fit(ObjectFit::Cover).into_any_element(),
+            Some(p) => div()
+                .size(px(46.))
+                .child(img(p).size(px(46.)).object_fit(ObjectFit::Cover))
+                .with_animation(
+                    ("lcd-art", self.track_epoch),
+                    gpui::Animation::new(std::time::Duration::from_millis(anim_ms(520))).with_easing(gpui::ease_out_quint()),
+                    |el, d| el.opacity(0.15 + 0.85 * d),
+                )
+                .into_any_element(),
             None => art_placeholder(46., 0.).into_any_element(),
         };
 
@@ -278,7 +287,7 @@ impl Player {
                         .items_center()
                         .gap(px(10.))
                         .child(div().w(px(40.)).flex_none().text_size(px(10.5)).text_color(text3()).child(fmt_time(pos)))
-                        .child(
+                        .child(super::fade_up(
                             div()
                                 .flex()
                                 .flex_1()
@@ -302,7 +311,10 @@ impl Player {
                                         })),
                                 )
                                 .child(lcd_sub),
-                        )
+                            ("lcd-t", self.track_epoch),
+                            420,
+                            8.,
+                        ))
                         .child(
                             div()
                                 .w(px(40.))
@@ -483,6 +495,29 @@ impl Player {
             .bg(bar())
             .border_b_1()
             .border_color(separator())
+            .relative()
+            .child({
+                // A thin glow in the song's colour along the bottom edge, pulsing with the bass.
+                let c = accent_h();
+                let k = if self.is_playing() { 0.35 + 0.65 * self.eng.viz.bass.clamp(0., 1.) } else { 0.2 };
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(-1.))
+                    .h(px(1.))
+                    .bg(gpui::linear_gradient(
+                        90.,
+                        gpui::linear_color_stop(c.opacity(0.), 0.),
+                        gpui::linear_color_stop(c.opacity(0.9 * k), 0.5),
+                    ))
+                    .shadow(vec![gpui::BoxShadow {
+                        color: c.opacity(0.35 * k),
+                        offset: gpui::point(px(0.), px(0.)),
+                        blur_radius: px(10.),
+                        spread_radius: px(0.),
+                    }])
+            })
             .child(self.transport(false, cx))
             .child(lcd)
             .child(right)

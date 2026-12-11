@@ -390,16 +390,20 @@ impl Player {
         self.play_ctx(&first, &ctx, src, cx);
     }
 
-    /// Square album card with a hover play button.
+    /// Square album card: lifts, glows in the cover's colour and zooms its art on hover.
     fn album_tile(&mut self, ix: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
         let (key, title, artist, files) = {
             let a = &self.index.albums[ix];
             (a.key.clone(), a.title.clone(), a.artist.clone(), track_order(&a.files))
         };
         let art = files.first().and_then(|f| self.thumbs.get_large(&self.eng, f)).or_else(|| files.first().and_then(|f| self.thumbs.get(&self.eng, f)));
+        let tint = files.first().and_then(|f| self.thumbs.tint(&self.eng, f)).unwrap_or(accent_h());
+        let hkey = SharedString::from(format!("alb:{key}"));
+        let h = self.hover_t(&hkey);
         let group = SharedString::from(format!("alb{}{ix}", self.view_epoch));
         let src = PlayContextSource::Album { id: None, title: title.clone(), artist: artist.clone() };
         let k2 = key.clone();
+        let zoom = size * 0.045 * h;
         div()
             .id(SharedString::from(format!("albt-{key}")))
             .group(group.clone())
@@ -407,7 +411,13 @@ impl Player {
             .flex_col()
             .gap(px(6.))
             .w(px(size))
+            .relative()
+            .top(px(-4. * h))
             .cursor_pointer()
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                this.set_hover(hkey.clone(), *on);
+                cx.notify();
+            }))
             .on_click(cx.listener(move |this, _, _, cx| this.open_page(Page::Album(k2.clone()), cx)))
             .child(
                 div()
@@ -415,11 +425,16 @@ impl Player {
                     .size(px(size))
                     .rounded(px(9.))
                     .overflow_hidden()
-                    .shadow_md()
-                    .child(match art {
-                        Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
-                        None => art_placeholder_icon(size, 9., "album").into_any_element(),
-                    })
+                    .shadow(vec![
+                        gpui::BoxShadow { color: hsla(0., 0., 0., 0.35), offset: gpui::point(px(0.), px(4. + 6. * h)), blur_radius: px(12. + 14. * h), spread_radius: px(0.) },
+                        gpui::BoxShadow { color: tint.opacity(0.45 * h), offset: gpui::point(px(0.), px(8.)), blur_radius: px(34.), spread_radius: px(-4.) },
+                    ])
+                    .child(
+                        div().absolute().top(px(-zoom)).left(px(-zoom)).right(px(-zoom)).bottom(px(-zoom)).child(match art {
+                            Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+                            None => art_placeholder_icon(size, 9., "album").into_any_element(),
+                        }),
+                    )
                     .child(
                         div()
                             .absolute()
@@ -431,8 +446,7 @@ impl Player {
                                 gpui::linear_color_stop(hsla(0., 0., 0., 0.), 0.5),
                                 gpui::linear_color_stop(hsla(0., 0., 0., 0.45), 1.),
                             ))
-                            .opacity(0.)
-                            .group_hover(group.clone(), |s| s.opacity(1.))
+                            .opacity(h)
                             .flex()
                             .items_end()
                             .p(px(10.))
@@ -446,7 +460,10 @@ impl Player {
                                     .items_center()
                                     .justify_center()
                                     .shadow_md()
+                                    .relative()
+                                    .top(px(8. * (1. - h)))
                                     .hover(|s| s.bg(accent_h().opacity(0.85)))
+                                    .active(|s| s.opacity(0.7))
                                     .child(icon("play").size(px(15.)).text_color(hsla(0., 0., 1., 1.)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
@@ -472,6 +489,9 @@ impl Player {
         };
         let photo = self.thumbs.artist(&name).or_else(|| cover_file.as_deref().and_then(|f| self.thumbs.get_large(&self.eng, f)));
         let following = self.eng.is_artist_liked(&name);
+        let tint = cover_file.as_deref().and_then(|f| self.thumbs.tint(&self.eng, f)).unwrap_or(accent_h());
+        let hkey = SharedString::from(format!("art:{name}"));
+        let h = self.hover_t(&hkey);
         let n2 = name.clone();
         div()
             .id(SharedString::from(format!("art-{ix}")))
@@ -480,14 +500,23 @@ impl Player {
             .items_center()
             .gap(px(8.))
             .w(px(size))
+            .relative()
+            .top(px(-4. * h))
             .cursor_pointer()
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                this.set_hover(hkey.clone(), *on);
+                cx.notify();
+            }))
             .on_click(cx.listener(move |this, _, _, cx| this.open_page(Page::Artist(n2.clone()), cx)))
             .child(
                 div()
                     .size(px(size))
                     .rounded_full()
                     .overflow_hidden()
-                    .shadow_md()
+                    .shadow(vec![
+                        gpui::BoxShadow { color: hsla(0., 0., 0., 0.35), offset: gpui::point(px(0.), px(4.)), blur_radius: px(12.), spread_radius: px(0.) },
+                        gpui::BoxShadow { color: tint.opacity(0.5 * h), offset: gpui::point(px(0.), px(6.)), blur_radius: px(30.), spread_radius: px(0.) },
+                    ])
                     .border_2()
                     .border_color(if following { accent_h().opacity(0.8) } else { hsla(0., 0., 1., 0.0) })
                     .child(match photo {
@@ -599,6 +628,21 @@ impl Player {
             .into_any_element()
     }
 
+    /// Apple Music-style colour wash behind a page header, taken from the artwork.
+    fn tint_wash(tint: Hsla, h: f32) -> Div {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(h))
+            .bg(gpui::linear_gradient(
+                180.,
+                gpui::linear_color_stop(tint.opacity(0.42), 0.),
+                gpui::linear_color_stop(tint.opacity(0.), 1.),
+            ))
+    }
+
     fn section(title: &str) -> Div {
         div().pt(px(12.)).pb(px(2.)).font_family(FONT_DISPLAY).text_size(px(20.)).font_weight(gpui::FontWeight::BOLD).child(title.to_string())
     }
@@ -662,8 +706,26 @@ impl Player {
             _ => "Good evening",
         };
         let epoch = self.view_epoch;
-        let mut page = div().flex().flex_col().gap(px(14.)).px(px(32.)).pt(px(34.)).pb(px(40.));
-        page = page.child(Self::page_header(greet, "Listen Now".into()));
+        let glow = self.eng.player.current_file.clone().and_then(|f| self.thumbs.tint(&self.eng, &f)).unwrap_or(accent_h());
+        let breathe = if reduced_motion() { 0.5 } else { (self.elapsed() * 0.6).sin() * 0.5 + 0.5 };
+        let mut page = div().relative().flex().flex_col().gap(px(14.)).px(px(32.)).pt(px(34.)).pb(px(40.));
+        page = page
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-60.))
+                    .left(px(-80.))
+                    .w(px(520.))
+                    .h(px(200.))
+                    .rounded_full()
+                    .shadow(vec![gpui::BoxShadow {
+                        color: glow.opacity(0.22 + 0.1 * breathe),
+                        offset: gpui::point(px(0.), px(0.)),
+                        blur_radius: px(160.),
+                        spread_radius: px(10.),
+                    }]),
+            )
+            .child(fade_up_delayed(Self::page_header(greet, "Listen Now".into()), ("home-h", epoch), 420, 0, 16.));
 
         // Pick up where you left off (only before anything plays this session).
         if self.eng.player.current_file.is_none() {
@@ -742,8 +804,17 @@ impl Player {
             let c = hex(col);
             let n = list.len();
             let src = PlayContextSource::SpotifyCollection(name.to_string());
+            let hk = SharedString::from(format!("mix:{i}"));
+            let h = self.hover_t(&hk);
             let tile = div()
                 .id(("mix", i))
+                .relative()
+                .top(px(-4. * h))
+                .shadow(vec![gpui::BoxShadow { color: c.opacity(0.18 + 0.4 * h), offset: gpui::point(px(0.), px(6. + 6. * h)), blur_radius: px(18. + 18. * h), spread_radius: px(-4.) }])
+                .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                    this.set_hover(hk.clone(), *on);
+                    cx.notify();
+                }))
                 .flex()
                 .flex_col()
                 .justify_between()
@@ -753,7 +824,6 @@ impl Player {
                 .rounded(px(12.))
                 .cursor_pointer()
                 .bg(gpui::linear_gradient(135., gpui::linear_color_stop(c.opacity(0.85), 0.), gpui::linear_color_stop(c.opacity(0.28), 1.)))
-                .hover(|s| s.shadow_lg())
                 .active(|s| s.opacity(0.85))
                 .on_click(cx.listener(move |this, _, _, cx| this.play_list(list.clone(), true, src.clone(), cx)))
                 .child(icon(glyph).size(px(20.)).text_color(hsla(0., 0., 1., 0.95)))
@@ -998,7 +1068,19 @@ impl Player {
             .artist(&artist)
             .map(|a| a.albums.iter().copied().filter(|&i| self.index.albums[i].key != key).collect())
             .unwrap_or_default();
-        let mut page = div().flex().flex_col().gap(px(24.)).px(px(32.)).pt(px(34.)).pb(px(40.)).child(hero).child(list);
+        let tint = self.thumbs.tint(&self.eng, &first).unwrap_or(accent_h());
+        let epoch = self.view_epoch;
+        let mut page = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .px(px(32.))
+            .pt(px(34.))
+            .pb(px(40.))
+            .child(Self::tint_wash(tint, 480.))
+            .child(fade_up_delayed(hero, ("la-hero", epoch), 420, 0, 18.))
+            .child(fade_up_delayed(list, ("la-list", epoch), 420, 90, 14.));
         if !more.is_empty() {
             page = page.child(Self::section(&format!("More by {artist}")));
             let mut g = self.grid();
@@ -1079,7 +1161,18 @@ impl Player {
                             }))),
                     ),
             );
-        let mut page = div().flex().flex_col().gap(px(20.)).px(px(32.)).pt(px(34.)).pb(px(40.)).child(hero);
+        let tint = files.first().and_then(|f| self.thumbs.tint(&self.eng, f)).unwrap_or(accent_h());
+        let epoch = self.view_epoch;
+        let mut page = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .px(px(32.))
+            .pt(px(34.))
+            .pb(px(40.))
+            .child(Self::tint_wash(tint, 440.))
+            .child(fade_up_delayed(hero, ("lar-hero", epoch), 420, 0, 18.));
         if !top.is_empty() {
             page = page.child(Self::section("Top Songs"));
             let ctx = Rc::new(top.clone());

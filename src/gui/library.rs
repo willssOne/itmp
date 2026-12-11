@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use gpui::AnimationExt as _;
 use gpui::{
     div, hsla, img, prelude::*, px, AnyElement, ClickEvent, Context, Div, Focusable as _,
     ObjectFit, ScrollWheelEvent, SharedString, Window,
@@ -365,7 +366,20 @@ impl Player {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .child(body)
+            .child(
+                // Every page change fades the new page in.
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(body)
+                    .with_animation(
+                        ("page-fade", self.view_epoch),
+                        gpui::Animation::new(std::time::Duration::from_millis(anim_ms(260))).with_easing(gpui::ease_out_quint()),
+                        |el, d| el.opacity(0.25 + 0.75 * d),
+                    ),
+            )
             .child(nav)
     }
 

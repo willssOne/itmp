@@ -26,6 +26,8 @@ pub struct Thumbs {
     wanted: Vec<String>,
     /// Followed-artist photos already on disk (checked at most every few seconds when missing).
     artists: HashMap<String, (Option<PathBuf>, std::time::Instant)>,
+    /// cover -> vivid average colour (for tinted headers and glows)
+    tints: HashMap<String, Option<gpui::Hsla>>,
 }
 
 impl Thumbs {
@@ -64,6 +66,33 @@ impl Thumbs {
                 None
             }
         }
+    }
+
+    /// A vivid colour taken from a song's cover (saturation-weighted average of its thumbnail).
+    pub fn tint(&mut self, eng: &Engine, fname: &str) -> Option<gpui::Hsla> {
+        let cover = eng.lib.entries.get(fname)?.cover.clone()?;
+        if let Some(t) = self.tints.get(&cover) {
+            return *t;
+        }
+        let thumb = self.get(eng, fname)?;
+        let img = image::open(&thumb).ok()?.to_rgb8();
+        let (mut r, mut g, mut b, mut w) = (0f32, 0f32, 0f32, 0f32);
+        for p in img.pixels().step_by(3) {
+            let [pr, pg, pb] = p.0.map(|v| v as f32 / 255.);
+            let mx = pr.max(pg).max(pb);
+            let mn = pr.min(pg).min(pb);
+            let sat = if mx > 0. { (mx - mn) / mx } else { 0. };
+            let wt = 0.04 + sat * sat * mx;
+            r += pr * wt;
+            g += pg * wt;
+            b += pb * wt;
+            w += wt;
+        }
+        let c: gpui::Hsla = gpui::Rgba { r: r / w, g: g / w, b: b / w, a: 1. }.into();
+        // Keep it lively but legible on the dark UI.
+        let c = gpui::hsla(c.h, (c.s * 1.25).clamp(0.25, 0.9), c.l.clamp(0.38, 0.6), 1.);
+        self.tints.insert(cover, Some(c));
+        Some(c)
     }
 
     /// Blurred, dithered, full-window backdrop made from a song's cover.

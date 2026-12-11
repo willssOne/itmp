@@ -11,8 +11,9 @@ use std::{collections::HashMap, fmt::Write as _, sync::Mutex, sync::OnceLock};
 
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
-static ANTON: &[u8] = include_bytes!("../../assets/fonts/Anton-Regular.ttf");
-static SERIF_ITALIC: &[u8] = include_bytes!("../../assets/fonts/DMSerifDisplay-Italic.ttf");
+pub(super) static ANTON: &[u8] = include_bytes!("../../assets/fonts/Anton-Regular.ttf");
+pub(super) static POPPINS_XB: &[u8] = include_bytes!("../../assets/fonts/Poppins-ExtraBold.ttf");
+pub(super) static SERIF_ITALIC: &[u8] = include_bytes!("../../assets/fonts/DMSerifDisplay-Italic.ttf");
 
 /// System families tried, in order, for characters the bundled faces lack.
 const FALLBACK_FAMILIES: &[&str] = &[

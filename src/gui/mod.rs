@@ -7,6 +7,7 @@
 
 mod bar;
 mod browse;
+mod edit;
 mod listens;
 mod cinema;
 mod glyphs;
@@ -235,6 +236,7 @@ pub struct Player {
     /// Song to add to the playlist being created from a song's menu.
     popover_pending_file: Option<String>,
     cinema: cinema::Surface,
+    edit: edit::EditFx,
     /// Lyric lines with a Genius annotation: (lyrics file, annotations loaded, per line).
     genius_marks: Option<(String, bool, Vec<bool>)>,
     genius_requested: std::collections::HashSet<String>,
@@ -264,6 +266,10 @@ pub struct Player {
     /// Seek to apply once a resumed song has loaded.
     pending_seek: Option<(String, f64)>,
     session_saved: Instant,
+    /// Animated hover state per element key: (hovered, since).
+    hover_anim: std::collections::HashMap<SharedString, (bool, Instant)>,
+    /// Bumps on every track change (now-playing text / art transitions).
+    track_epoch: usize,
     /// Full-player artwork size (eases between playing and paused).
     art_scale: f32,
     thumbs: thumbs::Thumbs,
@@ -398,6 +404,7 @@ impl Player {
             popover: None,
             popover_pending_file: None,
             cinema: cinema::Surface::new(),
+            edit: edit::EditFx::new(),
             genius_marks: None,
             genius_requested: Default::default(),
             queue_drop_at: None,
@@ -415,6 +422,8 @@ impl Player {
             art_changed: (None, now),
             view_epoch_at: now,
             art_scale: 400.,
+            hover_anim: Default::default(),
+            track_epoch: 0,
             pending_seek: None,
             session_saved: now,
             test_steps: std::env::var("PEAR_TEST").map(|v| v.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
@@ -644,6 +653,28 @@ impl Player {
         true
     }
 
+    /// 0..1 eased hover progress for an animated hover (tiles, cards).
+    pub(super) fn hover_t(&self, key: &str) -> f32 {
+        let Some((on, at)) = self.hover_anim.get(key) else { return 0. };
+        if reduced_motion() {
+            return if *on { 1. } else { 0. };
+        }
+        let x = (at.elapsed().as_secs_f32() / if *on { 0.2 } else { 0.28 }).min(1.);
+        let e = 1. - (1. - x).powi(3);
+        if *on { e } else { 1. - e }
+    }
+
+    pub(super) fn set_hover(&mut self, key: SharedString, on: bool) {
+        let cur = self.hover_t(&key);
+        // Start the new direction from where the old one was (no jumps on quick in/out).
+        let frac = if on { cur } else { 1. - cur };
+        let back = Duration::from_secs_f32(frac.clamp(0., 1.) * if on { 0.2 } else { 0.28 });
+        self.hover_anim.insert(key, (on, Instant::now() - back));
+        if self.hover_anim.len() > 256 {
+            self.hover_anim.retain(|_, (on, at)| *on || at.elapsed() < Duration::from_secs(1));
+        }
+    }
+
     fn run_test_step(&mut self, cx: &mut Context<Self>) {
         use browse::Page;
         let Some(step) = self.test_steps.pop_front() else { return };
@@ -668,6 +699,12 @@ impl Player {
             "artists" => self.open_page(Page::Artists, cx),
             "recent" => self.open_page(Page::RecentlyAdded, cx),
             "dups" => self.open_page(Page::Duplicates, cx),
+            "hover" => self.set_hover(SharedString::from(arg.to_string()), true),
+            "import" => self.eng.start_smart_import(arg.to_string()),
+            "reduce" => {
+                let on = arg == "on";
+                self.eng.edit(|lib| lib.ui.reduced_motion = on);
+            }
             "album" => {
                 self.index.refresh(&self.eng);
                 if let Some(k) = self.index.albums.iter().max_by_key(|a| a.files.len()).map(|a| a.key.clone()) {
@@ -740,6 +777,7 @@ impl Player {
         self.listens.enabled = !self.eng.lib.ui.hide_listen_counts;
         if self.art_changed.0 != self.eng.player.current_file {
             self.art_changed = (self.eng.player.current_file.clone(), now);
+            self.track_epoch += 1;
         }
         self.sync_with_engine(window, cx);
         self.apply_theme();
@@ -773,6 +811,7 @@ impl Player {
             moving |= self.full_lyr.step(dt, &self.eng, pos);
         }
         moving |= self.step_pill(dt);
+        moving |= self.hover_anim.values().any(|(_, at)| at.elapsed() < Duration::from_millis(320));
         let art_target = if self.is_playing() || !self.eng.pb.active { 400. } else { 352. };
         self.art_scale += (art_target - self.art_scale) * if reduced_motion() { 1. } else { ease_k(dt, 9.) };
         moving |= self.full_player && (self.art_scale - art_target).abs() > 0.5;
@@ -1220,6 +1259,11 @@ pub(crate) fn pop_in<E: IntoElement + Styled + 'static>(el: E, id: impl Into<gpu
 
 pub fn run(env_max_mb: Option<u64>) {
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
+        // Cinema "Edit" typefaces (bundled, OFL).
+        let _ = cx.text_system().add_fonts(vec![
+            std::borrow::Cow::Borrowed(glyphs::POPPINS_XB),
+            std::borrow::Cow::Borrowed(glyphs::SERIF_ITALIC),
+        ]);
         input::bind_keys(cx);
         let keys = Some("Player && !TextInput");
         let player = Some("Player");

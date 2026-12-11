@@ -447,7 +447,7 @@ impl Player {
         // High-res square-pixel backdrop size matching canvas aspect ratio (e.g. 480×270).
         let aspect = (bw_px / bh_px.max(1.)).clamp(0.5, 3.0);
         let (max_w, max_h) = backdrop_max(self.eng.lib.ui.cinema_quality);
-        self.eng.cinema.shake_scale = if reduced_motion() { 0.15 } else { 1.0 };
+        self.eng.cinema.shake_scale = if reduced_motion() { 0.05 } else { 0.3 };
         let (bg_w, bg_h) = if aspect >= max_w / max_h {
             let w = max_w.min(bw_px).round().max(64.) as u32;
             let h = (w as f32 / aspect).round().clamp(48., max_h) as u32;
@@ -1212,6 +1212,8 @@ impl Player {
                         ),
                 )
                 .into_any_element()
+        } else if !self.eng.lib.ui.cinema_classic {
+            self.render_cinema_edit(window, cx)
         } else {
             let frame = self.cinema_frame(window);
             let images = self.cinema.images.clone();
@@ -1292,6 +1294,10 @@ impl Player {
                     .px(px(14.))
                     .bg(hsla(0., 0., 0., 0.58))
                     .child(exit)
+                    .child(chip("cine-look", "Look: 3D", true).on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.edit(|lib| lib.ui.cinema_classic = false);
+                        cx.notify();
+                    })))
                     .child(
                         chip(
                             "cine-cam",
@@ -1532,7 +1538,7 @@ mod tests {
 }
 
 /// Lens vignette that breathes slightly with the bass (still under Reduced Motion).
-fn vignette(bass: f32, still: bool) -> gpui::Div {
+pub(super) fn vignette(bass: f32, still: bool) -> gpui::Div {
     let k = if still { 0. } else { bass.clamp(0., 1.) * 0.12 };
     let edge = |angle: f32, a: f32| {
         div().absolute().top_0().left_0().size_full().bg(gpui::linear_gradient(

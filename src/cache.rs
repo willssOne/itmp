@@ -127,6 +127,9 @@ pub struct UiPrefs {
     /// What was playing last time, so Home can offer to pick up where you left off.
     #[serde(default)]
     pub session: Option<SavedSession>,
+    /// Cinema uses the original 3D director instead of the 2D "Edit" look.
+    #[serde(default)]
+    pub cinema_classic: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
