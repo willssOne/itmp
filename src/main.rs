@@ -10,6 +10,7 @@ mod eq;
 mod genius;
 mod gui;
 mod lyrics;
+mod mem;
 mod metacache;
 mod names;
 mod player;
@@ -6481,6 +6482,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
 }
 
 fn main() {
+    mem::tune();
     let args: Vec<String> = env::args().skip(1).collect();
     let env_max_mb: Option<u64> = env::var("ITMP_CACHE_MB").ok().and_then(|v| v.parse().ok());
     let dir = audio_dir();

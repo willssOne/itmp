@@ -35,3 +35,6 @@ panic = "abort"
 # xattr 0.2 (pulled in by GPUI) still reads libc::ENOATTR, which libc removed on Linux.
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+# blade-graphics 0.7.1 with ray tracing off unless asked for (saves ~40 MB on NVIDIA).
+blade-graphics = { path = "vendor/blade-graphics" }
+blade-util = { path = "vendor/blade-util" }

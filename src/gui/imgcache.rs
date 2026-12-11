@@ -99,6 +99,7 @@ impl LruImages {
             .collect();
         stale.sort_by(|a, b| b.1.cmp(&a.1));
         let mut kept = 0usize;
+        let mut freed = false;
         for (res, used, bytes) in stale {
             if kept + bytes <= KEEP_BYTES && mark.duration_since(used) < KEEP_FOR {
                 kept += bytes;
@@ -108,7 +109,11 @@ impl LruImages {
                 if let Some(Ok(img)) = e.item.get() {
                     cx.drop_image(img, Some(window));
                 }
+                freed = true;
             }
+        }
+        if freed {
+            crate::mem::trim();
         }
     }
 
