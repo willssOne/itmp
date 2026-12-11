@@ -5,7 +5,7 @@ use gpui::{
     div, hsla, img, prelude::*, px, AnyElement, Context, DragMoveEvent, ObjectFit, ScrollWheelEvent, SharedString, Window,
 };
 
-use super::{bar::bounds_probe_h, library::now_playing_bars, style::*, Player};
+use super::{bar::bounds_probe_h, style::*, Player};
 use crate::{ButtonAction, QueueRowTarget, QueueTab};
 
 const ROW_H: f32 = 52.;
@@ -34,7 +34,7 @@ impl Render for QueueDrag {
             .border_1()
             .border_color(accent_h().opacity(0.6))
             .shadow_lg()
-            .font_family(FONT)
+            .font_family(font())
             .text_color(text())
             .opacity(0.94)
             .child(icon("grip").size(px(14.)).text_color(text2()))
@@ -100,8 +100,6 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
     p.queue_scroll.content = y + 24.;
     let off = p.queue_scroll.offset;
     let vh = p.queue_scroll.viewport.get();
-    let t = p.elapsed();
-    let playing = p.is_playing();
     let qlen = p.eng.queue.len();
 
     let mut els: Vec<AnyElement> = Vec::new();
@@ -217,7 +215,7 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
                                 )
                                 .child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(e.artist.clone()))),
                         )
-                        .when(current, |d| d.child(now_playing_bars(t, playing)))
+                        .when(current, |d| d.child(p.now_playing_icon()))
                         .when(removable, |d| {
                             d.child(
                                 div()

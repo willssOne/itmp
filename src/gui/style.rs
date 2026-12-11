@@ -100,23 +100,57 @@ pub fn accent_h() -> Hsla {
 }
 
 #[cfg(target_os = "windows")]
-pub const FONT: &str = "Segoe UI Variable Text";
+const FONT_PREF: &str = "Segoe UI Variable Text";
 #[cfg(target_os = "windows")]
-pub const FONT_DISPLAY: &str = "Segoe UI Variable Display";
+const FONT_DISPLAY_PREF: &str = "Segoe UI Variable Display";
 #[cfg(target_os = "windows")]
-pub const FONT_MONO: &str = "Cascadia Mono";
+const FONT_MONO_PREF: &str = "Cascadia Mono";
 #[cfg(target_os = "macos")]
-pub const FONT: &str = ".SystemUIFont";
+const FONT_PREF: &str = ".SystemUIFont";
 #[cfg(target_os = "macos")]
-pub const FONT_DISPLAY: &str = ".SystemUIFont";
+const FONT_DISPLAY_PREF: &str = ".SystemUIFont";
 #[cfg(target_os = "macos")]
-pub const FONT_MONO: &str = "Menlo";
+const FONT_MONO_PREF: &str = "Menlo";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-pub const FONT: &str = "Inter";
+const FONT_PREF: &str = "Inter";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-pub const FONT_DISPLAY: &str = "Inter";
+const FONT_DISPLAY_PREF: &str = "Inter";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-pub const FONT_MONO: &str = "DejaVu Sans Mono";
+const FONT_MONO_PREF: &str = "DejaVu Sans Mono";
+
+/// UI font families actually used, resolved once at startup (see `init_fonts`).
+static FONTS: std::sync::OnceLock<[SharedString; 3]> = std::sync::OnceLock::new();
+
+/// Resolves the preferred families to the faces GPUI really draws with. A family that isn't
+/// installed used to be looked up (and fail, formatting an error) for every run of text on
+/// every frame before GPUI fell back; now it is looked up once and the fallback is used directly.
+pub fn init_fonts(cx: &gpui::App) {
+    let ts = cx.text_system();
+    let pick = |name: &'static str| -> SharedString {
+        let id = ts.resolve_font(&gpui::font(name));
+        ts.get_font_for_id(id).map(|f| f.family).unwrap_or_else(|| name.into())
+    };
+    let _ = FONTS.set([pick(FONT_PREF), pick(FONT_DISPLAY_PREF), pick(FONT_MONO_PREF)]);
+}
+
+fn fonts() -> &'static [SharedString; 3] {
+    FONTS.get_or_init(|| [FONT_PREF.into(), FONT_DISPLAY_PREF.into(), FONT_MONO_PREF.into()])
+}
+
+/// Body text family.
+pub fn font() -> SharedString {
+    fonts()[0].clone()
+}
+
+/// Headline family.
+pub fn font_display() -> SharedString {
+    fonts()[1].clone()
+}
+
+/// Monospace family.
+pub fn font_mono() -> SharedString {
+    fonts()[2].clone()
+}
 
 pub fn icon(name: &'static str) -> Svg {
     svg().path(SharedString::from(format!("icons/{name}.svg"))).flex_none()
@@ -350,7 +384,7 @@ pub fn section_label(label: impl Into<SharedString>) -> Div {
 
 pub fn page_title(label: impl Into<SharedString>) -> Div {
     div()
-        .font_family(FONT_DISPLAY)
+        .font_family(font_display())
         .text_size(px(30.))
         .font_weight(gpui::FontWeight::BOLD)
         .child(label.into())

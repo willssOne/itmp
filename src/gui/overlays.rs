@@ -1035,7 +1035,7 @@ impl Player {
         }
         pending.extend(self.eng.jobs.iter().take(5).map(|j| (j.label(), false)));
         let more = self.eng.jobs.len().saturating_sub(5);
-        let t = self.elapsed();
+        let t = if pending.is_empty() { 0. } else { self.elapsed() };
 
         let mut body = div().flex().flex_col().p(px(6.));
         if !pending.is_empty() {
@@ -1226,7 +1226,7 @@ impl Player {
                                     .border_1()
                                     .border_color(separator())
                                     .text_size(px(11.))
-                                    .font_family(FONT_MONO)
+                                    .font_family(font_mono())
                                     .text_color(text())
                                     .child(SharedString::from(k)),
                             ),
@@ -1275,14 +1275,14 @@ impl Player {
 
     fn render_genius(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let pop = self.eng.genius_popup.clone().expect("checked by caller");
-        let t = self.elapsed();
+        let t = if pop.loading { self.elapsed() } else { 0. };
         let mut body = div().flex().flex_col().gap(px(12.)).p(px(22.)).pt(px(6.));
         body = body.child(
             div()
                 .pl(px(12.))
                 .border_l_2()
                 .border_color(gold())
-                .font_family(FONT_DISPLAY)
+                .font_family(font_display())
                 .text_size(px(17.))
                 .font_weight(gpui::FontWeight::BOLD)
                 .child(SharedString::from(format!("“{}”", pop.lyric_line))),

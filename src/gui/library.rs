@@ -264,7 +264,7 @@ impl Player {
 
         // Download activity, pinned to the bottom of the sidebar.
         let dl = self.eng.active_job.as_ref().map(|j| (j.label(), self.eng.jobs.len()));
-        let t = self.elapsed();
+        let t = if dl.is_some() { self.elapsed() } else { 0. };
         let activity = dl.map(|(label, queued)| {
             let sweep = (t * 0.9).fract();
             div()
@@ -448,7 +448,7 @@ impl Player {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(div().font_family(FONT_DISPLAY).text_size(px(30.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(self.list_title())))
+            .child(div().font_family(font_display()).text_size(px(30.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(self.list_title())))
             .child(div().text_size(px(13.)).text_color(text2()).child(subtitle))
             .child(
                 div()
@@ -498,8 +498,6 @@ impl Player {
         let last = ((((off + vh) - HEADER_H - COLS_H) / ROW_H).ceil().max(0.) as usize + 1).min(n);
         let playing = self.eng.player.current_file.clone();
         let selected = if self.row_picked { self.eng.track_state.selected() } else { None };
-        let t = self.elapsed();
-        let is_playing = self.is_playing();
 
         let mut rows: Vec<AnyElement> = Vec::with_capacity(last.saturating_sub(first));
         for ix in first..last {
@@ -514,7 +512,7 @@ impl Player {
                 None => art_placeholder(40., 5.).into_any_element(),
             };
             let indicator: AnyElement = if is_cur {
-                now_playing_bars(t, is_playing).into_any_element()
+                self.now_playing_icon().into_any_element()
             } else {
                 div()
                     .text_size(px(12.))
@@ -725,17 +723,3 @@ pub(super) fn selected_bg() -> gpui::Hsla {
     hsla(0., 0., 1., 0.10)
 }
 
-/// Three little bars bouncing next to the playing song.
-pub(super) fn now_playing_bars(t: f32, playing: bool) -> Div {
-    let mut d = div().flex().items_end().gap(px(2.)).h(px(12.));
-    for i in 0..3 {
-        let h = if playing {
-            let ph = t * (5.2 + i as f32 * 1.3) + i as f32 * 1.7;
-            3. + 9. * (ph.sin() * 0.5 + 0.5)
-        } else {
-            [5., 8., 4.][i]
-        };
-        d = d.child(div().w(px(3.)).h(px(h)).rounded(px(1.)).bg(accent_h()));
-    }
-    d
-}

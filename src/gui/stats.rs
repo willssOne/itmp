@@ -21,7 +21,7 @@ fn kpi(label: &'static str, value: String, sub: String, tint: gpui::Hsla) -> Div
         .border_1()
         .border_color(separator())
         .child(div().text_size(px(11.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(tint).child(label))
-        .child(div().font_family(FONT_DISPLAY).text_size(px(24.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(value)))
+        .child(div().font_family(font_display()).text_size(px(24.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(value)))
         .child(div().truncate().text_size(px(11.5)).text_color(text3()).child(SharedString::from(sub)))
 }
 

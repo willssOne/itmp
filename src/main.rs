@@ -3359,8 +3359,11 @@ impl App {
         }
     }
 
-    fn poll_worker(&mut self) {
+    /// Applies finished background work; true if anything arrived.
+    fn poll_worker(&mut self) -> bool {
+        let mut any = false;
         while let Ok(msg) = self.rx.try_recv() {
+            any = true;
             match msg {
                 WorkerMsg::Progress(p) => self.set_notice(p),
                 WorkerMsg::ThumbReady(key, path) => {
@@ -3743,6 +3746,7 @@ impl App {
                 }
             }
         }
+        any
     }
 
     fn start_listening_session(&mut self, fname: &str) {
@@ -5668,7 +5672,7 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
     app.art = Art::detect(app.theme.bg);
 
     'tui: loop {
-        app.poll_worker();
+        let _ = app.poll_worker();
         app.tick_playback();
 
         // Atomic synchronized frame write (DEC Mode 2026) into a 256 KB BufWriter:

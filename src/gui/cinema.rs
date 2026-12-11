@@ -28,7 +28,7 @@ impl Player {
                 .child(icon("film").size(px(44.)).text_color(text3()))
                 .child(
                     div()
-                        .font_family(FONT_DISPLAY)
+                        .font_family(font_display())
                         .text_size(px(22.))
                         .font_weight(FontWeight::BOLD)
                         .child(if playing {

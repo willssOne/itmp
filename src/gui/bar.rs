@@ -83,7 +83,7 @@ impl Player {
         }
     }
 
-    fn progress(&self) -> f32 {
+    pub(super) fn progress(&self) -> f32 {
         if let Some(f) = self.seek_drag {
             return f;
         }
@@ -175,7 +175,12 @@ impl Player {
                     .group_hover(id, |s| s.h(px(5.)))
                     .rounded_full()
                     .bg(hsla(0., 0., 1., 0.16))
-                    .child(div().absolute().top_0().left_0().h_full().w(gpui::relative(frac)).rounded_full().bg(fill_c)),
+                    // In the cached bar the root paints the fill, so the bar needn't redraw as it moves.
+                    .child(if self.cur_pane.get() != 0 {
+                        self.slot(super::Slot::Progress(fill_c)).absolute().top_0().left_0().size_full()
+                    } else {
+                        div().absolute().top_0().left_0().h_full().w(gpui::relative(frac)).rounded_full().bg(fill_c)
+                    }),
             )
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 if this.eng.pb.dur > 0. {
@@ -411,7 +416,7 @@ impl Player {
         let q_c = if self.panel() == super::Panel::Queue { accent_h() } else { text2() };
         let opts_on = self.popover.as_ref().is_some_and(|p| matches!(p.kind, PopKind::Playback));
         let busy_dl = self.eng.active_job.is_some();
-        let t = self.elapsed();
+        let t = if busy_dl { self.elapsed() } else { 0. };
         let right = div()
             .flex()
             .flex_none()
@@ -496,28 +501,9 @@ impl Player {
             .border_b_1()
             .border_color(separator())
             .relative()
-            .child({
-                // A thin glow in the song's colour along the bottom edge, pulsing with the bass.
-                let c = accent_h();
-                let k = if self.is_playing() { 0.35 + 0.65 * self.eng.viz.bass.clamp(0., 1.) } else { 0.2 };
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(px(-1.))
-                    .h(px(1.))
-                    .bg(gpui::linear_gradient(
-                        90.,
-                        gpui::linear_color_stop(c.opacity(0.), 0.),
-                        gpui::linear_color_stop(c.opacity(0.9 * k), 0.5),
-                    ))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: c.opacity(0.35 * k),
-                        offset: gpui::point(px(0.), px(0.)),
-                        blur_radius: px(10.),
-                        spread_radius: px(0.),
-                    }])
-            })
+            // A thin glow in the song's colour along the bottom edge, pulsing with the bass
+            // (painted by the root every frame, see `Slot::BassLine`).
+            .child(self.slot(super::Slot::BassLine).absolute().left_0().right_0().bottom(px(-1.)).h(px(1.)))
             .child(self.transport(false, cx))
             .child(lcd)
             .child(right)
@@ -537,7 +523,7 @@ impl Player {
         // thumbnail stands in until it is ready. It drifts slowly unless motion is reduced.
         let soft = self.thumbs.backdrop(&self.eng, &cur);
         let still = reduced_motion() || self.eng.lib.ui.static_backdrop;
-        let t = self.elapsed();
+        let t = if still { 0. } else { self.elapsed() };
         let (dx, dy) = if still { (0., 0.) } else { ((t * 0.045).sin() * 46., (t * 0.031).cos() * 34.) };
         let since = self.art_changed.1.elapsed().as_secs_f32();
         let fade_in = if reduced_motion() { 1. } else { (since / 0.7).clamp(0., 1.) };
@@ -613,7 +599,7 @@ impl Player {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .child(div().truncate().font_family(FONT_DISPLAY).text_size(px(22.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(title)))
+                            .child(div().truncate().font_family(font_display()).text_size(px(22.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(title)))
                             .child({
                                 let mut row = div().flex().min_w_0().overflow_hidden().child(self.artist_links("f-ar", &artist, 16., hsla(0., 0., 1., 0.68), cx));
                                 if !album.trim().is_empty() {

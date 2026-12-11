@@ -166,10 +166,9 @@ impl Player {
             .as_deref()
             .and_then(|f| self.eng.lib.entries.get(f))
             .is_some_and(|e| e.title.eq_ignore_ascii_case(&tr.title));
-        let t = self.elapsed();
         let group = SharedString::from(format!("spec{ix}"));
         let status: AnyElement = if downloading {
-            div().size(px(8.)).rounded_full().bg(accent_h()).opacity(0.4 + 0.6 * ((t * 4.).sin() * 0.5 + 0.5)).into_any_element()
+            div().size(px(8.)).rounded_full().bg(accent_h()).opacity(0.4 + 0.6 * ((self.elapsed() * 4.).sin() * 0.5 + 0.5)).into_any_element()
         } else if queued {
             div().text_size(px(11.)).text_color(text3()).child("Queued").into_any_element()
         } else if saved {
@@ -192,7 +191,7 @@ impl Player {
                 .into_any_element()
         };
         let lead: AnyElement = if playing_now {
-            super::library::now_playing_bars(t, self.is_playing()).into_any_element()
+            self.now_playing_icon().into_any_element()
         } else {
             div()
                 .relative()
@@ -277,7 +276,7 @@ impl Player {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(div().truncate().font_family(FONT_DISPLAY).text_size(px(28.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(title)))
+            .child(div().truncate().font_family(font_display()).text_size(px(28.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(title)))
             .child(div().text_size(px(13.)).text_color(text2()).child(if busy {
                 "Searching…".to_string()
             } else if tab == SearchTab::Songs {
@@ -290,14 +289,13 @@ impl Player {
         let mut page = div().flex().flex_col().gap(px(18.)).px(px(32.)).pt(px(30.)).pb(px(40.)).child(header);
         if tab == SearchTab::Songs {
             let mut list = div().flex().flex_col().mx(px(-12.));
-            let t = self.elapsed();
             for (ix, r) in self.eng.search_results.iter().enumerate() {
                 let (title, artist) = r.song_name();
                 let saved = self.eng.is_saved(&title, &artist, r.seconds());
                 let thumb = self.eng.thumbs.get(&format!("yt:{}", r.id)).cloned();
                 let downloading = self.eng.active_job.as_ref().is_some_and(|j| j.title == title && j.artist == artist);
                 let status: AnyElement = if downloading {
-                    div().size(px(8.)).rounded_full().bg(accent_h()).opacity(0.4 + 0.6 * ((t * 4.).sin() * 0.5 + 0.5)).into_any_element()
+                    div().size(px(8.)).rounded_full().bg(accent_h()).opacity(0.4 + 0.6 * ((self.elapsed() * 4.).sin() * 0.5 + 0.5)).into_any_element()
                 } else if saved {
                     div().text_size(px(11.)).text_color(text3()).child("In Library").into_any_element()
                 } else {
@@ -415,7 +413,7 @@ impl Player {
                     .gap(px(6.))
                     .pb(px(8.))
                     .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(text3()).child("ARTIST"))
-                    .child(div().truncate().font_family(FONT_DISPLAY).text_size(px(42.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(prof.name.clone())))
+                    .child(div().truncate().font_family(font_display()).text_size(px(42.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(prof.name.clone())))
                     .child(div().text_size(px(13.)).text_color(text2()).child(SharedString::from(meta.join("  ·  "))))
                     .child(
                         div()
@@ -520,7 +518,7 @@ impl Player {
                     .gap(px(6.))
                     .pb(px(6.))
                     .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(text3()).child(det.type_badge()))
-                    .child(div().font_family(FONT_DISPLAY).text_size(px(34.)).line_height(px(40.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(det.title.clone())))
+                    .child(div().font_family(font_display()).text_size(px(34.)).line_height(px(40.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(det.title.clone())))
                     .child(
                         div()
                             .id("al-artist")

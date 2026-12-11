@@ -12,7 +12,7 @@ use gpui::{
     div, hsla, img, prelude::*, px, AnyElement, ClickEvent, Context, Div, Hsla, MouseButton, ObjectFit, SharedString, Stateful,
 };
 
-use super::{fade_up_delayed, library::now_playing_bars, style::*, Player};
+use super::{fade_up_delayed, style::*, Player};
 use crate::{PlayContextSource, View};
 
 /// What the main area shows when it isn't one of the engine's own views.
@@ -544,14 +544,12 @@ impl Player {
     ) -> AnyElement {
         let Some(e) = self.eng.lib.entries.get(fname).cloned() else { return div().into_any_element() };
         let playing = self.eng.player.current_file.as_deref() == Some(fname);
-        let t = self.elapsed();
-        let is_playing = self.is_playing();
         let group = SharedString::from(format!("{id}g{ix}"));
         let f_play = fname.to_string();
         let f_menu = fname.to_string();
         let f_like = fname.to_string();
         let lead: AnyElement = if playing {
-            now_playing_bars(t, is_playing).into_any_element()
+            self.now_playing_icon().into_any_element()
         } else if show_art {
             match self.thumbs.get(&self.eng, fname) {
                 Some(p) => img(p).size(px(36.)).rounded(px(5.)).object_fit(ObjectFit::Cover).into_any_element(),
@@ -644,7 +642,7 @@ impl Player {
     }
 
     fn section(title: &str) -> Div {
-        div().pt(px(12.)).pb(px(2.)).font_family(FONT_DISPLAY).text_size(px(20.)).font_weight(gpui::FontWeight::BOLD).child(title.to_string())
+        div().pt(px(12.)).pb(px(2.)).font_family(font_display()).text_size(px(20.)).font_weight(gpui::FontWeight::BOLD).child(title.to_string())
     }
 
     fn hero_buttons(&self, prefix: &'static str, ctx: Vec<String>, src: PlayContextSource, cx: &mut Context<Self>) -> Div {
@@ -686,7 +684,7 @@ impl Player {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(div().font_family(FONT_DISPLAY).text_size(px(30.)).font_weight(gpui::FontWeight::BOLD).child(title.to_string()))
+            .child(div().font_family(font_display()).text_size(px(30.)).font_weight(gpui::FontWeight::BOLD).child(title.to_string()))
             .child(div().text_size(px(13.)).text_color(text2()).child(sub))
     }
 
@@ -707,24 +705,10 @@ impl Player {
         };
         let epoch = self.view_epoch;
         let glow = self.eng.player.current_file.clone().and_then(|f| self.thumbs.tint(&self.eng, &f)).unwrap_or(accent_h());
-        let breathe = if reduced_motion() { 0.5 } else { (self.elapsed() * 0.6).sin() * 0.5 + 0.5 };
         let mut page = div().relative().flex().flex_col().gap(px(14.)).px(px(32.)).pt(px(34.)).pb(px(40.));
         page = page
-            .child(
-                div()
-                    .absolute()
-                    .top(px(-60.))
-                    .left(px(-80.))
-                    .w(px(520.))
-                    .h(px(200.))
-                    .rounded_full()
-                    .shadow(vec![gpui::BoxShadow {
-                        color: glow.opacity(0.22 + 0.1 * breathe),
-                        offset: gpui::point(px(0.), px(0.)),
-                        blur_radius: px(160.),
-                        spread_radius: px(10.),
-                    }]),
-            )
+            // Breathing glow in the song's colour (painted by the root, see `glow_slot`).
+            .child(self.glow_slot(glow).absolute().top(px(-60.)).left(px(-80.)).w(px(520.)).h(px(200.)))
             .child(fade_up_delayed(Self::page_header(greet, "Listen Now".into()), ("home-h", epoch), 420, 0, 16.));
 
         // Pick up where you left off (only before anything plays this session).
@@ -1043,7 +1027,7 @@ impl Player {
                     .min_w_0()
                     .gap(px(6.))
                     .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(text3()).child(if files.len() <= 3 { "SINGLE / EP" } else { "ALBUM" }))
-                    .child(div().font_family(FONT_DISPLAY).text_size(px(34.)).line_height(px(40.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(title.clone())))
+                    .child(div().font_family(font_display()).text_size(px(34.)).line_height(px(40.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(title.clone())))
                     .child(self.artist_links("la-artist", &artist, 18., accent_h(), cx))
                     .child(div().text_size(px(12.5)).text_color(text2()).child(SharedString::from(meta.join("  ·  "))))
                     .when_some(world, |d, w| d.child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(text3()).child(icon("headphones").size(px(12.)).text_color(text3())).child(SharedString::from(w))))
@@ -1131,7 +1115,7 @@ impl Player {
                     .gap(px(6.))
                     .pb(px(6.))
                     .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(text3()).child("ARTIST"))
-                    .child(div().truncate().font_family(FONT_DISPLAY).text_size(px(42.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(name.clone())))
+                    .child(div().truncate().font_family(font_display()).text_size(px(42.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(name.clone())))
                     .child(div().text_size(px(13.)).text_color(text2()).child(format!(
                         "{} songs · {} albums in your library{}",
                         files.len(),

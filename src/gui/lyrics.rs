@@ -20,9 +20,10 @@ const ANCHOR: f32 = 0.34;
 
 pub struct LyricsAnim {
     offset: f32,
-    /// Per line: (window y of top, height), measured after layout.
-    tops: Rc<RefCell<Vec<(f32, f32)>>>,
+    /// Per line: (window y of top, height, column width the height was measured at).
+    tops: Rc<RefCell<Vec<(f32, f32, f32)>>>,
     col_top: Rc<Cell<f32>>,
+    col_w: Rc<Cell<f32>>,
     viewport: Rc<Cell<f32>>,
     emph: Vec<f32>,
     file: Option<String>,
@@ -36,6 +37,7 @@ impl LyricsAnim {
             offset: 0.,
             tops: Rc::new(RefCell::new(Vec::new())),
             col_top: Rc::new(Cell::new(0.)),
+            col_w: Rc::new(Cell::new(0.)),
             viewport: Rc::new(Cell::new(500.)),
             emph: Vec::new(),
             file: None,
@@ -46,7 +48,7 @@ impl LyricsAnim {
 
     fn line_center(&self, i: usize) -> Option<f32> {
         let tops = self.tops.borrow();
-        let (top, h) = *tops.get(i)?;
+        let (top, h, _) = *tops.get(i)?;
         if h <= 0. {
             return None;
         }
@@ -113,6 +115,15 @@ impl LyricsAnim {
 
 fn active_line(eng: &Engine, pos: f64) -> Option<usize> {
     eng.lrc_lines.iter().rposition(|l| l.time_sec <= pos)
+}
+
+/// True while the line being sung has a word-by-word fill that is still moving.
+pub(super) fn karaoke_moving(eng: &Engine, pos: f64) -> bool {
+    let Some(line) = active_line(eng, pos).and_then(|i| eng.lrc_lines.get(i)) else { return false };
+    match (line.words.first(), line.words.last()) {
+        (Some(first), Some(last)) => pos >= first.start - 0.3 && pos <= last.end + 0.5,
+        _ => false,
+    }
 }
 
 fn lerp_a(a: Hsla, b: Hsla, t: f32) -> Hsla {
@@ -353,9 +364,22 @@ impl Player {
         let tops = anim.tops.clone();
         {
             let mut t = tops.borrow_mut();
-            t.resize(lines.len(), (0., 0.));
+            t.resize(lines.len(), (0., 0., 0.));
         }
+        // Lines well outside the viewport are laid out as empty boxes of their measured height:
+        // the panel redraws every frame while a line is being sung, and laying out every line of
+        // the song each time was most of its cost.
+        let measured = tops.borrow().clone();
+        let (vp, ctop, cw) = (anim.viewport.get(), anim.col_top.get(), anim.col_w.get());
+        let offscreen = |i: usize| -> Option<f32> {
+            let (top, h, w) = *measured.get(i)?;
+            let y = top - ctop - anim.offset;
+            // Positions are relative to the column, and the offset is this frame's: a small margin will do.
+            let far = y + h < -60. || y > vp + 60.;
+            (h > 0. && w == cw && far && active != Some(i) && anim.emph.get(i).copied().unwrap_or(0.) == 0.).then_some(h)
+        };
         let col_top = anim.col_top.clone();
+        let col_w = anim.col_w.clone();
         let offset = anim.offset;
         let manual = anim.manual.is_some();
 
@@ -368,9 +392,36 @@ impl Player {
             .flex_col()
             .gap(px(if full { 10. } else { 6. }))
             .pb(px(400.))
-            .child(canvas(move |b, _, _| col_top.set(f32::from(b.origin.y)), |_, _, _, _| {}).h(px(0.)).w_full());
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        col_top.set(f32::from(b.origin.y));
+                        col_w.set(f32::from(b.size.width));
+                    },
+                    |_, _, _, _| {},
+                )
+                .h(px(0.))
+                .w_full(),
+            );
 
         for (i, line) in lines.iter().enumerate() {
+            if let Some(h) = offscreen(i) {
+                let tops_i = tops.clone();
+                col = col.child(
+                    div().id(("lyr", i)).flex_none().h(px(h)).child(
+                        canvas(
+                            move |b, _, _| {
+                                if let Some(slot) = tops_i.borrow_mut().get_mut(i) {
+                                    slot.0 = f32::from(b.origin.y);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .size_full(),
+                    ),
+                );
+                continue;
+            }
             let e = anim.emph.get(i).copied().unwrap_or(0.);
             // While scrolling by hand everything stays readable.
             // Lines fade a little more the further they are from the one being sung
@@ -435,7 +486,7 @@ impl Player {
                     .rounded(px(12.))
                     .cursor_pointer()
                     .hover(|s| s.bg(white(0.06)))
-                    .font_family(FONT_DISPLAY)
+                    .font_family(font_display())
                     .text_size(px(font_px))
                     .line_height(px(font_px * 1.22))
                     .font_weight(gpui::FontWeight::BOLD)
@@ -443,7 +494,7 @@ impl Player {
                         canvas(
                             move |b, _, _| {
                                 if let Some(slot) = tops_i.borrow_mut().get_mut(i) {
-                                    *slot = (f32::from(b.origin.y), f32::from(b.size.height));
+                                    *slot = (f32::from(b.origin.y), f32::from(b.size.height), f32::from(b.size.width));
                                 }
                             },
                             |_, _, _, _| {},
