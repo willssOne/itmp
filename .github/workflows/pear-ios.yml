@@ -1,0 +1,24 @@
+name: Pear Music iPhone
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/pear-ios.yml'
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: brew install xcodegen
+      - run: bash ios/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PearMusic-unsigned
+          path: ios/PearMusic.ipa
+          if-no-files-found: error
