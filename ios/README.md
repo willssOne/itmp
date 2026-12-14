@@ -45,7 +45,7 @@ Ogg, WMA, MKA, MP4 and MKV audio is converted to AAC in a temporary M4A
 file. Originals stay on the PC. This is a one-way copy, with no deletion
 or automatic synchronization. The + button also imports audio from Files.
 
-## Pear Music 2.0
+## Pear Music 2.1
 
 Tap the mini player for full-screen artwork, lyrics, the queue or Cinema.
 Use the sliders button to open ten-band EQ, presets, speed, pitch and volume.
@@ -77,6 +77,50 @@ song title and artist to LRCLIB and saves a matched result on the device.
 
 The build runs Swift catalog checks and validates the icon, arm64 executable
 and archive. On the iPhone, update in place via iloader. Confirm the Replay
-screen says 2.0, then play two tracks, lock the device, test seek and skip,
+screen says 2.1, then play two tracks, lock the device, test seek and skip,
 unplug headphones and inspect the queue. Try a USB track with word timings,
 tap a lyric, change EQ, then reopen the app to verify persistence.
+
+## Devices and Listen Together
+
+On Linux use **Pear Music Connect** instead of the standard desktop launcher
+for a shared session. It opens the desktop player and a private QR code.
+On iPhone open **Home → Devices** (the AirPlay-style symbol) → **Pair PC**.
+Allow camera and local network access and scan the code. The PC may use
+Ethernet if the phone's Wi-Fi is on the same local subnet.
+
+The phone now controls the desktop queue. Use the mini player or Devices
+sheet to change tracks. The sliders in Devices seek and adjust PC volume.
+Previous follows the desktop rule of restarting a track after four seconds.
+Select **Listen together** to hear the current track on both devices.
+The PC provides temporary AAC audio over the LAN. Loading can take several
+seconds on each new track. The phone follows the desktop clock and corrects
+drift. Move Phone timing to the right if the iPhone is behind. Bluetooth
+latency, network delays, iOS suspension and buffering can affect sync.
+Keep the app open. The PC's EQ and other output effects aren't transmitted.
+
+Select **This iPhone** to disconnect, or tap a local song to switch to local
+playback. Pairing is in memory. Restart Connect for a new QR code. Closing
+the desktop player ends the session. The regular launcher never starts the
+bridge. The Connect launcher binds TCP 5000 on the default private IPv4
+interface, restricts clients to its local subnet and uses a fresh TLS
+certificate and random session token. The code contains the token and
+certificate fingerprint. Keep it private. No cloud account is used.
+
+### Building the optional Linux companion
+
+Use a working Pear Music desktop source tree with the native player and
+its Rust dependencies cached. From the iPhone checkout, run:
+
+```sh
+bash ios/connect/build.sh /path/to/desktop/itmp
+bash ios/connect/install.sh
+/usr/bin/python3 -B ios/connect/test_bridge.py
+```
+
+The build stages a copy under ~/.cache/pear-connect, adds a private Unix
+socket to the playback loop, and installs a separate executable. It needs
+the desktop build dependencies, mold, Python 3, GTK 4 with PyGObject, iproute2,
+ffmpeg, OpenSSL, qrencode and zenity. The smoke test uses a temporary library,
+two silent tracks and loopback TLS. iOS 26.1+ uses the native tab accessory.
+For local iOS builds use Xcode 26.3 or later.
