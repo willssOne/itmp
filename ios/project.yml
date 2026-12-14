@@ -4,14 +4,14 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
-    sources: [PearMusic.swift]
+    sources: [PearMusic.swift, Search.swift]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.pearmusic.localplayer
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.1"
+        CURRENT_PROJECT_VERSION: "2"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Pear Music
         INFOPLIST_KEY_UILaunchScreen_Generation: YES

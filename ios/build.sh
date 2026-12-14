@@ -11,6 +11,8 @@ mkdir "$out/Payload"
 app="$out/Payload/PearMusic.app"
 cp -R "$out/build/Build/Products/Release-iphoneos/PearMusic.app" "$app"
 plutil -insert UIBackgroundModes -json '["audio"]' "$app/Info.plist"
+plutil -insert UIFileSharingEnabled -bool YES "$app/Info.plist"
+plutil -insert LSSupportsOpeningDocumentsInPlace -bool YES "$app/Info.plist"
 plutil -lint "$app/Info.plist"
 test -x "$app/PearMusic"
 xcrun lipo "$app/PearMusic" -verify_arch arm64
