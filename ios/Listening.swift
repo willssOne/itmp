@@ -4,7 +4,18 @@ struct Mini: View {
     @ObservedObject var player: Player
     let open: () -> Void
     var body: some View {
-        if let url = player.current {
+        OutputBar(devices: player.devices, player: player, open: open)
+    }
+}
+
+struct OutputBar: View {
+    @ObservedObject var devices: Devices
+    @ObservedObject var player: Player
+    let open: () -> Void
+    var body: some View {
+        if devices.active != nil {
+            RemoteBar(devices: devices).padding().background(.regularMaterial)
+        } else if let url = player.current {
             HStack(spacing: 12) {
                 Button(action: open) {
                     HStack {

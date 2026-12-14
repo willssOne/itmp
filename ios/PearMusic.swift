@@ -49,6 +49,7 @@ final class Player: NSObject, ObservableObject {
     @Published var semitones: Float = 0 { didSet { pitch.pitch = semitones * 100 } }
     @Published var volume: Float = 1 { didSet { node.volume = volume } }
     let folder = URL.documentsDirectory.appending(path: "Music")
+    let devices = Devices()
     let meter = Meter()
     let frequencies: [Float] = [31,62,125,250,500,1000,2000,4000,8000,16000]
     private let engine = AVAudioEngine()
@@ -202,6 +203,7 @@ final class Player: NSObject, ObservableObject {
         do {
             let next = try AVAudioFile(forReading: url)
             guard next.length > 0, next.length <= Int64(UInt32.max) else { throw URLError(.cannotDecodeContentData) }
+            if devices.active != nil { devices.disconnect() }
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback)
             try session.setActive(true)
@@ -278,6 +280,10 @@ final class Player: NSObject, ObservableObject {
     }
 
     func toggle() {
+        if devices.active != nil {
+            devices.send(devices.state?.playing == true ? "pause" : "play")
+            return
+        }
         guard let current else { return }
         if playing {
             account()
@@ -299,6 +305,7 @@ final class Player: NSObject, ObservableObject {
     }
 
     func skip(_ delta: Int) {
+        if devices.active != nil { devices.send(delta > 0 ? "next" : "previous"); return }
         guard let current, let index = queue.firstIndex(of: current), !queue.isEmpty else { return }
         play(queue[(index + delta + queue.count) % queue.count])
     }
@@ -327,7 +334,7 @@ final class Player: NSObject, ObservableObject {
     }
 
     func publish() {
-        guard let current, file != nil else { return }
+        guard devices.active == nil, let current, file != nil else { return }
         let item = info(current)
         var values: [String:Any] = [
             MPMediaItemPropertyTitle: item.title, MPMediaItemPropertyArtist: item.artist,
@@ -353,8 +360,8 @@ final class Player: NSObject, ObservableObject {
                 return .success
             }
         }
-        bind(commands.playCommand) { if !$0.playing { $0.toggle() } }
-        bind(commands.pauseCommand) { if $0.playing { $0.toggle() } }
+        bind(commands.playCommand) { if $0.devices.active != nil { $0.devices.send("play") } else if !$0.playing { $0.toggle() } }
+        bind(commands.pauseCommand) { if $0.devices.active != nil { $0.devices.send("pause") } else if $0.playing { $0.toggle() } }
         bind(commands.togglePlayPauseCommand) { $0.toggle() }
         bind(commands.nextTrackCommand) { $0.skip(1) }
         bind(commands.previousTrackCommand) { $0.skip(-1) }
@@ -370,12 +377,12 @@ final class Player: NSObject, ObservableObject {
     @objc nonisolated func interrupted(_ note: Notification) {
         guard let kind = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               kind == AVAudioSession.InterruptionType.began.rawValue else { return }
-        Task { @MainActor in if self.playing { self.toggle() } }
+        Task { @MainActor in if self.devices.together { self.devices.listen(false) } else if self.playing { self.toggle() } }
     }
 
     @objc nonisolated func routeChanged(_ note: Notification) {
         guard let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
               reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
-        Task { @MainActor in if self.playing { self.toggle() } }
+        Task { @MainActor in if self.devices.together { self.devices.listen(false) } else if self.playing { self.toggle() } }
     }
 }
