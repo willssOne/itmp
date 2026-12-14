@@ -1,38 +1,190 @@
 import SwiftUI
 import AVFoundation
-import UniformTypeIdentifiers
+import MediaPlayer
 
 @main
 struct PearMusic: App {
-    var body: some Scene {
-        WindowGroup { Library() }
+    var body: some Scene { WindowGroup { Library() } }
+}
+
+struct Timing: Codable {
+    let t: Double
+    let words: [[Double]]
+}
+
+struct Details: Codable {
+    var title: String
+    var artist: String
+    var album = ""
+    var cover: Data?
+    var lyrics: String?
+    var lines: [Timing]?
+    var liked: Bool?
+    var plays: Int?
+    var offset: Double?
+}
+
+extension URL {
+    var key: String { lastPathComponent }
+    var sidecar: URL { appendingPathExtension("pear.json") }
+}
+
+struct History: Codable {
+    var likes = [String:Bool]()
+    var counts = [String:Int]()
+    var dates = [String:Date]()
+    var lists = [String:[String]]()
+    var offsets = [String:Double]()
+    var hidden = Set<String>()
+    var queue = [String]()
+    var last: String?
+    var position = 0.0
+    var seconds = 0.0
+    var gains = Array(repeating: Float(0), count: 10)
+}
+
+final class Meter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var levels = [CGFloat]()
+    func sample(_ buffer: AVAudioPCMBuffer) {
+        guard let data = buffer.floatChannelData?[0] else { return }
+        let count = Int(buffer.frameLength)
+        guard count >= 32 else { return }
+        let step = count / 32
+        var peaks = [CGFloat]()
+        for bin in 0..<32 {
+            var peak: Float = 0
+            for i in bin*step..<(bin+1)*step { peak = max(peak, abs(data[i])) }
+            peaks.append(CGFloat(min(1, sqrt(peak))))
+        }
+        lock.lock()
+        levels = peaks
+        lock.unlock()
+    }
+    func read() -> [CGFloat] {
+        lock.lock()
+        defer { lock.unlock() }
+        return levels
     }
 }
 
 @MainActor
-final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
+final class Player: NSObject, ObservableObject {
     @Published var tracks: [URL] = []
     @Published var current: URL?
     @Published var error: String?
     @Published var importing = false
     @Published var downloading: Set<String> = []
-    private var audio: AVAudioPlayer?
+    @Published var details = [URL:Details]()
+    @Published var state = History()
+    @Published var queue = [URL]()
+    @Published var playing = false
+    @Published var shuffle = false
+    @Published var repeatMode = 0
+    @Published var rate: Float = 1 { didSet { pitch.rate = rate; publish() } }
+    @Published var semitones: Float = 0 { didSet { pitch.pitch = semitones * 100 } }
+    @Published var volume: Float = 1 { didSet { node.volume = volume } }
     let folder = URL.documentsDirectory.appending(path: "Music")
+    let meter = Meter()
+    let frequencies: [Float] = [31,62,125,250,500,1000,2000,4000,8000,16000]
+    private let engine = AVAudioEngine()
+    private let node = AVAudioPlayerNode()
+    private let eq = AVAudioUnitEQ(numberOfBands: 10)
+    private let pitch = AVAudioUnitTimePitch()
+    private var file: AVAudioFile?
+    private var base = 0.0
+    private var generation = 0
+    private var started: Date?
+    private var sidecars = Set<URL>()
+    private let artCache = NSCache<NSURL,UIImage>()
 
     override init() {
         super.init()
+        if let data = UserDefaults.standard.data(forKey: "library"),
+           let history = try? JSONDecoder().decode(History.self, from: data) { state = history }
+        artCache.countLimit = 64
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             reload()
         } catch { self.error = error.localizedDescription }
+        engine.attach(node)
+        engine.attach(eq)
+        engine.attach(pitch)
+        for (i, band) in eq.bands.enumerated() {
+            band.filterType = .parametric
+            band.frequency = frequencies[i]
+            band.bandwidth = 1
+            band.bypass = false
+            band.gain = state.gains[i]
+        }
+        let monitor = meter
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+            monitor.sample(buffer)
+        }
+        registerControls()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(interrupted), name: AVAudioSession.interruptionNotification, object: nil)
+        center.addObserver(self, selector: #selector(routeChanged), name: AVAudioSession.routeChangeNotification, object: nil)
+        queue = resolve(state.queue)
+        if let last = tracks.first(where: { $0.key == state.last }) {
+            current = last
+            base = state.position
+        }
     }
+
+    func resolve(_ names: [String]) -> [URL] {
+        let index = Dictionary(tracks.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        return names.compactMap { index[$0] }
+    }
+
+    func save() {
+        state.queue = queue.map(\.key)
+        state.last = current?.key
+        state.position = position
+        if let data = try? JSONEncoder().encode(state) { UserDefaults.standard.set(data, forKey: "library") }
+    }
+
+    func info(_ url: URL) -> Details {
+        if let known = details[url] { return known }
+        var name = url.deletingPathExtension().lastPathComponent
+        if name.hasSuffix("]"), let bracket = name.range(of: " [", options: .backwards) {
+            name = String(name[..<bracket.lowerBound])
+        }
+        let parts = name.components(separatedBy: " – ")
+        return Details(title: parts.last ?? name, artist: parts.count > 1 ? parts[0] : "Unknown artist")
+    }
+
+    func art(_ url: URL) -> UIImage? {
+        if let cached = artCache.object(forKey: url as NSURL) { return cached }
+        guard let data = details[url]?.cover, let image = UIImage(data: data) else { return nil }
+        artCache.setObject(image, forKey: url as NSURL)
+        return image
+    }
+
+    func liked(_ url: URL) -> Bool { state.likes[url.key] ?? details[url]?.liked ?? false }
+    func count(_ url: URL) -> Int { (state.counts[url.key] ?? 0) + (details[url]?.plays ?? 0) }
+    func love(_ url: URL) { state.likes[url.key] = !liked(url); save() }
 
     func reload() {
         do {
-            let files = try FileManager.default.contentsOfDirectory(
-                at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles
-            ).filter { ["mp3","aac","m4a","wav","aif","aiff","caf","flac","alac"].contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-            if files != tracks { tracks = files }
+            let all = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+            let files = all.filter { ["mp3","aac","m4a","wav","aif","aiff","caf","flac","alac"].contains($0.pathExtension.lowercased()) }
+                .sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
+            let extras = Set(all.filter { $0.key.hasSuffix(".pear.json") })
+            if extras != sidecars || files != tracks {
+                let added = extras.subtracting(sidecars)
+                sidecars = extras
+                var next = details.filter { extras.contains($0.key.sidecar) }
+                for url in files where added.contains(url.sidecar) || (next[url] == nil && extras.contains(url.sidecar)) {
+                    if let data = try? Data(contentsOf: url.sidecar),
+                       let item = try? JSONDecoder().decode(Details.self, from: data) { next[url] = item }
+                }
+                details = next
+                tracks = files
+                queue.removeAll { !files.contains($0) }
+                if let current, !files.contains(current) { clear() }
+                if file != nil { publish() }
+            }
         } catch { self.error = error.localizedDescription }
     }
 
@@ -45,9 +197,9 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 do {
-                    let target = destination.appendingPathComponent(url.lastPathComponent)
+                    let target = destination.appendingPathComponent(url.key)
                     try FileManager.default.copyItem(at: url, to: target)
-                } catch { failures.append("\(url.lastPathComponent) — \(error.localizedDescription)") }
+                } catch { failures.append("\(url.key) — \(error.localizedDescription)") }
             }
             return failures
         }.value
@@ -56,181 +208,206 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if !failures.isEmpty { error = failures.joined(separator: "\n") }
     }
 
-    func play(_ url: URL) {
+    func remove(_ url: URL) {
         do {
-            let next = try AVAudioPlayer(contentsOf: url)
-            next.delegate = self
+            try FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: url.sidecar)
+            artCache.removeObject(forKey: url as NSURL)
+            for name in Array(state.lists.keys) { state.lists[name]?.removeAll { $0 == url.key } }
+            reload()
+            save()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    var duration: Double {
+        guard let file else { return 0 }
+        return Double(file.length) / file.processingFormat.sampleRate
+    }
+
+    var position: Double {
+        guard let time = node.lastRenderTime, let value = node.playerTime(forNodeTime: time),
+              value.sampleRate > 0 else { return base }
+        return min(duration, max(0, base + Double(value.sampleTime) / value.sampleRate))
+    }
+
+    func play(_ url: URL, in selection: [URL]? = nil, from start: Double = 0) {
+        do {
+            let next = try AVAudioFile(forReading: url)
+            guard next.length > 0, next.length <= Int64(UInt32.max) else { throw URLError(.cannotDecodeContentData) }
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback)
             try session.setActive(true)
-            guard next.play() else { error = "Cannot play \(url.lastPathComponent)"; return }
-            audio?.stop()
-            audio = next
+            account()
+            generation += 1
+            node.stop()
+            engine.stop()
+            playing = false
+            file = next
             current = url
-        } catch { self.error = "\(url.lastPathComponent) — \(error.localizedDescription)" }
+            if let selection { queue = selection }
+            if !queue.contains(url) { queue = tracks }
+            let format = next.processingFormat
+            engine.connect(node, to: eq, format: format)
+            engine.connect(eq, to: pitch, format: format)
+            engine.connect(pitch, to: engine.mainMixerNode, format: format)
+            try engine.start()
+            schedule(start, run: true)
+            state.counts[url.key, default: 0] += 1
+            state.dates[url.key] = Date()
+            save()
+        } catch { self.error = "\(url.key) — \(error.localizedDescription)" }
     }
 
-    func remove(_ offsets: IndexSet) {
-        for index in offsets {
-            let url = tracks[index]
-            do {
-                try FileManager.default.removeItem(at: url)
-                if current == url {
-                    audio?.stop()
-                    audio = nil
-                    current = nil
-                    try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-                }
-            } catch { self.error = error.localizedDescription }
+    private func schedule(_ seconds: Double, run: Bool) {
+        guard let file else { return }
+        generation += 1
+        let token = generation
+        node.stop()
+        base = max(0, min(seconds, duration - 0.01))
+        let frame = AVAudioFramePosition(base * file.processingFormat.sampleRate)
+        node.scheduleSegment(file, startingFrame: frame, frameCount: AVAudioFrameCount(file.length - frame),
+                             at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.generation == token, self.playing else { return }
+                self.finish()
+            }
         }
-        reload()
+        playing = run
+        if run { node.play(); started = Date() }
+        publish()
     }
 
-    var playing: Bool { audio?.isPlaying == true }
-    var duration: Double { audio?.duration ?? 0 }
-    var position: Double { audio?.currentTime ?? 0 }
+    private func account() {
+        if let started { state.seconds += max(0, Date().timeIntervalSince(started)) }
+        started = nil
+    }
 
-    func seek(_ seconds: Double) { audio?.currentTime = seconds }
+    private func finish() {
+        account()
+        if repeatMode == 2, let current { play(current) }
+        else if repeatMode == 1 || current != queue.last { skip(1) }
+        else { schedule(0, run: false); save() }
+    }
+
+    func clear() {
+        generation += 1
+        account()
+        node.stop()
+        engine.stop()
+        playing = false
+        current = nil
+        file = nil
+        base = 0
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    func seek(_ seconds: Double) {
+        guard file != nil else { return }
+        account()
+        schedule(seconds, run: playing)
+        save()
+    }
 
     func toggle() {
-        if playing { audio?.pause() }
-        else if audio?.play() != true, let current { play(current) }
+        guard let current else { return }
+        if playing {
+            account()
+            node.pause()
+            playing = false
+        } else if file == nil || !engine.isRunning {
+            play(current, from: position)
+            return
+        } else {
+            do {
+                try AVAudioSession.sharedInstance().setActive(true)
+                node.play()
+                playing = true
+                started = Date()
+            } catch { self.error = error.localizedDescription }
+        }
+        publish()
+        save()
     }
 
     func skip(_ delta: Int) {
-        guard let current, let index = tracks.firstIndex(of: current) else { return }
-        play(tracks[(index + delta + tracks.count) % tracks.count])
+        guard let current, let index = queue.firstIndex(of: current), !queue.isEmpty else { return }
+        play(queue[(index + delta + queue.count) % queue.count])
     }
 
-    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        let id = ObjectIdentifier(player)
-        Task { @MainActor in
-            guard let audio = self.audio, ObjectIdentifier(audio) == id else { return }
-            audio.currentTime = 0
-            if !flag { self.error = "Playback interrupted." }
-            else if self.current != self.tracks.last { self.skip(1) }
-            else { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+    func randomize(_ urls: [URL]) {
+        let eligible = urls.filter { !state.hidden.contains($0.key) }.shuffled()
+        guard let first = eligible.first else { error = "No songs available to shuffle."; return }
+        shuffle = true
+        play(first, in: eligible)
+    }
+
+    func enqueue(_ url: URL) {
+        guard let current else { play(url); return }
+        guard current != url else { return }
+        queue.removeAll { $0 == url }
+        let index = queue.firstIndex(of: current) ?? -1
+        queue.insert(url, at: index + 1)
+        save()
+    }
+
+    func setEQ(_ gains: [Float]) {
+        state.gains = gains
+        for (i, band) in eq.bands.enumerated() { band.gain = gains[i] }
+        eq.globalGain = -max(0, gains.max() ?? 0)
+        save()
+    }
+
+    func publish() {
+        guard let current, file != nil else { return }
+        let item = info(current)
+        var values: [String:Any] = [
+            MPMediaItemPropertyTitle: item.title, MPMediaItemPropertyArtist: item.artist,
+            MPMediaItemPropertyAlbumTitle: item.album, MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
+            MPNowPlayingInfoPropertyPlaybackRate: playing ? Double(rate) : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyPlaybackQueueCount: queue.count,
+            MPNowPlayingInfoPropertyPlaybackQueueIndex: queue.firstIndex(of: current) ?? 0
+        ]
+        if let image = art(current) ?? UIImage(named: "PearCover") {
+            values[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = values
+    }
+
+    private func registerControls() {
+        let commands = MPRemoteCommandCenter.shared()
+        func bind(_ command: MPRemoteCommand, _ action: @escaping @MainActor (Player) -> Void) {
+            command.isEnabled = true
+            command.addTarget { [weak self] _ in
+                Task { @MainActor in if let self { action(self) } }
+                return .success
+            }
+        }
+        bind(commands.playCommand) { if !$0.playing { $0.toggle() } }
+        bind(commands.pauseCommand) { if $0.playing { $0.toggle() } }
+        bind(commands.togglePlayPauseCommand) { $0.toggle() }
+        bind(commands.nextTrackCommand) { $0.skip(1) }
+        bind(commands.previousTrackCommand) { $0.skip(-1) }
+        commands.changePlaybackPositionCommand.isEnabled = true
+        commands.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let seek = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let time = seek.positionTime
+            Task { @MainActor in self?.seek(time) }
+            return .success
         }
     }
-}
 
-struct Library: View {
-    @StateObject private var player = Player()
-    @State private var picker = false
-    @Environment(\.scenePhase) private var phase
-    @State private var online = false
-    @State private var query = ""
-    @State private var help = false
-
-    private var matches: [URL] {
-        let terms = query.split(separator: " ")
-        return player.tracks.filter { url in
-            terms.allSatisfy { url.lastPathComponent.localizedStandardContains(String($0)) }
-        }
+    @objc nonisolated func interrupted(_ note: Notification) {
+        guard let kind = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              kind == AVAudioSession.InterruptionType.began.rawValue else { return }
+        Task { @MainActor in if self.playing { self.toggle() } }
     }
 
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                Picker("Search in", selection: $online) {
-                    Text("Library").tag(false)
-                    Text("Online").tag(true)
-                }.pickerStyle(.segmented).padding(.horizontal).padding(.bottom, 8)
-                if online {
-                    OnlineSearch(query: query, player: player)
-                } else {
-                    library
-                }
-            }
-            .searchable(text: $query, prompt: online ? "Song or artist" : "Search library")
-            .onChange(of: phase) { _, value in if value == .active { player.reload() } }
-            .task(id: phase) {
-                guard phase == .active else { return }
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
-                    player.reload()
-                }
-            }
-            .navigationTitle("Pear Music")
-            .toolbar {
-                Button("USB transfer", systemImage: "desktopcomputer") { help = true }
-                Button("Import audio", systemImage: "plus") { picker = true }
-                    .disabled(player.importing)
-            }
-            .alert("Import from Linux", isPresented: $help) {
-                Button("Refresh library") { player.reload(); online = false; query = "" }
-                Button("Close", role: .cancel) {}
-            } message: {
-                Text("Unlock this iPhone, connect it by USB and trust your PC. Open Pear Music USB on Linux and choose songs. New songs appear automatically in Library.")
-            }
-            .safeAreaInset(edge: .bottom) {
-                controls
-            }
-            .fileImporter(isPresented: $picker, allowedContentTypes: [.audio],
-                          allowsMultipleSelection: true) { result in
-                do {
-                    let urls = try result.get()
-                    Task { await player.add(urls); online = false; query = "" }
-                } catch { player.error = error.localizedDescription }
-            }
-            .alert("Pear Music", isPresented: Binding(get: { player.error != nil },
-                                                      set: { if !$0 { player.error = nil } })) {
-                Button("OK") { player.error = nil }
-            } message: { Text(player.error ?? "") }
-        }.tint(.green)
-    }
-
-
-    private var library: some View {
-        List {
-                ForEach(matches, id: \.self) { url in
-                    Button { player.play(url) } label: {
-                        Label(url.deletingPathExtension().lastPathComponent,
-                              systemImage: player.current == url ? "waveform" : "music.note")
-                            .foregroundStyle(player.current == url ? Color.green : Color.primary)
-                    }
-                }.onDelete { offsets in
-                    let selected = Set(offsets.map { matches[$0] })
-                    player.remove(IndexSet(player.tracks.indices.filter { selected.contains(player.tracks[$0]) }))
-                }
-            }
-            .refreshable { player.reload() }
-            .overlay {
-                if player.importing { ProgressView("Importing…") }
-                else if !query.isEmpty && matches.isEmpty { ContentUnavailableView.search(text: query) }
-                else if player.tracks.isEmpty {
-                    ContentUnavailableView("Your library is empty", systemImage: "music.note.list",
-                                           description: Text("Tap + for Files or the computer icon for USB."))
-                }
-            }
-    }
-
-    @ViewBuilder private var controls: some View {
-                if let url = player.current {
-                    TimelineView(.periodic(from: .now, by: 0.4)) { _ in
-                        VStack {
-                            Text(url.deletingPathExtension().lastPathComponent).bold().lineLimit(1)
-                            Slider(value: Binding(get: { player.position }, set: player.seek),
-                                   in: 0...max(0.01, player.duration))
-                                .accessibilityLabel("Playback position")
-                            HStack {
-                                Text(time(player.position))
-                                Spacer()
-                                Button("Previous", systemImage: "backward.fill") { player.skip(-1) }
-                                Button(player.playing ? "Pause" : "Play",
-                                       systemImage: player.playing ? "pause.fill" : "play.fill") {
-                                    player.toggle()
-                                }.padding(.horizontal)
-                                Button("Next", systemImage: "forward.fill") { player.skip(1) }
-                                Spacer()
-                                Text(time(player.duration))
-                            }.monospacedDigit().labelStyle(.iconOnly).buttonStyle(.borderless)
-                        }.padding().background(.regularMaterial)
-                    }
-                }
-            }
-
-    private func time(_ seconds: Double) -> String {
-        String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60)
+    @objc nonisolated func routeChanged(_ note: Notification) {
+        guard let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+        Task { @MainActor in if self.playing { self.toggle() } }
     }
 }
