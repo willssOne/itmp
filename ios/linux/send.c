@@ -48,7 +48,8 @@ int main(int argc, char **argv) {
     plist_free(apps);
     plist_free(result);
     if (argc == 1) return 0;
-    if (argc != 3 || !argv[2][0] || strchr(argv[2], '/') || argv[2][0] == '.')
+    int replace = argc == 4 && !strcmp(argv[3], "replace");
+    if ((argc != 3 && !replace) || !argv[2][0] || strchr(argv[2], '/') || argv[2][0] == '.')
         fail("Invalid output filename.");
     FILE *source = fopen(argv[1], "rb");
     if (!source) fail("Cannot open source file.");
@@ -60,7 +61,7 @@ int main(int argc, char **argv) {
     snprintf(stage, sizeof stage, "/Documents/Music/.pear-%ld.part", (long)getpid());
     char **info = NULL;
     status = afc_get_file_info(afc, dest, &info);
-    if (!status) return 2;
+    if (!status && !replace) return 2;
     if (status != AFC_E_OBJECT_NOT_FOUND) fail("Cannot read the iPhone library.");
     uint64_t handle;
     if (afc_file_open(afc, stage, AFC_FOPEN_WRONLY, &handle)) fail("Cannot start transfer.");
@@ -76,7 +77,9 @@ int main(int argc, char **argv) {
     }
     if (ferror(source)) ok = 0;
     fclose(source);
-    if (afc_file_close(afc, handle) || !ok || afc_rename_path(afc, stage, dest)) {
+    int closed = afc_file_close(afc, handle);
+    if (!closed && ok && replace) afc_remove_path(afc, dest);
+    if (closed || !ok || afc_rename_path(afc, stage, dest)) {
         afc_remove_path(afc, stage);
         fail("Transfer interrupted. Check the cable and free space.");
     }
