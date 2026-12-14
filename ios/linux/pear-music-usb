@@ -3,11 +3,55 @@ from pathlib import Path
 import subprocess as sp
 import tempfile
 import sys
+import base64
+import json
+from functools import lru_cache
 
 sender = Path(__file__).resolve().with_name("pear-send")
 library = Path.home() / ".local/share/itmp"
 direct = {".mp3", ".m4a", ".aac", ".wav", ".aiff", ".flac", ".caf"}
 convert = {".webm", ".opus", ".ogg", ".wma", ".mka", ".mp4", ".mkv"}
+
+
+@lru_cache(maxsize=1)
+def catalog():
+    try:
+        return json.loads((library / ".cache_index.json").read_text())["entries"]
+    except (OSError, KeyError, ValueError):
+        return {}
+
+
+def metadata(path):
+    if path.parent.resolve() != library.resolve():
+        return None
+    row = catalog().get(path.name)
+    if not row:
+        return None
+    item = dict(title=row.get("title") or path.stem, artist=row.get("artist") or "Unknown artist",
+                album=row.get("album") or "", liked=bool(row.get("liked")),
+                plays=int(row.get("play_count") or 0), offset=(row.get("lrc_offset_ms") or 0)/1000)
+    cover = library / Path(row.get("cover") or path.with_suffix(".jpg").name).name
+    if cover.is_file() and not cover.is_symlink() and cover.stat().st_size < 2000000:
+        item["cover"] = base64.b64encode(cover.read_bytes()).decode("ascii")
+    lyrics = path.with_suffix(".lrc")
+    if lyrics.is_file() and not lyrics.is_symlink():
+        item["lyrics"] = lyrics.read_text(encoding="utf-8-sig", errors="replace")
+        timings = path.with_suffix(".words.json")
+        if timings.is_file() and not timings.is_symlink():
+            try:
+                item["lines"] = json.loads(timings.read_text())["lines"]
+            except (ValueError, KeyError, OSError):
+                pass
+    return item
+
+
+def transfer(source):
+    result = sp.run([sender, source, source.name], capture_output=True, text=True)
+    if result.returncode == 2:
+        return False
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip())
+    return True
 
 
 def send(path):
@@ -19,12 +63,13 @@ def send(path):
             source = Path(temp) / path.with_suffix(".m4a").name
             sp.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
                     "-map", "0:a:0", "-c:a", "aac", "-b:a", "256k", str(source)], check=True)
-        result = sp.run([sender, source, source.name], capture_output=True, text=True)
-        if result.returncode == 2:
-            return False
-        if result.returncode:
-            raise RuntimeError(result.stderr.strip())
-        return True
+        copied = transfer(source)
+        item = metadata(path)
+        if item:
+            sidecar = Path(temp) / (source.name + ".pear.json")
+            sidecar.write_text(json.dumps(item, ensure_ascii=False))
+            transfer(sidecar)
+        return copied
 
 
 def tracks():
@@ -75,7 +120,9 @@ def choose():
 
         def add(path, active=False):
             if path not in checks:
-                check = Gtk.CheckButton(label=path.name, margin_top=5, margin_bottom=5)
+                info = catalog().get(path.name, {})
+                label = " — ".join(x for x in (info.get("artist"), info.get("title")) if x)
+                check = Gtk.CheckButton(label=label or path.name, margin_top=5, margin_bottom=5)
                 check.connect("toggled", toggle, path)
                 checks[path] = check
                 rows.append(check)
@@ -85,7 +132,7 @@ def choose():
         def filter_rows(entry):
             terms = entry.get_text().casefold().split()
             for path, check in checks.items():
-                check.get_parent().set_visible(all(t in path.name.casefold() for t in terms))
+                check.get_parent().set_visible(all(t in (path.name + " " + check.get_label()).casefold() for t in terms))
 
         def select_visible(_):
             visible = [c for c in checks.values() if c.get_parent().get_visible()]
