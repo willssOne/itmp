@@ -17,38 +17,38 @@ On a Mac with Xcode selected and XcodeGen installed, run
 `bash ios/build.sh` from the repository root for the same device build.
 The output is `ios/PearMusic.ipa`.
 
-## Start from Linux
+## Install or update from Linux
 
-1. Install usbmuxd (on Arch, `sudo pacman -S --needed usbmuxd`). Get
-   [iloader](https://github.com/nab138/iloader/releases/latest) for your
-   architecture (`uname -m`). On x86_64 use the amd64 AppImage, run
-   `chmod +x iloader-linux-amd64.AppImage`, then `./iloader-linux-amd64.AppImage`.
-2. Install LocalDevVPN from the App Store on the iPhone. Unlock the phone,
-   connect by USB with a data cable and trust the computer. If detection
-   fails, reconnect and check `systemctl status usbmuxd`.
-3. Sign in locally in iloader, select the phone and choose **Install SideStore
-   (Stable)**. Keep account information and device pairing files private.
-4. Under Settings → General → VPN & Device Management trust your developer
-   profile. Follow restart prompts. Enable Developer Mode under Privacy &
-   Security and confirm after reboot. See the [official installation guide](https://docs.sidestore.io/docs/installation/install.html)
-   for version-specific prompts.
-5. Join Wi-Fi, connect LocalDevVPN, open SideStore and sign in with the same
-   account. In My Apps tap SideStore's days remaining to refresh it **before**
-   adding Pear Music. If asked to revoke a certificate, consider other apps
-   signed with it before proceeding.
-6. In My Apps tap **+**, choose PearMusic.ipa from Files and let SideStore
-   sign and install it. For updates install over the existing app with the
-   same account. Deleting the app can erase imported music.
+Connect an unlocked iPhone by USB, trust the computer and select the phone
+in [iloader](https://github.com/nab138/iloader/releases). Sign in locally
+and use **Import IPA** with PearMusic.ipa. When updating, use the same
+account and identifier and keep the existing app installed to preserve
+its music. Back up important files first. Trust the developer profile in
+Settings → General → VPN & Device Management and enable Developer Mode
+under Privacy & Security if prompted. With free provisioning, repeat the
+install before the seven-day signature expires.
 
-## Refresh and check playback
+## USB import
 
-Free account signatures last seven days. On Wi-Fi with LocalDevVPN connected,
-use **My Apps → Refresh All** every few days and verify both expiry counters
-reset. If SideStore expires, reinstall it via iloader with the same account
-and refresh again. See the [SideStore FAQ](https://docs.sidestore.io/docs/faq.html).
+Install the iPhone app update (1.1 or later) and open it once. On Arch,
+install libimobiledevice, usbmuxd, libplist, gcc, pkgconf, python, ffmpeg
+and zenity. Run `bash ios/linux/install.sh` once from this checkout.
 
-Tap **+** in Pear Music and select two MP3 or AAC M4A files. Tap the first
-title, try pause, seek and skip, then lock the phone and check background
-playback and automatic advance. Reopen after quitting to check persistence.
-Swipe to delete an imported copy. Duplicate filenames are rejected, so
-rename the second file in Files before importing it.
+1. Connect one unlocked, trusted iPhone by USB.
+2. Launch **Pear Music USB** on Linux. Select one or more files with Ctrl
+   or Shift. The picker starts in the desktop player's music directory.
+3. Return to Library on the phone and pull down, or tap the computer icon
+   and choose Refresh library.
+
+The helper copies to Documents/Music and skips existing names. WebM, Opus,
+Ogg, WMA, MKA, MP4 and MKV audio is converted to AAC in a temporary M4A
+file. Originals stay on the PC. This is a one-way copy, with no deletion
+or automatic synchronization. The + button also imports audio from Files.
+
+## Search
+
+Library matches words in filenames. Online sends the search text to YouTube
+Music after a short pause and opens results in its web player. Streaming
+depends on availability and account restrictions. The search endpoint is
+unofficial and may change. The links below the results open the same query
+on YouTube Music or SoundCloud. Online results are not saved offline.
