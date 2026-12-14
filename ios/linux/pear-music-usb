@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 from pathlib import Path
 import subprocess as sp
 import tempfile
@@ -27,6 +27,101 @@ def send(path):
         return True
 
 
+def tracks():
+    if not library.is_dir():
+        return []
+    return sorted((p for p in library.iterdir()
+                   if p.suffix.lower() in direct | convert and not p.name.startswith(".") and p.is_file()),
+                  key=lambda p: p.name.casefold())
+
+
+def choose():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gtk, Gio, GLib
+
+    app = Gtk.Application(application_id="org.pearmusic.Transfer", flags=Gio.ApplicationFlags.NON_UNIQUE)
+    chosen = set()
+
+    def open_window(app):
+        win = Gtk.ApplicationWindow(application=app, title="Pear Music USB",
+                                    default_width=580, default_height=620)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      margin_top=16, margin_bottom=16, margin_start=16, margin_end=16)
+        win.set_child(box)
+        search = Gtk.SearchEntry(placeholder_text="Search your desktop songs")
+        box.append(search)
+        rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        scroll.set_child(rows)
+        box.append(scroll)
+        footer = Gtk.Box(spacing=8)
+        box.append(footer)
+        browse = Gtk.Button(label="Other files…")
+        select = Gtk.Button(label="Select visible")
+        submit = Gtk.Button(label="Send to iPhone", sensitive=False, hexpand=True)
+        submit.add_css_class("suggested-action")
+        for button in (browse, select, submit):
+            footer.append(button)
+        checks = {}
+
+        def toggle(check, path):
+            if check.get_active():
+                chosen.add(path)
+            else:
+                chosen.discard(path)
+            submit.set_sensitive(bool(chosen))
+            submit.set_label(f"Send {len(chosen)} to iPhone" if chosen else "Send to iPhone")
+
+        def add(path, active=False):
+            if path not in checks:
+                check = Gtk.CheckButton(label=path.name, margin_top=5, margin_bottom=5)
+                check.connect("toggled", toggle, path)
+                checks[path] = check
+                rows.append(check)
+            if active:
+                checks[path].set_active(True)
+
+        def filter_rows(entry):
+            terms = entry.get_text().casefold().split()
+            for path, check in checks.items():
+                check.get_parent().set_visible(all(t in path.name.casefold() for t in terms))
+
+        def select_visible(_):
+            visible = [c for c in checks.values() if c.get_parent().get_visible()]
+            active = not all(c.get_active() for c in visible)
+            for check in visible:
+                check.set_active(active)
+
+        def pick(_):
+            dialog = Gtk.FileDialog(title="Select additional songs")
+            def complete(dialog, result):
+                try:
+                    files = dialog.open_multiple_finish(result)
+                except GLib.Error:
+                    return
+                search.set_text("")
+                for item in files:
+                    if item.get_path():
+                        add(Path(item.get_path()), True)
+                filter_rows(search)
+            dialog.open_multiple(win, None, complete)
+
+        for path in tracks():
+            add(path)
+        rows.set_placeholder(Gtk.Label(label="Choose Other files to add songs."))
+        search.connect("search-changed", filter_rows)
+        browse.connect("clicked", pick)
+        select.connect("clicked", select_visible)
+        submit.connect("clicked", lambda _: app.quit())
+        win.connect("close-request", lambda _: chosen.clear())
+        win.present()
+
+    app.connect("activate", open_window)
+    app.run([])
+    return sorted(chosen)
+
+
 def main():
     devices = sp.check_output(["idevice_id", "-l"], text=True).splitlines()
     if len(devices) != 1:
@@ -34,15 +129,9 @@ def main():
     check = sp.run([sender], capture_output=True, text=True)
     if check.returncode:
         raise RuntimeError(check.stderr.strip())
-    paths = sys.argv[1:]
+    paths = sys.argv[1:] or choose()
     if not paths:
-        pick = sp.run(["zenity", "--file-selection", "--multiple", "--separator=\n",
-                       "--title=Send songs to Pear Music", "--filename=" + str(library if library.is_dir() else Path.home()) + "/",
-                       "--file-filter=Audio | " + " ".join("*" + x for x in sorted(direct | convert)),
-                       "--file-filter=All files | *"], capture_output=True, text=True)
-        if pick.returncode:
-            return
-        paths = pick.stdout.splitlines()
+        return
     sent = skipped = 0
     failed = []
     with sp.Popen(["zenity", "--progress", "--title=Pear Music USB", "--auto-close",
@@ -57,7 +146,7 @@ def main():
             except (ValueError, sp.CalledProcessError, RuntimeError) as error:
                 failed.append(f"{Path(path).name}: {error}")
             print((i+1)*100//len(paths), file=progress.stdin, flush=True)
-    summary = f"Sent {sent} · Already present {skipped} · Failed {len(failed)}\nPull down in Pear Music’s Library to refresh."
+    summary = f"Sent {sent} · Already present {skipped} · Failed {len(failed)}\nOpen Library on your iPhone. On 1.1, tap the computer icon and Refresh library."
     sp.run(["zenity", "--warning" if failed else "--info", "--no-markup",
             "--text=" + "\n".join([summary] + failed[:4])])
 
