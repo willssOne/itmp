@@ -10,7 +10,7 @@ struct Cover: View {
     var body: some View {
         Group {
             if let picture = player.art(url) { Image(uiImage: picture).resizable() }
-            else { Image("PearCover").resizable() }
+            else { ArtPlaceholder(seed: player.info(url).title + player.info(url).artist) }
         }
         .scaledToFill().frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.12, style: .continuous))
@@ -41,6 +41,10 @@ struct Library: View {
                 collections.navigationTitle("Library").toolbar { tools }
                     .safeAreaInset(edge: .bottom) { mini }
             }.tabItem { Label("Library", systemImage: "music.note.list") }.tag(1)
+            NavigationStack {
+                ArtistsPage(player: player)
+                    .safeAreaInset(edge: .bottom) { mini }
+            }.tabItem { Label("Artists", systemImage: "music.mic") }.tag(4)
             NavigationStack {
                 OnlineSearch(query: query, player: player)
                     .navigationTitle("Search").searchable(text: $query, prompt: "Song or artist")
@@ -185,11 +189,8 @@ struct Library: View {
                 NavigationLink { Songs(player: player, title: "Songs") } label: {
                     Label("Songs  ·  \(player.tracks.count)", systemImage: "music.note")
                 }
-                ForEach(["Artists", "Albums"], id: \.self) { name in
-                    NavigationLink { Groups(player: player, artists: name == "Artists") } label: {
-                        Label(name, systemImage: name == "Artists" ? "music.mic" : "square.stack")
-                    }
-                }
+                NavigationLink { ArtistsPage(player: player) } label: { Label("Artists", systemImage: "music.mic") }
+                NavigationLink { AlbumsGrid(player: player) } label: { Label("Albums", systemImage: "square.stack") }
                 NavigationLink { Songs(player: player, title: "Loved", loved: true) } label: {
                     Label("Loved Songs", systemImage: "heart.fill")
                 }
@@ -242,32 +243,9 @@ struct Library: View {
                 Picker("Accent", selection: $accent) {
                     Text("Pear").tag(0); Text("Teal").tag(1); Text("Indigo").tag(2); Text("Orange").tag(3)
                 }
-                LabeledContent("Pear Music", value: "2.1 · Build 5")
+                LabeledContent("Pear Music", value: "2.2 · Build 6")
             }
         }
-    }
-}
-
-struct Groups: View {
-    @ObservedObject var player: Player
-    let artists: Bool
-    @State private var filter = ""
-    var body: some View {
-        let groups = Dictionary(grouping: player.tracks) { song in
-            let item = player.info(song)
-            return artists ? item.artist : (item.album.isEmpty ? "Unknown album" : item.album)
-        }
-        List(groups.keys.sorted().filter { filter.isEmpty || $0.localizedStandardContains(filter) }, id: \.self) { key in
-            let songs = groups[key] ?? []
-            NavigationLink { Songs(player: player, title: key, names: songs.map(\.key)) } label: {
-                HStack {
-                    if let first = songs.first { Cover(player: player, url: first) }
-                    Text(key)
-                    Spacer()
-                    Text("\(songs.count)").foregroundStyle(.secondary)
-                }
-            }
-        }.navigationTitle(artists ? "Artists" : "Albums").searchable(text: $filter)
     }
 }
 

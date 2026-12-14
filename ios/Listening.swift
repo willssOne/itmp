@@ -59,66 +59,120 @@ struct Listening: View {
                     Cover(player: player, url: url, size: max(geo.size.width, geo.size.height))
                         .blur(radius: 60).saturation(1.35).opacity(0.64)
                         .frame(width: geo.size.width, height: geo.size.height).clipped().ignoresSafeArea()
-                    VStack(spacing: 12) {
-                        HStack {
-                            Button("Close", systemImage: "chevron.down") { dismiss() }
-                            Spacer()
-                            Text(["NOW PLAYING", "LYRICS", "PLAYING NEXT", "CINEMA"][mode]).font(.caption.bold()).tracking(1.6)
-                            Spacer()
-                            Button("Sound", systemImage: "slider.horizontal.3") { tuning = true }
-                        }.labelStyle(.iconOnly).glassButtons().controlSize(.large).padding(.vertical, 4)
-                        Group {
-                            switch mode {
-                            case 1, 3: Lyrics(player: player, url: url, cinema: mode == 3).id(url)
-                            case 2: queue
-                            default:
-                                let size = max(80, min(geo.size.width - 56, geo.size.height - 404))
-                                VStack {
-                                    Cover(player: player, url: url, size: size)
-                                        .shadow(color: .black.opacity(0.4), radius: 16, y: 10)
-                                        .scaleEffect(player.playing || reduce ? 1 : 0.9)
-                                        .animation(reduce ? nil : .spring(), value: player.playing)
-                                    Bars(player: player).frame(height: 32).padding(.top, 12)
-                                }
-                            }
-                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(player.info(url).title).font(.title2.bold())
-                                Text(player.info(url).artist).foregroundStyle(.secondary)
-                            }.lineLimit(1)
-                            Spacer()
-                            Button("Love", systemImage: player.liked(url) ? "heart.fill" : "heart") { player.love(url) }
-                                .labelStyle(.iconOnly).font(.title2).glassButtons()
-                        }
-                        Scrubber(player: player)
-                        HStack {
-                            Button("Shuffle", systemImage: "shuffle") {
-                                player.shuffle.toggle()
-                                player.queue = player.shuffle ? [url] + player.queue.filter { $0 != url && !player.state.hidden.contains($0.key) }.shuffled() : player.tracks
-                                player.save()
-                            }.opacity(player.shuffle ? 1 : 0.52)
-                            Spacer()
-                            Button("Previous", systemImage: "backward.fill") { player.skip(-1) }.font(.title)
-                            Spacer()
-                            Button(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") {
-                                player.toggle()
-                            }.font(.system(size: 30, weight: .semibold)).frame(width: 64, height: 64)
-                                .contentTransition(.symbolEffect(.replace)).pearGlass(Circle(), interactive: true)
-                            Spacer()
-                            Button("Next", systemImage: "forward.fill") { player.skip(1) }.font(.title)
-                            Spacer()
-                            Button("Repeat", systemImage: player.repeatMode == 2 ? "repeat.1" : "repeat") {
-                                player.repeatMode = (player.repeatMode + 1) % 3
-                            }.opacity(player.repeatMode == 0 ? 0.52 : 1)
-                        }.labelStyle(.iconOnly)
-                        PlayerModes(mode: $mode).padding(.bottom, 6)
-                    }.padding(.horizontal, 22).frame(width: geo.size.width, height: geo.size.height)
+                    if mode == 3 {
+                        CinemaView(player: player, url: url, exit: { mode = 0 }, showLyrics: { mode = 1 }).id(url)
+                    } else if geo.size.width > geo.size.height {
+                        landscape(url, geo.size)
+                    } else {
+                        portrait(url, geo.size)
+                    }
                 }
             }
         }.preferredColorScheme(.dark).tint(.white)
             .sheet(isPresented: $tuning) { Sound(player: player) }
             .onChange(of: player.current) { _, value in if value == nil { dismiss() } }
+    }
+
+    // MARK: Layouts
+
+    func portrait(_ url: URL, _ size: CGSize) -> some View {
+        VStack(spacing: 0) {
+            topBar.padding(.top, 6)
+            content(url, size: max(120, min(size.width - 52, size.height - 440)))
+                .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.vertical, 12)
+            VStack(spacing: 20) {
+                info(url)
+                Scrubber(player: player)
+            }
+            controls(url).padding(.top, 22)
+            PlayerModes(mode: $mode).padding(.top, 20).padding(.bottom, 8)
+        }.padding(.horizontal, 26).frame(width: size.width, height: size.height)
+    }
+
+    func landscape(_ url: URL, _ size: CGSize) -> some View {
+        let art = max(120, min(size.height - 24, size.width * 0.42))
+        return HStack(spacing: 32) {
+            VStack {
+                Spacer(minLength: 0)
+                Cover(player: player, url: url, size: art)
+                    .shadow(color: .black.opacity(0.4), radius: 16, y: 10)
+                    .scaleEffect(player.playing || reduce ? 1 : 0.92)
+                    .animation(reduce ? nil : .spring(), value: player.playing)
+                Spacer(minLength: 0)
+            }.frame(width: art)
+            VStack(spacing: 0) {
+                topBar.padding(.top, 4)
+                Group {
+                    if mode == 2 { queue }
+                    else if mode == 1 || player.info(url).lyrics != nil { Lyrics(player: player, url: url).id(url) }
+                    else { Bars(player: player).frame(height: 40) }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(.vertical, 8)
+                info(url).padding(.bottom, 10)
+                Scrubber(player: player)
+                controls(url).padding(.top, 12)
+                PlayerModes(mode: $mode).padding(.top, 10).padding(.bottom, 4)
+            }
+        }.padding(.horizontal, 12).frame(width: size.width, height: size.height)
+    }
+
+    var topBar: some View {
+        HStack {
+            Button("Close", systemImage: "chevron.down") { dismiss() }
+            Spacer()
+            Text(["NOW PLAYING", "LYRICS", "PLAYING NEXT", "CINEMA"][mode]).font(.caption.bold()).tracking(1.6)
+            Spacer()
+            Button("Sound", systemImage: "slider.horizontal.3") { tuning = true }
+        }.labelStyle(.iconOnly).glassButtons().controlSize(.large).frame(height: 44)
+    }
+
+    @ViewBuilder func content(_ url: URL, size: CGFloat) -> some View {
+        switch mode {
+        case 1: Lyrics(player: player, url: url).id(url)
+        case 2: queue
+        default:
+            VStack(spacing: 16) {
+                Cover(player: player, url: url, size: size)
+                    .shadow(color: .black.opacity(0.4), radius: 16, y: 10)
+                    .scaleEffect(player.playing || reduce ? 1 : 0.9)
+                    .animation(reduce ? nil : .spring(), value: player.playing)
+                Bars(player: player).frame(height: 32)
+            }
+        }
+    }
+
+    func info(_ url: URL) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(player.info(url).title).font(.title3.weight(.bold))
+                Text(player.info(url).artist).font(.body).foregroundStyle(.secondary)
+            }.lineLimit(1)
+            Spacer(minLength: 0)
+            Button("Love", systemImage: player.liked(url) ? "heart.fill" : "heart") { player.love(url) }
+                .labelStyle(.iconOnly).font(.title2).glassButtons().controlSize(.large)
+        }
+    }
+
+    func controls(_ url: URL) -> some View {
+        HStack {
+            Button("Shuffle", systemImage: "shuffle") {
+                player.shuffle.toggle()
+                player.queue = player.shuffle ? [url] + player.queue.filter { $0 != url && !player.state.hidden.contains($0.key) }.shuffled() : player.tracks
+                player.save()
+            }.opacity(player.shuffle ? 1 : 0.52).font(.title3)
+            Spacer()
+            Button("Previous", systemImage: "backward.fill") { player.skip(-1) }.font(.system(size: 30))
+            Spacer()
+            Button(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") {
+                player.toggle()
+            }.font(.system(size: 30, weight: .semibold)).frame(width: 68, height: 68)
+                .contentTransition(.symbolEffect(.replace)).pearGlass(Circle(), interactive: true)
+            Spacer()
+            Button("Next", systemImage: "forward.fill") { player.skip(1) }.font(.system(size: 30))
+            Spacer()
+            Button("Repeat", systemImage: player.repeatMode == 2 ? "repeat.1" : "repeat") {
+                player.repeatMode = (player.repeatMode + 1) % 3
+            }.opacity(player.repeatMode == 0 ? 0.52 : 1).font(.title3)
+        }.labelStyle(.iconOnly).padding(.horizontal, 4)
     }
 
     var queue: some View {
@@ -199,7 +253,6 @@ struct Bars: View {
 struct Lyrics: View {
     @ObservedObject var player: Player
     let url: URL
-    let cinema: Bool
     @State private var lines = [Lyric]()
     @State private var looking = false
     @State private var message = "Use lyrics from your PC or look up this title and artist on LRCLIB."
@@ -218,31 +271,19 @@ struct Lyrics: View {
                 TimelineView(.periodic(from: .now, by: 0.12)) { _ in
                     let time = player.position + offset
                     let index = lines.lastIndex { $0.time <= time } ?? 0
-                    if cinema {
-                        VStack {
-                            Spacer()
-                            colored(lines[index], time).font(.system(size: 38, weight: .black, design: .rounded))
-                                .multilineTextAlignment(.center).minimumScaleFactor(0.45).id(index)
-                                .transition(reduce ? .identity : .scale.combined(with: .opacity))
-                                .animation(reduce ? nil : .easeOut, value: index)
-                            Spacer()
-                            Bars(player: player).frame(height: 60)
-                        }
-                    } else {
-                        ScrollViewReader { reader in
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 20) {
-                                    ForEach(lines) { line in
-                                        Button { player.seek(line.time - offset) } label: {
-                                            colored(line, line.id == index ? time : -1)
-                                                .font(.title2.bold()).multilineTextAlignment(.leading)
-                                                .opacity(line.id == index ? 1 : 0.43)
-                                        }.buttonStyle(.plain).id(line.id)
-                                    }
-                                }.padding(.vertical, 50)
-                            }.onChange(of: index, initial: true) { _, value in
-                                withAnimation(reduce ? nil : .easeInOut) { reader.scrollTo(value, anchor: .center) }
-                            }
+                    ScrollViewReader { reader in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 20) {
+                                ForEach(lines) { line in
+                                    Button { player.seek(line.time - offset) } label: {
+                                        colored(line, line.id == index ? time : -1)
+                                            .font(.title2.bold()).multilineTextAlignment(.leading)
+                                            .opacity(line.id == index ? 1 : 0.43)
+                                    }.buttonStyle(.plain).id(line.id)
+                                }
+                            }.padding(.vertical, 50)
+                        }.onChange(of: index, initial: true) { _, value in
+                            withAnimation(reduce ? nil : .easeInOut) { reader.scrollTo(value, anchor: .center) }
                         }
                     }
                 }

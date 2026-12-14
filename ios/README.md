@@ -45,6 +45,25 @@ Ogg, WMA, MKA, MP4 and MKV audio is converted to AAC in a temporary M4A
 file. Originals stay on the PC. This is a one-way copy, with no deletion
 or automatic synchronization. The + button also imports audio from Files.
 
+## Pear Music 2.2
+
+Cinema is a port of the desktop "Edit" look: the cover is the footage (blurred
+plate, slow Ken Burns zoom, film grain, vignette), lyrics pop in word by word
+in Poppins ExtraBold with one DM Serif Display italic accent word, backing
+vocals sit in their own band, and the bass drives short zoom punches. Tap to
+show or hide the controls. Rotate the phone for the landscape Now Playing
+layout (artwork beside live lyrics and controls) or a wider Cinema. Fonts are
+bundled from `assets/fonts` under the SIL OFL.
+
+The Artists tab mirrors the desktop pages: a grid of round artist photos
+(Deezer's public search, cached, with your cover art as the fallback), then
+an artist page with Top Songs, Albums and All Songs plus Follow, Play,
+Shuffle and Add to Queue. Albums open to their own page.
+
+USB imports now send the info file before the audio, replace stale ones, embed
+title, artist, album and cover in converted M4A files, and fall back to
+embedded tags or the file name for songs missing from the desktop catalog.
+
 ## Pear Music 2.1
 
 Tap the mini player for full-screen artwork, lyrics, the queue or Cinema.
