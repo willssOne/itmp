@@ -22,7 +22,10 @@ jobs:
           echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip" | shasum -a 256 -c -
           unzip -q xcodegen.zip
           echo "$PWD/xcodegen/bin" >> "$GITHUB_PATH"
-      - run: bash ios/build.sh
+      - name: Build with the Liquid Glass SDK
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+        run: bash ios/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: PearMusic-unsigned

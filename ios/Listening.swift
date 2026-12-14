@@ -4,7 +4,9 @@ struct Mini: View {
     @ObservedObject var player: Player
     let open: () -> Void
     var body: some View {
-        OutputBar(devices: player.devices, player: player, open: open)
+        if #unavailable(iOS 26.1) {
+            OutputBar(devices: player.devices, player: player, open: open)
+        }
     }
 }
 
@@ -55,7 +57,7 @@ struct Listening: View {
                 ZStack {
                     Color.black.ignoresSafeArea()
                     Cover(player: player, url: url, size: max(geo.size.width, geo.size.height))
-                        .blur(radius: 65).opacity(0.46)
+                        .blur(radius: 60).saturation(1.35).opacity(0.64)
                         .frame(width: geo.size.width, height: geo.size.height).clipped().ignoresSafeArea()
                     VStack(spacing: 12) {
                         HStack {
@@ -64,13 +66,13 @@ struct Listening: View {
                             Text(["NOW PLAYING", "LYRICS", "PLAYING NEXT", "CINEMA"][mode]).font(.caption.bold()).tracking(1.6)
                             Spacer()
                             Button("Sound", systemImage: "slider.horizontal.3") { tuning = true }
-                        }.labelStyle(.iconOnly).padding(.vertical, 8)
+                        }.labelStyle(.iconOnly).glassButtons().controlSize(.large).padding(.vertical, 4)
                         Group {
                             switch mode {
                             case 1, 3: Lyrics(player: player, url: url, cinema: mode == 3).id(url)
                             case 2: queue
                             default:
-                                let size = max(80, min(geo.size.width - 56, geo.size.height - 380))
+                                let size = max(80, min(geo.size.width - 56, geo.size.height - 404))
                                 VStack {
                                     Cover(player: player, url: url, size: size)
                                         .shadow(color: .black.opacity(0.4), radius: 16, y: 10)
@@ -87,7 +89,7 @@ struct Listening: View {
                             }.lineLimit(1)
                             Spacer()
                             Button("Love", systemImage: player.liked(url) ? "heart.fill" : "heart") { player.love(url) }
-                                .labelStyle(.iconOnly).font(.title2)
+                                .labelStyle(.iconOnly).font(.title2).glassButtons()
                         }
                         Scrubber(player: player)
                         HStack {
@@ -101,7 +103,8 @@ struct Listening: View {
                             Spacer()
                             Button(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") {
                                 player.toggle()
-                            }.font(.system(size: 42)).frame(width: 60, height: 58)
+                            }.font(.system(size: 30, weight: .semibold)).frame(width: 64, height: 64)
+                                .contentTransition(.symbolEffect(.replace)).pearGlass(Circle(), interactive: true)
                             Spacer()
                             Button("Next", systemImage: "forward.fill") { player.skip(1) }.font(.title)
                             Spacer()
@@ -109,12 +112,7 @@ struct Listening: View {
                                 player.repeatMode = (player.repeatMode + 1) % 3
                             }.opacity(player.repeatMode == 0 ? 0.52 : 1)
                         }.labelStyle(.iconOnly)
-                        Picker("View", selection: $mode) {
-                            Text("Cover").tag(0)
-                            Text("Lyrics").tag(1)
-                            Text("Queue").tag(2)
-                            Text("Cinema").tag(3)
-                        }.pickerStyle(.segmented).padding(.bottom)
+                        PlayerModes(mode: $mode).padding(.bottom, 6)
                     }.padding(.horizontal, 22).frame(width: geo.size.width, height: geo.size.height)
                 }
             }
