@@ -31,14 +31,14 @@ install before the seven-day signature expires.
 ## USB import
 
 Install the iPhone app update (1.1 or later) and open it once. On Arch,
-install libimobiledevice, usbmuxd, libplist, gcc, pkgconf, python, ffmpeg
+install libimobiledevice, usbmuxd, libplist, gcc, pkgconf, python, python-gobject, gtk4, ffmpeg
 and zenity. Run `bash ios/linux/install.sh` once from this checkout.
 
 1. Connect one unlocked, trusted iPhone by USB.
-2. Launch **Pear Music USB** on Linux. Select one or more files with Ctrl
-   or Shift. The picker starts in the desktop player's music directory.
-3. Return to Library on the phone and pull down, or tap the computer icon
-   and choose Refresh library.
+2. Launch **Pear Music USB** on Linux. Search your desktop tracks, tick
+   songs and press **Send to iPhone**. Other files opens a file picker.
+3. Return to Library on the phone. Version 1.2 checks for new songs every
+   three seconds while active. On 1.1 tap the computer icon and Refresh library.
 
 The helper copies to Documents/Music and skips existing names. WebM, Opus,
 Ogg, WMA, MKA, MP4 and MKV audio is converted to AAC in a temporary M4A
@@ -51,4 +51,10 @@ Library matches words in filenames. Online sends the search text to YouTube
 Music after a short pause and opens results in its web player. Streaming
 depends on availability and account restrictions. The search endpoint is
 unofficial and may change. The links below the results open the same query
-on YouTube Music or SoundCloud. Online results are not saved offline.
+on YouTube Music or SoundCloud.
+
+Tap the down arrow beside a song you have permission to download. Keep
+Pear Music open until you see a checkmark. The app uses YouTubeKit locally
+to find compatible MP4 audio, verifies playback and saves an M4A in Library.
+Some tracks may be unavailable, restricted or incompatible. Use USB for
+your own local copies if the service does not provide a playable stream.
