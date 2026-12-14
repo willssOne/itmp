@@ -15,8 +15,9 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var current: URL?
     @Published var error: String?
     @Published var importing = false
+    @Published var downloading: Set<String> = []
     private var audio: AVAudioPlayer?
-    private let folder = URL.documentsDirectory.appending(path: "Music")
+    let folder = URL.documentsDirectory.appending(path: "Music")
 
     override init() {
         super.init()
@@ -28,9 +29,10 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func reload() {
         do {
-            tracks = try FileManager.default.contentsOfDirectory(
+            let files = try FileManager.default.contentsOfDirectory(
                 at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles
             ).filter { ["mp3","aac","m4a","wav","aif","aiff","caf","flac","alac"].contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            if files != tracks { tracks = files }
         } catch { self.error = error.localizedDescription }
     }
 
@@ -142,6 +144,13 @@ struct Library: View {
             }
             .searchable(text: $query, prompt: online ? "Song or artist" : "Search library")
             .onChange(of: phase) { _, value in if value == .active { player.reload() } }
+            .task(id: phase) {
+                guard phase == .active else { return }
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                    player.reload()
+                }
+            }
             .navigationTitle("Pear Music")
             .toolbar {
                 Button("USB transfer", systemImage: "desktopcomputer") { help = true }
@@ -152,7 +161,7 @@ struct Library: View {
                 Button("Refresh library") { player.reload(); online = false; query = "" }
                 Button("Close", role: .cancel) {}
             } message: {
-                Text("Unlock this iPhone, connect it by USB and trust your PC. Open Pear Music USB on Linux and choose songs. Pull down in Library to refresh.")
+                Text("Unlock this iPhone, connect it by USB and trust your PC. Open Pear Music USB on Linux and choose songs. New songs appear automatically in Library.")
             }
             .safeAreaInset(edge: .bottom) {
                 controls

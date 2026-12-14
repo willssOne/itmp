@@ -1,5 +1,7 @@
 import SwiftUI
 import SafariServices
+import YouTubeKit
+import AVFoundation
 
 private struct Song: Identifiable {
     let id: String
@@ -7,6 +9,38 @@ private struct Song: Identifiable {
     let artist: String
     let cover: URL?
     var url: URL { URL(string: "https://music.youtube.com/watch?v=\(id)")! }
+
+    var filename: String {
+        let label = [artist, title].filter { !$0.isEmpty }.joined(separator: " – ")
+        let clean = label.components(separatedBy: CharacterSet(charactersIn: "/:").union(.controlCharacters))
+            .joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        var prefix = String(clean.prefix(120))
+        while prefix.utf8.count > 210 { prefix.removeLast() }
+        return "\(prefix) [\(id)].m4a"
+    }
+
+    func save(to destination: URL) async throws {
+        let streams = try await YouTube(videoID: id, methods: [.local]).streams
+        let candidates = streams.filterAudioOnly()
+            .filter { $0.mimeType.hasPrefix("audio/mp4") }
+            .sorted { ($0.bitrate ?? 0) > ($1.bitrate ?? 0) }
+        for stream in candidates {
+            try Task.checkCancellation()
+            do {
+                let (temp, response) = try await URLSession.shared.download(from: stream.url)
+                defer { try? FileManager.default.removeItem(at: temp) }
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                      http.expectedContentLength < 0 || http.expectedContentLength == Int64((try? temp.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0),
+                      let audio = try? AVAudioPlayer(contentsOf: temp, fileTypeHint: AVFileType.m4a.rawValue),
+                      audio.duration > 0 else { continue }
+                try FileManager.default.moveItem(at: temp, to: destination)
+                return
+            } catch let error as URLError {
+                if error.code == .notConnectedToInternet { throw error }
+            }
+        }
+        throw URLError(.cannotDecodeContentData)
+    }
 
     typealias Object = [String: Any]
 
@@ -59,6 +93,24 @@ private struct Song: Identifiable {
     }
 }
 
+private extension Player {
+    func download(_ song: Song) {
+        guard downloading.insert(song.id).inserted else { return }
+        Task {
+            defer { downloading.remove(song.id) }
+            let target = folder.appendingPathComponent(song.filename)
+            do {
+                if !FileManager.default.fileExists(atPath: target.path) {
+                    try await song.save(to: target)
+                }
+                reload()
+            } catch {
+                self.error = "Couldn’t download \(song.title). \(error.localizedDescription) Try another result or transfer the track from Linux."
+            }
+        }
+    }
+}
+
 private struct MusicPage: UIViewControllerRepresentable {
     let url: URL
     func makeUIViewController(context: Context) -> SFSafariViewController {
@@ -84,6 +136,7 @@ struct OnlineSearch: View {
                     Text(failed ? "Couldn’t reach YouTube Music. Try the links below." : "No songs found.")
                 }
                 ForEach(songs) { song in
+                    HStack(spacing: 16) {
                     Button {
                         if player.playing { player.toggle() }
                         selected = song
@@ -101,6 +154,16 @@ struct OnlineSearch: View {
                             Image(systemName: "play.circle")
                         }
                     }.buttonStyle(.plain)
+                    if player.downloading.contains(song.id) {
+                        ProgressView().accessibilityLabel("Downloading")
+                    } else if player.tracks.contains(where: { $0.lastPathComponent.hasSuffix("[\(song.id)].m4a") }) {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Saved")
+                    } else {
+                        Button { player.download(song) } label: {
+                            Image(systemName: "arrow.down.circle").font(.title2).frame(width: 44, height: 44)
+                        }.buttonStyle(.borderless).accessibilityLabel("Download \(song.title)")
+                    }
+                    }
                 }
                 Section("Search elsewhere") {
                     Link("YouTube Music", destination: URL(string: "https://music.youtube.com/search")!
@@ -113,7 +176,7 @@ struct OnlineSearch: View {
         .overlay {
             if term.isEmpty {
                 ContentUnavailableView("Find a song", systemImage: "magnifyingglass",
-                    description: Text("Search YouTube Music by title or artist. Tap a result to open the song in the web player."))
+                    description: Text("Search YouTube Music by title or artist. Tap a song to listen or the down arrow to save it to Library."))
             }
         }
         .sheet(item: $selected) { song in MusicPage(url: song.url) }
