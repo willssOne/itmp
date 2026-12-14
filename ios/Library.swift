@@ -53,6 +53,7 @@ struct Library: View {
         .preferredColorScheme(appearance == 0 ? nil : appearance == 1 ? .light : .dark)
         .tint([pear, Color.teal, Color.indigo, Color.orange][accent])
         .environmentObject(player)
+        .background(DevicePresenter(player: player, devices: player.devices))
         .environment(\.openPlayer, { detail = true })
         .sheet(isPresented: $detail) { Listening(player: player) }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
@@ -97,6 +98,7 @@ struct Library: View {
     @ToolbarContentBuilder var tools: some ToolbarContent {
         ToolbarItemGroup(placement: .topBarTrailing) {
             if player.importing { ProgressView() }
+            Button("Devices", systemImage: "airplayaudio") { player.devices.presenting = true }
             Button("USB transfer", systemImage: "desktopcomputer") { usb = true }
             Button("Import audio", systemImage: "plus") { picker = true }.disabled(player.importing)
         }
@@ -246,7 +248,7 @@ struct Library: View {
                 Picker("Accent", selection: $accent) {
                     Text("Pear").tag(0); Text("Teal").tag(1); Text("Indigo").tag(2); Text("Orange").tag(3)
                 }
-                LabeledContent("Pear Music", value: "2.0 · Build 4")
+                LabeledContent("Pear Music", value: "2.1 · Build 5")
             }
         }
     }
