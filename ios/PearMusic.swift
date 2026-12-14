@@ -4,16 +4,32 @@ import MediaPlayer
 
 @main
 struct PearMusic: App {
+    init() { Fonts.register() }
     var body: some Scene { WindowGroup { Library() } }
 }
 
 final class Meter: @unchecked Sendable {
     private let lock = NSLock()
     private var levels = [CGFloat]()
+    private var bassLevel: CGFloat = 0
+    private var lowpass: Float = 0
+    func bass() -> CGFloat {
+        lock.lock()
+        defer { lock.unlock() }
+        return bassLevel
+    }
     func sample(_ buffer: AVAudioPCMBuffer) {
         guard let data = buffer.floatChannelData?[0] else { return }
         let count = Int(buffer.frameLength)
         guard count >= 32 else { return }
+        let alpha = Float(1 - exp(-2 * Double.pi * 150 / max(8000, buffer.format.sampleRate)))
+        var low = lowpass
+        var energy: Float = 0
+        for i in 0..<count {
+            low += alpha * (data[i] - low)
+            energy += low * low
+        }
+        let bass = CGFloat(min(1, sqrt(sqrt(energy / Float(count))) * 1.5))
         let step = count / 32
         var peaks = [CGFloat]()
         for bin in 0..<32 {
@@ -23,6 +39,8 @@ final class Meter: @unchecked Sendable {
         }
         lock.lock()
         levels = peaks
+        bassLevel = bass
+        lowpass = low
         lock.unlock()
     }
     func read() -> [CGFloat] {
@@ -42,6 +60,7 @@ final class Player: NSObject, ObservableObject {
     @Published var details = [URL:Details]()
     @Published var state = History()
     @Published var queue = [URL]()
+    @Published var index = LibIndex()
     @Published var playing = false
     @Published var shuffle = false
     @Published var repeatMode = 0
@@ -60,7 +79,10 @@ final class Player: NSObject, ObservableObject {
     private var base = 0.0
     private var generation = 0
     private var started: Date?
-    private var sidecars = Set<URL>()
+    private var stamps = [URL:String]()
+    private var decoded = [URL:String]()
+    private var embeddedKeys = Set<String>()
+    private var scanned = Set<String>()
     private let artCache = NSCache<NSURL,UIImage>()
 
     override init() {
@@ -133,25 +155,58 @@ final class Player: NSObject, ObservableObject {
 
     func reload() {
         do {
-            let all = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+            let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+            let all = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: .skipsHiddenFiles)
             let files = all.filter { ["mp3","aac","m4a","wav","aif","aiff","caf","flac","alac"].contains($0.pathExtension.lowercased()) }
                 .sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
-            let extras = Set(all.filter { $0.key.hasSuffix(".pear.json") })
-            if extras != sidecars || files != tracks {
-                let added = extras.subtracting(sidecars)
-                sidecars = extras
-                var next = details.filter { extras.contains($0.key.sidecar) }
-                for url in files where added.contains(url.sidecar) || (next[url] == nil && extras.contains(url.sidecar)) {
-                    if let data = try? Data(contentsOf: url.sidecar),
-                       let item = try? JSONDecoder().decode(Details.self, from: data) { next[url] = item }
+            var seen = [URL:String]()
+            for extra in all where extra.key.hasSuffix(".pear.json") {
+                let values = try? extra.resourceValues(forKeys: Set(keys))
+                seen[extra] = "\(values?.fileSize ?? 0)-\(values?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+            }
+            if seen != stamps || files != tracks {
+                stamps = seen
+                var next = [URL:Details]()
+                for url in files {
+                    guard let stamp = seen[url.sidecar] else {
+                        if embeddedKeys.contains(url.key), let kept = details[url] { next[url] = kept }
+                        continue
+                    }
+                    if let known = details[url], decoded[url] == stamp { next[url] = known; continue }
+                    if let data = try? Data(contentsOf: url.sidecar), let item = try? JSONDecoder().decode(Details.self, from: data) {
+                        next[url] = item
+                        decoded[url] = stamp
+                        embeddedKeys.remove(url.key)
+                    } else {
+                        stamps[url.sidecar] = nil   // still being written: decode again on the next refresh
+                    }
                 }
                 details = next
                 tracks = files
                 queue.removeAll { !files.contains($0) }
                 if let current, !files.contains(current) { clear() }
                 if file != nil { publish() }
+                rebuildIndex()
+                scanEmbedded(files.filter { next[$0] == nil })
             }
         } catch { self.error = error.localizedDescription }
+    }
+
+    /// Songs copied without a sidecar still get their title, artist and cover from embedded tags.
+    private func scanEmbedded(_ urls: [URL]) {
+        let pending = urls.filter { !scanned.contains($0.key) }
+        guard !pending.isEmpty else { return }
+        scanned.formUnion(pending.map(\.key))
+        Task { [weak self] in
+            for url in pending {
+                guard let found = await Details.embedded(url), let self else { continue }
+                if self.details[url] == nil, !FileManager.default.fileExists(atPath: url.sidecar.path) {
+                    self.details[url] = found
+                    self.embeddedKeys.insert(url.key)
+                }
+            }
+            self?.rebuildIndex()
+        }
     }
 
     func add(_ urls: [URL]) async {
@@ -181,6 +236,7 @@ final class Player: NSObject, ObservableObject {
         do {
             try FileManager.default.removeItem(at: url)
             try? FileManager.default.removeItem(at: url.sidecar)
+            embeddedKeys.remove(url.key)
             artCache.removeObject(forKey: url as NSURL)
             for name in Array(state.lists.keys) { state.lists[name]?.removeAll { $0 == url.key } }
             reload()
