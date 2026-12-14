@@ -1,5 +1,4 @@
 import SwiftUI
-import SafariServices
 import YouTubeKit
 import AVFoundation
 
@@ -94,7 +93,11 @@ private struct Song: Identifiable {
 }
 
 private extension Player {
-    func download(_ song: Song) {
+    func download(_ song: Song, playAfter: Bool = false) {
+        if let saved = tracks.first(where: { $0.key.hasSuffix("[\(song.id)].m4a") }) {
+            if playAfter { play(saved, in: tracks) }
+            return
+        }
         guard downloading.insert(song.id).inserted else { return }
         Task {
             defer { downloading.remove(song.id) }
@@ -103,7 +106,13 @@ private extension Player {
                 if !FileManager.default.fileExists(atPath: target.path) {
                     try await song.save(to: target)
                 }
+                var item = Details(title: song.title, artist: song.artist)
+                if let cover = song.cover, cover.scheme == "https",
+                   let (data, _) = try? await URLSession.shared.data(from: cover),
+                   data.count < 2_000_000, UIImage(data: data) != nil { item.cover = data }
+                try? JSONEncoder().encode(item).write(to: target.sidecar, options: .atomic)
                 reload()
+                if playAfter { play(target, in: tracks) }
             } catch {
                 self.error = "Couldn’t download \(song.title). \(error.localizedDescription) Try another result or transfer the track from Linux."
             }
@@ -111,19 +120,10 @@ private extension Player {
     }
 }
 
-private struct MusicPage: UIViewControllerRepresentable {
-    let url: URL
-    func makeUIViewController(context: Context) -> SFSafariViewController {
-        SFSafariViewController(url: url)
-    }
-    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
-}
-
 struct OnlineSearch: View {
     let query: String
     @ObservedObject var player: Player
     @State private var songs = [Song]()
-    @State private var selected: Song?
     @State private var loading = false
     @State private var failed = false
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -138,8 +138,7 @@ struct OnlineSearch: View {
                 ForEach(songs) { song in
                     HStack(spacing: 16) {
                     Button {
-                        if player.playing { player.toggle() }
-                        selected = song
+                        player.download(song, playAfter: true)
                     } label: {
                         HStack {
                             AsyncImage(url: song.cover) { image in
@@ -176,10 +175,9 @@ struct OnlineSearch: View {
         .overlay {
             if term.isEmpty {
                 ContentUnavailableView("Find a song", systemImage: "magnifyingglass",
-                    description: Text("Search YouTube Music by title or artist. Tap a song to listen or the down arrow to save it to Library."))
+                    description: Text("Search YouTube Music by title or artist. Tap a song to save and play it, or the arrow to download only."))
             }
         }
-        .sheet(item: $selected) { song in MusicPage(url: song.url) }
         .task(id: term) {
             songs = []
             failed = false
