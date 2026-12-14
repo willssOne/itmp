@@ -29,7 +29,7 @@ def address():
             for addr in interface["addr_info"]:
                 ip = ipaddress.ip_address(addr["local"])
                 if any(ip in ipaddress.ip_network(net) for net in ("10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12")):
-                    return str(ip)
+                    return str(ip), ipaddress.ip_network((str(ip), addr["prefixlen"]), strict=False)
     raise RuntimeError("Connect this PC and the iPhone to the same private network.")
 
 
@@ -126,7 +126,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server(ThreadingHTTPServer):
-    def __init__(self, ip, pc):
+    def __init__(self, ip, pc, subnet=None, port=0):
         directory = pc.directory
         cert, key = directory / "cert.pem", directory / "key.pem"
         sp.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -137,8 +137,12 @@ class Server(ThreadingHTTPServer):
         self.context.minimum_version = ssl.TLSVersion.TLSv1_2
         self.context.load_cert_chain(cert, key)
         digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
-        super().__init__((ip, 0), Handler)
+        self.subnet = subnet or ipaddress.ip_network(ip + "/32")
+        super().__init__((ip, port), Handler)
         self.pairing = dict(host=ip, port=self.server_port, token=pc.token, pin=digest, name=socket.gethostname())
+
+    def verify_request(self, request, client_address):
+        return ipaddress.ip_address(client_address[0]) in self.subnet
 
     def finish_request(self, request, client_address):
         request.settimeout(12)
@@ -176,12 +180,12 @@ def display(qr):
 
 
 def launch():
-    ip = address()
+    ip, subnet = address()
     with tempfile.TemporaryDirectory(prefix="pear-", dir=os.getenv("XDG_RUNTIME_DIR")) as folder:
         directory = Path(folder)
         library = Path(os.getenv("XDG_DATA_HOME", Path.home()/".local/share")) / "itmp"
         pc = Desktop(directory, Path(os.getenv("ITMP_CACHE_DIR") or library))
-        with Server(ip, pc) as server:
+        with Server(ip, pc, subnet, 5000) as server:
             qr = directory / "pair.png"
             sp.run(["qrencode", "-s", "6", "-o", str(qr)], input=json.dumps(server.pairing).encode(), check=True)
             binary = Path(__file__).resolve().with_name("desktop")
