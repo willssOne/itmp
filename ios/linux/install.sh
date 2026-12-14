@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 for tool in cc pkg-config zenity ffmpeg idevice_id; do
     command -v "$tool" >/dev/null || { echo "Missing $tool"; exit 1; }
 done
+/usr/bin/python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk; assert hasattr(Gtk, "FileDialog"), "GTK 4.10+ required"'
 bin="$HOME/.local/bin"
 apps="$HOME/.local/share/applications"
 mkdir -p "$bin" "$apps"
