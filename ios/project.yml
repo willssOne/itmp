@@ -1,17 +1,23 @@
 name: PearMusic
+packages:
+  YouTubeKit:
+    url: https://github.com/alexeichhorn/YouTubeKit.git
+    exactVersion: "0.4.12"
 targets:
   PearMusic:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
     sources: [PearMusic.swift, Search.swift]
+    dependencies:
+      - package: YouTubeKit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.pearmusic.localplayer
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "1.1"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "1.2"
+        CURRENT_PROJECT_VERSION: "3"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Pear Music
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
