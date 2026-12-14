@@ -7,42 +7,6 @@ struct PearMusic: App {
     var body: some Scene { WindowGroup { Library() } }
 }
 
-struct Timing: Codable {
-    let t: Double
-    let words: [[Double]]
-}
-
-struct Details: Codable {
-    var title: String
-    var artist: String
-    var album = ""
-    var cover: Data?
-    var lyrics: String?
-    var lines: [Timing]?
-    var liked: Bool?
-    var plays: Int?
-    var offset: Double?
-}
-
-extension URL {
-    var key: String { lastPathComponent }
-    var sidecar: URL { appendingPathExtension("pear.json") }
-}
-
-struct History: Codable {
-    var likes = [String:Bool]()
-    var counts = [String:Int]()
-    var dates = [String:Date]()
-    var lists = [String:[String]]()
-    var offsets = [String:Double]()
-    var hidden = Set<String>()
-    var queue = [String]()
-    var last: String?
-    var position = 0.0
-    var seconds = 0.0
-    var gains = Array(repeating: Float(0), count: 10)
-}
-
 final class Meter: @unchecked Sendable {
     private let lock = NSLock()
     private var levels = [CGFloat]()
@@ -117,6 +81,7 @@ final class Player: NSObject, ObservableObject {
             band.bypass = false
             band.gain = state.gains[i]
         }
+        eq.globalGain = -max(0, state.gains.max() ?? 0)
         let monitor = meter
         engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             monitor.sample(buffer)
@@ -199,6 +164,9 @@ final class Player: NSObject, ObservableObject {
                 do {
                     let target = destination.appendingPathComponent(url.key)
                     try FileManager.default.copyItem(at: url, to: target)
+                    if let metadata = await Details.embedded(target) {
+                        try? JSONEncoder().encode(metadata).write(to: target.sidecar, options: .atomic)
+                    }
                 } catch { failures.append("\(url.key) — \(error.localizedDescription)") }
             }
             return failures

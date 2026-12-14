@@ -187,39 +187,24 @@ struct Bars: View {
     }
 }
 
-struct Lyric: Identifiable {
-    var id: Int
-    var time: Double
-    var text: String
-    var starts: [Double]
-    static func parse(_ item: Details) -> [Lyric] {
-        var result = [Lyric]()
-        for line in (item.lyrics ?? "").components(separatedBy: .newlines) {
-            guard line.hasPrefix("["), let end = line.firstIndex(of: "]") else { continue }
-            let parts = line[line.index(after: line.startIndex)..<end].split(separator: ":")
-            guard parts.count == 2, let m = Double(parts[0]), let s = Double(parts[1]) else { continue }
-            let t = m*60+s
-            let label = String(line[line.index(after: end)...]).trimmingCharacters(in: .whitespaces)
-            guard t.isFinite, !label.isEmpty else { continue }
-            let times = item.lines?.first { abs($0.t - t) < 0.06 }?.words.compactMap { $0.first } ?? []
-            result.append(Lyric(id: result.count, time: t, text: label, starts: times))
-        }
-        return result
-    }
-}
-
 struct Lyrics: View {
     @ObservedObject var player: Player
     let url: URL
     let cinema: Bool
     @State private var lines = [Lyric]()
+    @State private var looking = false
+    @State private var message = "Use lyrics from your PC or look up this title and artist on LRCLIB."
     @Environment(\.accessibilityReduceMotion) private var reduce
     var offset: Double { player.state.offsets[url.key] ?? player.info(url).offset ?? 0 }
     var body: some View {
         VStack {
             if lines.isEmpty {
-                ContentUnavailableView("No timed lyrics", systemImage: "quote.bubble",
-                    description: Text("Send the track with its lyrics from Pear Music USB."))
+                VStack(spacing: 12) {
+                    Text("No timed lyrics").font(.headline)
+                    Text(message).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                    if looking { ProgressView() }
+                    else { Button("Find lyrics on LRCLIB") { Task { await lookup() } }.buttonStyle(.bordered) }
+                }
             } else {
                 TimelineView(.periodic(from: .now, by: 0.12)) { _ in
                     let time = player.position + offset
@@ -269,6 +254,36 @@ struct Lyrics: View {
         return words.enumerated().reduce(Text("")) { result, pair in
             result + Text(String(pair.element) + " ").foregroundColor(line.starts[pair.offset] <= time ? .white : .white.opacity(0.45))
         }
+    }
+
+    private struct ResultLine: Decodable {
+        let syncedLyrics: String?
+        let duration: Double?
+    }
+
+    private func lookup() async {
+        looking = true
+        defer { looking = false }
+        let item = player.info(url)
+        let endpoint = URL(string: "https://lrclib.net/api/search")!.appending(queryItems: [
+            URLQueryItem(name: "track_name", value: item.title),
+            URLQueryItem(name: "artist_name", value: item.artist)
+        ])
+        var request = URLRequest(url: endpoint, timeoutInterval: 12)
+        request.setValue("Pear Music iOS/2.0", forHTTPHeaderField: "User-Agent")
+        let seconds = player.duration
+        do {
+            let (data, _) = try await URLSession.shared.data(for: request)
+            let matches = try JSONDecoder().decode([ResultLine].self, from: data)
+            guard let lyrics = matches.first(where: {
+                $0.syncedLyrics != nil && (seconds == 0 || abs(($0.duration ?? seconds) - seconds) < 6)
+            })?.syncedLyrics else { message = "No synced match found for this recording."; return }
+            guard player.tracks.contains(url) else { return }
+            var updated = player.info(url)
+            updated.lyrics = lyrics
+            try JSONEncoder().encode(updated).write(to: url.sidecar, options: .atomic)
+            player.details[url] = updated
+        } catch { message = error.localizedDescription }
     }
 
     func adjust(_ amount: Double) { player.state.offsets[url.key] = offset + amount; player.save() }

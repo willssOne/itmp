@@ -26,6 +26,7 @@ struct Library: View {
     @State private var usb = false
     @State private var query = ""
     @State private var listName = ""
+    @State private var importingList = false
     @State private var creating = false
     @AppStorage("appearance") private var appearance = 0
     @AppStorage("accent") private var accent = 0
@@ -205,6 +206,11 @@ struct Library: View {
             }
             Section("Playlists") {
                 Button("New playlist", systemImage: "plus") { creating = true }
+                Button("Import CSV or Spotify JSON", systemImage: "square.and.arrow.down") { importingList = true }
+                    .fileImporter(isPresented: $importingList, allowedContentTypes: [.commaSeparatedText, .json]) { result in
+                        do { player.importList(try result.get()) }
+                        catch { player.error = error.localizedDescription }
+                    }
                 ForEach(player.state.lists.keys.sorted(), id: \.self) { name in
                     NavigationLink { Songs(player: player, title: name, playlist: name) } label: {
                         Label(name, systemImage: "music.note.list")

@@ -3,6 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+xcrun swiftc Catalog.swift Tests/main.swift -o "$out/checks"
+"$out/checks"
 xcodegen generate
 xcodebuild -project PearMusic.xcodeproj -scheme PearMusic -configuration Release \
   -destination 'generic/platform=iOS' -derivedDataPath "$out/build" \
@@ -14,6 +16,8 @@ plutil -insert UIBackgroundModes -json '["audio"]' "$app/Info.plist"
 plutil -insert UIFileSharingEnabled -bool YES "$app/Info.plist"
 plutil -insert LSSupportsOpeningDocumentsInPlace -bool YES "$app/Info.plist"
 plutil -lint "$app/Info.plist"
+test -s "$app/Assets.car"
+plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw "$app/Info.plist" | grep -qx AppIcon
 test -x "$app/PearMusic"
 xcrun lipo "$app/PearMusic" -verify_arch arm64
 test ! -e "$app/embedded.mobileprovision"
