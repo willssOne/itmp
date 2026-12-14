@@ -21,7 +21,7 @@ private struct Song: Identifiable {
     func save(to destination: URL) async throws {
         let streams = try await YouTube(videoID: id, methods: [.local]).streams
         let candidates = streams.filterAudioOnly()
-            .filter { $0.mimeType.hasPrefix("audio/mp4") }
+            .filter { $0.fileExtension == .m4a || $0.fileExtension == .mp4 }
             .sorted { ($0.bitrate ?? 0) > ($1.bitrate ?? 0) }
         for stream in candidates {
             try Task.checkCancellation()
