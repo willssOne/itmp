@@ -50,6 +50,7 @@ struct Library: View {
                 settings.navigationTitle("Replay & Settings").safeAreaInset(edge: .bottom) { mini }
             }.tabItem { Label("Replay", systemImage: "chart.bar.fill") }.tag(3)
         }
+        .modifier(Accessory(player: player, devices: player.devices) { detail = true })
         .preferredColorScheme(appearance == 0 ? nil : appearance == 1 ? .light : .dark)
         .tint([pear, Color.teal, Color.indigo, Color.orange][accent])
         .environmentObject(player)
@@ -99,8 +100,10 @@ struct Library: View {
         ToolbarItemGroup(placement: .topBarTrailing) {
             if player.importing { ProgressView() }
             Button("Devices", systemImage: "airplayaudio") { player.devices.presenting = true }
-            Button("USB transfer", systemImage: "desktopcomputer") { usb = true }
-            Button("Import audio", systemImage: "plus") { picker = true }.disabled(player.importing)
+            Menu {
+                Button("Import from Files", systemImage: "folder") { picker = true }.disabled(player.importing)
+                Button("Transfer over USB", systemImage: "cable.connector") { usb = true }
+            } label: { Label("Import", systemImage: "plus") }
         }
     }
 
@@ -120,31 +123,22 @@ struct Library: View {
 
     var home: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 24) {
                 if let song = player.current ?? recent.first ?? player.tracks.first {
-                    Button {
+                    Spotlight(player: player, song: song) {
                         if player.current != song { player.play(song) }
+                        else if !player.playing && player.devices.active == nil { player.toggle() }
                         detail = true
-                    } label: {
-                        HStack(spacing: 16) {
-                            Cover(player: player, url: song, size: 112).shadow(radius: 8, y: 4)
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(player.playing ? "NOW PLAYING" : "LISTEN NOW").font(.caption.bold())
-                                Text(player.info(song).title).font(.title2.bold()).lineLimit(2)
-                                Text(player.info(song).artist).lineLimit(1)
-                            }
-                            Spacer()
-                        }.foregroundStyle(.white).padding(18)
-                            .background(LinearGradient(colors: [pear, .purple.opacity(0.9)], startPoint: .topLeading, endPoint: .bottomTrailing),
-                                        in: RoundedRectangle(cornerRadius: 22))
-                    }.buttonStyle(.plain)
-                    HStack {
-                        Button("Play all", systemImage: "play.fill") {
+                    }
+                    HStack(spacing: 12) {
+                        Button {
                             player.shuffle = false
                             if let first = player.tracks.first { player.play(first, in: player.tracks) }
+                        } label: { Label("Play All", systemImage: "play.fill").frame(maxWidth: .infinity) }
+                        Button { player.randomize(player.tracks) } label: {
+                            Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity)
                         }
-                        Button("Shuffle", systemImage: "shuffle") { player.randomize(player.tracks) }
-                    }.buttonStyle(.bordered).controlSize(.large)
+                    }.glassButtons().controlSize(.large).font(.headline)
                     shelf("Recently played", recent)
                     shelf("Heavy rotation", top)
                     shelf("Loved songs", player.tracks.filter { player.liked($0) })
@@ -154,9 +148,9 @@ struct Library: View {
                         description: Text("Bring music from your PC, import audio from Files or search for a song."))
                     VStack(spacing: 16) {
                         Button("Import from Files", systemImage: "folder") { picker = true }
-                        Button("Connect a PC", systemImage: "desktopcomputer") { usb = true }
+                        Button("Pair a PC", systemImage: "desktopcomputer") { player.devices.presenting = true }
                         Button("Search online", systemImage: "magnifyingglass") { tab = 2 }
-                    }.buttonStyle(.bordered).frame(maxWidth: .infinity)
+                    }.glassButtons().controlSize(.large).frame(maxWidth: .infinity)
                 }
             }.padding()
         }.refreshable { player.reload() }
@@ -173,10 +167,10 @@ struct Library: View {
                         ForEach(Array(urls.prefix(12)), id: \.self) { url in
                             Button { player.shuffle = false; player.play(url, in: urls) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Cover(player: player, url: url, size: 138)
+                                    Cover(player: player, url: url, size: 154)
                                     Text(player.info(url).title).font(.subheadline.weight(.medium))
                                     Text(player.info(url).artist).foregroundStyle(.secondary).font(.caption)
-                                }.lineLimit(1).frame(width: 138, alignment: .leading)
+                                }.lineLimit(1).frame(width: 154, alignment: .leading)
                             }.buttonStyle(.plain)
                         }
                     }

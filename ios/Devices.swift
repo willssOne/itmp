@@ -32,6 +32,7 @@ struct PCState: Decodable {
     let playing: Bool
     let seconds: Double
     let duration: Double
+    let volume: Int
     let rate: Double
     let delay: Double
 }
@@ -63,6 +64,8 @@ final class Devices: ObservableObject {
     @Published var together = false
     @Published var status = ""
     @Published var buffering = false
+    @Published var correction = 0.0 { didSet { adjust = true } }
+    private var adjust = false
     @Published var presenting = false
     @Published var busy = false
     private var session: URLSession?
@@ -171,13 +174,16 @@ final class Devices: ObservableObject {
             }
             guard let audio = speaker else { return }
             let latency = min(0.5, max(0, elapsed - pc.delay) / 2)
-            let target = pc.seconds + (pc.playing ? latency * pc.rate : 0)
+            let target = max(0, pc.seconds + (pc.playing ? (latency + correction) * pc.rate : 0))
             audio.rate = Float(min(2, max(0.5, pc.rate)))
             if !pc.playing {
                 audio.pause()
                 status = "Paused"
             } else if target < audio.duration - 0.05 {
-                if !audio.isPlaying || abs(audio.currentTime - target) > 0.25 { audio.currentTime = target }
+                if adjust || !audio.isPlaying || abs(audio.currentTime - target) > 0.16 {
+                    audio.currentTime = target
+                    adjust = false
+                }
                 if !audio.isPlaying {
                     try AVAudioSession.sharedInstance().setActive(true)
                     guard audio.play() else { throw URLError(.cannotDecodeContentData) }
@@ -229,6 +235,8 @@ struct DevicesView: View {
     let player: Player
     @State private var scan = false
     @State private var problem = ""
+    @State private var seek: Double?
+    @State private var volume: Double?
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
@@ -256,7 +264,37 @@ struct DevicesView: View {
                 if devices.active != nil {
                     Section {
                         RemoteBar(devices: devices)
+                            .padding(.horizontal, 14).padding(.vertical, 12).pearGlass(Capsule())
+                        if let pc = devices.state {
+                            if pc.duration > 0 {
+                                Slider(value: Binding(get: { seek ?? min(pc.duration, pc.seconds) }, set: { seek = $0 }),
+                                       in: 0...pc.duration) { editing in
+                                    if !editing, let value = seek {
+                                        devices.send("seek/\(Int(value * 1000))")
+                                        seek = nil
+                                    }
+                                }.accessibilityLabel("PC position")
+                            }
+                            HStack {
+                                Image(systemName: "speaker.wave.2")
+                                Slider(value: Binding(get: { volume ?? Double(pc.volume) }, set: { volume = $0 }),
+                                       in: 0...100, step: 1) { editing in
+                                    if !editing, let value = volume {
+                                        devices.send("volume/\(Int(value))")
+                                        volume = nil
+                                    }
+                                }.accessibilityLabel("PC volume")
+                                Text("\(Int(volume ?? Double(pc.volume)))%").monospacedDigit()
+                            }
+                        }
                         Toggle("Listen together", isOn: Binding(get: { devices.together }, set: devices.listen))
+                        if devices.together {
+                            VStack {
+                                Text("Phone timing: \(Int((devices.correction * 1000).rounded())) ms").font(.caption)
+                                Slider(value: $devices.correction, in: -1...1, step: 0.025)
+                                    .accessibilityLabel("Phone timing")
+                            }
+                        }
                         Text(devices.status).font(.footnote).foregroundStyle(.secondary)
                     } footer: {
                         Text("The PC leads playback. New songs take a moment to load. Keep Pear Music open for the best sync.")
@@ -273,6 +311,7 @@ struct DevicesView: View {
                             scan = true
                         }
                     }
+                    .glassButtons().controlSize(.large).frame(maxWidth: .infinity)
                     if !problem.isEmpty { Text(problem).foregroundStyle(.secondary) }
                 } footer: {
                     Text("Open Pear Music Connect on Linux and scan its QR code on the same local network. Pairing lasts for this session.")
@@ -345,6 +384,8 @@ struct DevicePresenter: View {
     var body: some View {
         Color.clear.sheet(isPresented: $devices.presenting) {
             DevicesView(devices: devices, player: player)
+                .presentationDetents([.fraction(0.72), .large])
+                .presentationDragIndicator(.visible)
         }
     }
 }

@@ -8,7 +8,7 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
-    sources: [PearMusic.swift, Search.swift, Library.swift, Listening.swift, Imports.swift, Catalog.swift, Devices.swift, Assets.xcassets]
+    sources: [PearMusic.swift, Search.swift, Library.swift, Listening.swift, Imports.swift, Catalog.swift, Devices.swift, Glass.swift, Assets.xcassets]
     dependencies:
       - package: YouTubeKit
     settings:
