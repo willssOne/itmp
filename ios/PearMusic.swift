@@ -26,11 +26,11 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         } catch { self.error = error.localizedDescription }
     }
 
-    private func reload() {
+    func reload() {
         do {
             tracks = try FileManager.default.contentsOfDirectory(
                 at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles
-            ).sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            ).filter { ["mp3","aac","m4a","wav","aif","aiff","caf","flac","alac"].contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         } catch { self.error = error.localizedDescription }
     }
 
@@ -115,31 +115,88 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
 struct Library: View {
     @StateObject private var player = Player()
     @State private var picker = false
+    @Environment(\.scenePhase) private var phase
+    @State private var online = false
+    @State private var query = ""
+    @State private var help = false
+
+    private var matches: [URL] {
+        let terms = query.split(separator: " ")
+        return player.tracks.filter { url in
+            terms.allSatisfy { url.lastPathComponent.localizedStandardContains(String($0)) }
+        }
+    }
 
     var body: some View {
         NavigationStack {
-            List {
-                ForEach(player.tracks, id: \.self) { url in
+            VStack(spacing: 0) {
+                Picker("Search in", selection: $online) {
+                    Text("Library").tag(false)
+                    Text("Online").tag(true)
+                }.pickerStyle(.segmented).padding(.horizontal).padding(.bottom, 8)
+                if online {
+                    OnlineSearch(query: query, player: player)
+                } else {
+                    library
+                }
+            }
+            .searchable(text: $query, prompt: online ? "Song or artist" : "Search library")
+            .onChange(of: phase) { _, value in if value == .active { player.reload() } }
+            .navigationTitle("Pear Music")
+            .toolbar {
+                Button("USB transfer", systemImage: "desktopcomputer") { help = true }
+                Button("Import audio", systemImage: "plus") { picker = true }
+                    .disabled(player.importing)
+            }
+            .alert("Import from Linux", isPresented: $help) {
+                Button("Refresh library") { player.reload(); online = false; query = "" }
+                Button("Close", role: .cancel) {}
+            } message: {
+                Text("Unlock this iPhone, connect it by USB and trust your PC. Open Pear Music USB on Linux and choose songs. Pull down in Library to refresh.")
+            }
+            .safeAreaInset(edge: .bottom) {
+                controls
+            }
+            .fileImporter(isPresented: $picker, allowedContentTypes: [.audio],
+                          allowsMultipleSelection: true) { result in
+                do {
+                    let urls = try result.get()
+                    Task { await player.add(urls); online = false; query = "" }
+                } catch { player.error = error.localizedDescription }
+            }
+            .alert("Pear Music", isPresented: Binding(get: { player.error != nil },
+                                                      set: { if !$0 { player.error = nil } })) {
+                Button("OK") { player.error = nil }
+            } message: { Text(player.error ?? "") }
+        }.tint(.green)
+    }
+
+
+    private var library: some View {
+        List {
+                ForEach(matches, id: \.self) { url in
                     Button { player.play(url) } label: {
                         Label(url.deletingPathExtension().lastPathComponent,
                               systemImage: player.current == url ? "waveform" : "music.note")
                             .foregroundStyle(player.current == url ? Color.green : Color.primary)
                     }
-                }.onDelete(perform: player.remove)
-            }
-            .overlay {
-                if player.importing { ProgressView("Importing…") }
-                else if player.tracks.isEmpty {
-                    ContentUnavailableView("Your library is empty", systemImage: "music.note.list",
-                                           description: Text("Tap + to import audio from Files."))
+                }.onDelete { offsets in
+                    let selected = Set(offsets.map { matches[$0] })
+                    player.remove(IndexSet(player.tracks.indices.filter { selected.contains(player.tracks[$0]) }))
                 }
             }
-            .navigationTitle("Pear Music")
-            .toolbar {
-                Button("Import audio", systemImage: "plus") { picker = true }
-                    .disabled(player.importing)
+            .refreshable { player.reload() }
+            .overlay {
+                if player.importing { ProgressView("Importing…") }
+                else if !query.isEmpty && matches.isEmpty { ContentUnavailableView.search(text: query) }
+                else if player.tracks.isEmpty {
+                    ContentUnavailableView("Your library is empty", systemImage: "music.note.list",
+                                           description: Text("Tap + for Files or the computer icon for USB."))
+                }
             }
-            .safeAreaInset(edge: .bottom) {
+    }
+
+    @ViewBuilder private var controls: some View {
                 if let url = player.current {
                     TimelineView(.periodic(from: .now, by: 0.4)) { _ in
                         VStack {
@@ -163,19 +220,6 @@ struct Library: View {
                     }
                 }
             }
-            .fileImporter(isPresented: $picker, allowedContentTypes: [.audio],
-                          allowsMultipleSelection: true) { result in
-                do {
-                    let urls = try result.get()
-                    Task { await player.add(urls) }
-                } catch { player.error = error.localizedDescription }
-            }
-            .alert("Pear Music", isPresented: Binding(get: { player.error != nil },
-                                                      set: { if !$0 { player.error = nil } })) {
-                Button("OK") { player.error = nil }
-            } message: { Text(player.error ?? "") }
-        }.tint(.green)
-    }
 
     private func time(_ seconds: Double) -> String {
         String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60)
