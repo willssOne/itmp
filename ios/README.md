@@ -45,16 +45,38 @@ Ogg, WMA, MKA, MP4 and MKV audio is converted to AAC in a temporary M4A
 file. Originals stay on the PC. This is a one-way copy, with no deletion
 or automatic synchronization. The + button also imports audio from Files.
 
-## Search
+## Pear Music 2.0
 
-Library matches words in filenames. Online sends the search text to YouTube
-Music after a short pause and opens results in its web player. Streaming
-depends on availability and account restrictions. The search endpoint is
-unofficial and may change. The links below the results open the same query
-on YouTube Music or SoundCloud.
+Tap the mini player for full-screen artwork, lyrics, the queue or Cinema.
+Use the sliders button to open ten-band EQ, presets, speed, pitch and volume.
+Lock Screen and Control Center playback use iOS Now Playing. iOS controls
+Dynamic Island presentation. No widget extension or additional profile is needed.
 
-Tap the down arrow beside a song you have permission to download. Keep
-Pear Music open until you see a checkmark. The app uses YouTubeKit locally
-to find compatible MP4 audio, verifies playback and saves an M4A in Library.
-Some tracks may be unavailable, restricted or incompatible. Use USB for
-your own local copies if the service does not provide a playable stream.
+Library → Songs searches filenames, titles, artists and albums. Song menus
+support favorites, play next, playlist membership and hiding from shuffle.
+Create playlists in Library, save the queue, or match a CSV or Spotify JSON
+export to audio already on the phone. A multi-playlist JSON file produces
+one combined playlist. Replay combines local starts and imported PC counts.
+
+The Linux helper reads the desktop cache index for selected songs and sends
+a .pear.json file next to the audio with artwork, play counts, favorites,
+LRC and word timings when present. Re-select older imports to add missing
+metadata. Existing files are skipped. Phone edits stay on the phone.
+
+## Search and downloads
+
+Search sends the search text to YouTube Music. Tap a result to save and
+play, or use the arrow to save only. The links below open external sites.
+Keep the app open until the checkmark appears. Download only music you
+have permission to save. YouTubeKit extracts compatible audio on the phone.
+Service changes, regional availability and account restrictions can prevent
+downloads. For missing synced lyrics the optional LRCLIB button sends the
+song title and artist to LRCLIB and saves a matched result on the device.
+
+## Verification
+
+The build runs Swift catalog checks and validates the icon, arm64 executable
+and archive. On the iPhone, update in place via iloader. Confirm the Replay
+screen says 2.0, then play two tracks, lock the device, test seek and skip,
+unplug headphones and inspect the queue. Try a USB track with word timings,
+tap a lyric, change EQ, then reopen the app to verify persistence.
