@@ -20,35 +20,45 @@ A fast music player written in Rust, with word-by-word synced lyrics, album art,
   - Genius annotations: ask what a lyric means with `?`.
 - **Cinema mode**: a lyric edit for whatever's playing: the song's cover as footage (blurred plate, slow Ken Burns, graded with its colour), words popping in on time and beat-driven zoom punches.
 - **Spotify, YouTube Music & SoundCloud**: search and download songs, open Spotify artist profiles and top tracks, like artists, and import Spotify playlists/albums, CSV/JSON exports or local folders. Optional OAuth PKCE login.
-- **10-band EQ & visualizer**: 10 octave bands (`31 Hz` to `16 kHz`, `-12` to `+12 dB`) applied live in `mpv`, 9 presets, and a 60 fps audio-reactive visualizer (Bars, Mirror, Wave, Pulse).
-- **Speed & pitch**: `0.50x` to `2.00x`, up to an octave either way. Linked by default like a record player, or unlinked to change them separately. Lyrics stay in sync. Needs mpv 0.40 or newer.
+- **10-band EQ & visualizer**: 10 octave bands (`31 Hz` to `16 kHz`, `-12` to `+12 dB`) gliding live to new settings, 9 presets, and a 60 fps audio-reactive visualizer (Bars, Mirror, Wave, Pulse).
+- **Crossfade** (Linux): up to 12 s, adjustable in Settings → Transitions. Smart mix reads each song's tempo, key, intro and outro, starts the next song on the beat and shortens the fade when songs clash. Beatmatch syncs the two tempos (pitch untouched) and swaps the bass like a DJ.
+- **Effects & vibes**: reverb, 8D, stereo width, vocal cut, loudness normalizer and tones (Lo-Fi, Underwater with adjustable cutoff and warmth, Club Bass, AM Radio), plus one-click vibes. Changes blend in instead of jumping.
+- **Light on the machine**: on Linux songs play in-process (no mpv running), and the GPU animates the interface, so idle and background CPU use stay low.
+- **Speed & pitch**: `0.50x` to `2.00x`, up to an octave either way. Linked by default like a record player, or unlinked to change them separately. Lyrics stay in sync. Changing them separately needs mpv 0.40 or newer.
 - **AI 5.1 surround** (optional): `pear-music setup-surround` installs a Demucs-based upmixer that turns songs into Dolby Digital 5.1 AC-3 mixes.
 - **Queue, stats & scrobbling**: a Playing Next queue with history, listening stats (minutes, top artists, tracks, albums, streaks), and automatic Last.fm / ListenBrainz scrobbling.
 - **Censor filter**: stars out explicit words on screen and briefly softens them in the audio using the synced lyric timings, with a **Vocal dip** or **Underwater** sound. Add your own words, one per line, in `~/.config/itmp/censor.txt`.
 - **Offline cache**: songs, cover art, lyrics and metadata are cached on disk with a 500 MB LRU limit by default. Loved songs are never evicted.
 - **Themes**: follows the active Omarchy theme live, or pick a built-in preset in Settings.
-- **Cross-platform**: Linux, macOS and Windows, with prebuilt Windows `.exe` releases.
+- **Cross-platform**: Linux, macOS and Windows.
 
 ## Requirements
 
-- Rust toolchain (`cargo`) to build, or grab a prebuilt binary from [Releases](https://github.com/willssOne/itmp/releases)
+- Rust toolchain (`cargo`) to build, or grab the prebuilt Linux binary from [Releases](https://github.com/willssOne/itmp/releases)
 - Runtime tools:
-  - [`mpv`](https://mpv.io/) 0.40+ (playback)
+  - [`mpv`](https://mpv.io/) 0.40+ (playback on macOS and Windows; on Linux only for unlinked speed / pitch and formats the built-in engine can't play)
   - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (song search & download)
   - [`ffmpeg`](https://ffmpeg.org/) (lyric envelope extraction & visualizer)
   - `curl` (lyrics, cover art, Spotify API; built into Windows 10/11)
 
 ## Install
 
-### Windows (prebuilt `.exe`)
+### Linux (prebuilt)
 
-1. Download `itmp-windows-x86_64.exe` from the [latest release](https://github.com/willssOne/itmp/releases/latest), rename it to `pear-music.exe` and put it anywhere on your `PATH`.
-2. Install the runtime tools (with Chocolatey or WinGet):
-   ```powershell
-   choco install mpv yt-dlp ffmpeg -y
-   # or: winget install shinchiro.mpv yt-dlp.yt-dlp Gyan.FFmpeg
-   ```
-3. Run `pear-music`.
+Download `pear-music-linux-x86_64` from the [latest release](https://github.com/willssOne/itmp/releases/latest), then:
+
+```bash
+install -Dm755 pear-music-linux-x86_64 ~/.local/bin/pear-music
+```
+
+### Windows
+
+Build from source (below), and install the runtime tools with Chocolatey or WinGet:
+
+```powershell
+choco install mpv yt-dlp ffmpeg -y
+# or: winget install shinchiro.mpv yt-dlp.yt-dlp Gyan.FFmpeg
+```
 
 ### From source (Linux / macOS / Windows)
 
