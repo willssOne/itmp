@@ -1028,7 +1028,23 @@ impl Player {
     // ----- downloads ----------------------------------------------------------
 
     fn render_downloads(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let recent = self.eng.recent_downloaded_tracks(12);
+        self.index.refresh(&self.eng);
+        let mut recent_pairs: Vec<(u64, &str)> = self
+            .eng
+            .lib
+            .entries
+            .keys()
+            .map(|f| (self.index.added.get(f).copied().unwrap_or(0), f.as_str()))
+            .collect();
+        recent_pairs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+        let recent: Vec<(String, String, String, u64)> = recent_pairs
+            .into_iter()
+            .take(12)
+            .filter_map(|(_, f)| {
+                let e = self.eng.lib.entries.get(f)?;
+                Some((e.filename.clone(), e.title.clone(), e.artist.clone(), e.size_bytes))
+            })
+            .collect();
         let mut pending: Vec<(String, bool)> = Vec::new();
         if let Some(j) = &self.eng.active_job {
             pending.push((j.label(), true));

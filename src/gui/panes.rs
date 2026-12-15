@@ -56,9 +56,9 @@ impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let kind = self.kind;
         let Some(player) = self.player.upgrade() else { return div().into_any_element() };
-        let (el, live) = player.update(cx, |p, cx| p.render_pane(kind, window, cx));
-        if live {
-            // Notifies this pane (and so the root) only: the other panes stay cached.
+        let (el, extra_live) = player.update(cx, |p, cx| p.render_pane(kind, window, cx));
+        if extra_live {
+            // Only needed when `render_pane` called `elapsed()` on a pane not already scheduled by `tick`.
             window.request_animation_frame();
         }
         el

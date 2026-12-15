@@ -218,8 +218,9 @@ pub struct Player {
     /// Row highlight only after the user picks a row (the engine always has one selected).
     row_picked: bool,
     list: SmoothScroll,
-    /// Measured height of free-form pages (artist, stats, settings...) for `list`.
+    /// Measured height and width of free-form pages (artist, stats, settings, grids...) for `list`.
     page_h: Rc<Cell<f32>>,
+    page_w: Rc<Cell<f32>>,
     queue_scroll: SmoothScroll,
     lyr: lyrics::LyricsAnim,
     full_lyr: lyrics::LyricsAnim,
@@ -291,12 +292,16 @@ pub struct Player {
     np_slots: Rc<RefCell<Vec<(u8, Slot, Bounds<Pixels>, gpui::ContentMask<Pixels>)>>>,
     /// Cheap fingerprint of engine state the panes show (see `ui_sig`).
     ui_sig: u64,
-    /// Whole seconds shown by the bar's clocks (elapsed, remaining).
+    /// Whole seconds shown by the bar's clocks (position, length).
     bar_clock: (u64, u64),
-    /// When the root is next due to redraw for the Home glow.
+    /// When the root is next due to redraw for a paced timer (playing bars/bass, glow, toast).
     glow_wake: Cell<Option<Instant>>,
-    /// When the panes were last redrawn because of a state change.
+    /// When the Stats page last refreshed its live counters.
     panes_redrawn: Instant,
+    /// When the Lyrics panel was last woken for paced karaoke fill (30 Hz).
+    karaoke_wake: Cell<Option<Instant>>,
+    /// Presents the scene between redraws while the shaders animate it.
+    gpu: Rc<GpuMotion>,
     _poll: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -393,6 +398,8 @@ impl Player {
         let focus = cx.focus_handle();
         focus.focus(window);
         let now = Instant::now();
+        let mut eng = eng;
+        eng.gui_mode = true;
         let last_view = eng.view.clone();
         let eng_dir = eng.dir.clone();
         let mut p = Self {
@@ -414,6 +421,7 @@ impl Player {
             row_picked: false,
             list: SmoothScroll::new(),
             page_h: Rc::new(Cell::new(0.)),
+            page_w: Rc::new(Cell::new(0.)),
             queue_scroll: SmoothScroll::new(),
             lyr: lyrics::LyricsAnim::new(),
             full_lyr: lyrics::LyricsAnim::new(),
@@ -464,6 +472,8 @@ impl Player {
             bar_clock: (0, 0),
             glow_wake: Cell::new(None),
             panes_redrawn: now,
+            karaoke_wake: Cell::new(None),
+            gpu: Default::default(),
             _poll: poll,
             _subs: subs,
         };
@@ -688,6 +698,30 @@ impl Player {
         true
     }
 
+    /// Notifies a single cached pane (keeping the other 3 panes cached).
+    pub(super) fn notify_pane(&self, kind: panes::PaneKind, cx: &mut Context<Self>) {
+        if let Some(p) = &self.panes {
+            let id = match kind {
+                panes::PaneKind::Sidebar => p.sidebar.entity_id(),
+                panes::PaneKind::Main => p.main.entity_id(),
+                panes::PaneKind::Panel => p.panel.entity_id(),
+                panes::PaneKind::Bar => p.bar.entity_id(),
+            };
+            gpui::App::notify(cx, id);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Notifies only the cheap root ticker (e.g. Full Player seek drag or overlay changes).
+    pub(super) fn notify_root(&self, cx: &mut Context<Self>) {
+        if let Some(p) = &self.panes {
+            gpui::App::notify(cx, p.ticker.entity_id());
+        } else {
+            cx.notify();
+        }
+    }
+
     /// 0..1 eased hover progress for an animated hover (tiles, cards).
     pub(super) fn hover_t(&self, key: &str) -> f32 {
         let Some((on, at)) = self.hover_anim.get(key) else { return 0. };
@@ -848,14 +882,6 @@ impl Player {
             self.ui_sig = sig;
             changed = true;
         }
-        // Safety net for anything slow-moving the panes show (times, counters): while music
-        // plays they redraw at least once a second.
-        if self.is_playing() && now.duration_since(self.panes_redrawn) > Duration::from_secs(1) {
-            changed = true;
-        }
-        if changed {
-            self.panes_redrawn = now;
-        }
 
         let scrolling_list = self.list.step(dt);
         let scrolling_queue = self.queue_scroll.step(dt);
@@ -864,37 +890,41 @@ impl Player {
         let full_lyrics_moving = self.full_player && self.full_lyr.step(dt, &self.eng, pos);
         let pill = self.step_pill(dt);
         let hovering = self.hover_anim.values().any(|(_, at)| at.elapsed() < Duration::from_millis(320));
+        if !hovering && !self.hover_anim.is_empty() {
+            self.hover_anim.retain(|_, (on, _)| *on);
+        }
         let art_target = if self.is_playing() || !self.eng.pb.active { 400. } else { 352. };
         self.art_scale += (art_target - self.art_scale) * if reduced_motion() { 1. } else { ease_k(dt, 9.) };
         let art_moving = self.full_player && (self.art_scale - art_target).abs() > 0.5;
-        // Short transitions whose owner isn't tracked: let every pane animate them.
-        let everywhere = hovering
-            || self.art_changed.1.elapsed() < Duration::from_millis(700)
-            || self.like_pop.as_ref().is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(600));
+        let art_fade = self.art_changed.1.elapsed() < Duration::from_millis(700);
+        let like_pop = self.like_pop.as_ref().is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(600));
+        let play_pop = self.play_pop.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
         let playing = self.is_playing();
-        let toast = self.eng.status_at.elapsed() < Duration::from_millis(4200) && !self.eng.status.is_empty();
+        let toast_age = self.eng.status_at.elapsed().as_secs_f32();
+        let toast_anim = !self.eng.status.is_empty() && (toast_age < 0.28 || (toast_age >= 3.55 && toast_age < 4.25));
         let loading = self.eng.busy || self.eng.artist_loading_name.is_some() || self.eng.album_loading_name.is_some();
-        let karaoke = playing && self.panel() == Panel::Lyrics && lyrics::karaoke_moving(&self.eng, pos);
+        let full_opening = self.full_player && self.full_opened.elapsed() < Duration::from_millis(anim_ms(380) + 120);
+        let cinema_live = matches!(self.eng.view, View::Cinema) && playing;
+        let viz_live = matches!(self.eng.view, View::Visualizer) && (playing || !self.eng.viz.is_settled());
+        let stats_tick = playing
+            && matches!(self.eng.view, View::Stats)
+            && now.duration_since(self.panes_redrawn) >= Duration::from_secs(1);
+        if stats_tick || changed {
+            self.panes_redrawn = now;
+        }
         self.live = panes::Live {
-            root: everywhere
-                || playing
-                || toast
-                || loading
-                || self.eng.active_job.is_some()
+            root: toast_anim
                 || self.seek_drag.is_some()
                 || self.eq_drag.is_some()
                 || art_moving
+                || full_opening
                 || full_lyrics_moving
-                || matches!(self.eng.view, View::Cinema)
-                || self.play_pop.is_some_and(|t| t.elapsed() < Duration::from_millis(500)),
-            sidebar: everywhere || pill,
-            main: everywhere || scrolling_list || loading || matches!(self.eng.view, View::Visualizer),
-            panel: everywhere || scrolling_queue || lyrics_moving || karaoke,
-            bar: everywhere
-                || self.seek_drag.is_some()
-                || self.vol_drag
-                || self.eq_drag.is_some()
-                || self.play_pop.is_some_and(|t| t.elapsed() < Duration::from_millis(500)),
+                || (self.full_player && (art_fade || like_pop || play_pop))
+                || cinema_live,
+            sidebar: pill,
+            main: hovering || art_fade || scrolling_list || loading || viz_live || stats_tick,
+            panel: scrolling_queue || lyrics_moving,
+            bar: art_fade || like_pop || play_pop || self.seek_drag.is_some() || self.vol_drag || self.eng.active_job.is_some(),
         };
         changed
     }
@@ -915,6 +945,11 @@ impl Player {
         changed |= self.listens.pump();
         changed |= !self.test_steps.is_empty() && Instant::now() >= self.test_next;
         changed |= self.ui_sig() != self.ui_sig;
+        // The seek fill advances on its own; redraw if playback stalled or jumped.
+        if let (true, Some(start)) = (self.is_playing(), self.gpu.seek_start.get()) {
+            let now = gpui::anim::time() as f64 - self.eng.smooth_pos / self.eng.lib.tune.speed.max(0.05);
+            changed |= (now - start).abs() > 0.2;
+        }
         if changed {
             cx.notify();
         }
@@ -944,7 +979,11 @@ impl Player {
         e.album_loading_name.hash(&mut h);
         e.status.hash(&mut h);
         e.cover_accent.is_some().hash(&mut h);
-        format!("{:?}", e.theme.accent).hash(&mut h);
+        match e.theme.accent {
+            ratatui::style::Color::Rgb(r, g, b) => (1u8, r, g, b).hash(&mut h),
+            ratatui::style::Color::Indexed(i) => (2u8, i, 0u8, 0u8).hash(&mut h),
+            other => std::mem::discriminant(&other).hash(&mut h),
+        }
         h.finish()
     }
 
@@ -960,10 +999,10 @@ impl Player {
             panes::PaneKind::Panel => self.render_panel(cx).into_any_element(),
             panes::PaneKind::Bar => self.render_bar(cx).into_any_element(),
         };
-        let live = self.anim_used.get() || self.live.get(kind);
+        let extra_live = self.anim_used.get() && !self.live.get(kind);
         self.cur_pane.set(0);
         self.anim_used.set(false);
-        (gpui::image_cache(self.images.clone()).size_full().child(el).into_any_element(), live)
+        (gpui::image_cache(self.images.clone()).size_full().child(el).into_any_element(), extra_live)
     }
 
     /// Now-playing "equalizer" icon. Only a placeholder is laid out here; the bars are painted
@@ -980,26 +1019,142 @@ impl Player {
         )
     }
 
-    /// With the Home glow on screen and nothing else moving, redraw the root exactly when the
-    /// glow's opacity next reaches a new 8-bit step.
-    fn schedule_glow(&self, ticker: gpui::EntityId, cx: &mut Context<Self>) {
-        let glowing = self.np_slots.borrow().iter().any(|s| matches!(s.1, Slot::Glow(_)));
+    /// How long until something the root draws from the playback position changes: the bar's
+    /// clocks, the active lyric line, a word sweep starting, the A-B loop's end.
+    fn next_playback_event(&self) -> Duration {
+        let speed = self.eng.lib.tune.speed.max(0.05);
+        let pos = self.eng.smooth_pos.max(0.);
+        let left = self.eng.pb.dur - pos;
+        if self.eng.pb.dur > 0. && left < 0.6 {
+            // Poll closely around the end so the next song starts promptly.
+            return Duration::from_millis(60);
+        }
+        let mut dt = 1. - pos.fract();
+        if let Some(b) = self.eng.ab_loop.b.filter(|b| *b > pos) {
+            dt = dt.min(b - pos);
+        }
+        if self.full_player || self.eng.show_lyrics_pane {
+            let lpos = self.eng.lyric_position();
+            if let Some(d) = lyrics::next_change(&self.eng, lpos) {
+                dt = dt.min(d);
+            }
+        }
+        // Land just past the event, so the redraw sees it.
+        Duration::from_secs_f64(dt / speed + 0.012)
+    }
+
+    /// Schedules the next timed redraw of the root: playback events, Full Player motion, the
+    /// toast's fade-out. Between these, moving decorations are animated by the GPU.
+    fn schedule_paced_root(&self, ticker: gpui::EntityId, occluded: bool, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if !glowing || reduced_motion() || self.glow_wake.get().is_some_and(|at| at > now) {
+        let mut wait: Option<Duration> = None;
+        let mut take_min = |d: Duration| wait = Some(wait.map_or(d, |cur| cur.min(d)));
+
+        if self.is_playing() {
+            take_min(self.next_playback_event());
+            if occluded {
+                // Nobody sees it: the playback events alone keep the engine going.
+            } else if self.full_player {
+                let still = reduced_motion() || self.eng.lib.ui.static_backdrop;
+                if lyrics::karaoke_moving(&self.eng, self.eng.lyric_position()) {
+                    take_min(Duration::from_millis(33));
+                } else if !still {
+                    // The blurred backdrop drifts at most 3 px a second.
+                    take_min(Duration::from_millis(100));
+                } else {
+                    take_min(Duration::from_millis(250));
+                }
+            } else if !gpui::anim::SUPPORTED {
+                let moving = !reduced_motion()
+                    && self.np_slots.borrow().iter().any(|s| matches!(s.1, Slot::Bars | Slot::BassLine));
+                take_min(Duration::from_millis(if moving { 50 } else { 250 }));
+            }
+        }
+
+        // Toast static hold -> wake right when fade-out starts at 3.58s
+        if !self.eng.status.is_empty() {
+            let age = self.eng.status_at.elapsed().as_secs_f32();
+            if (0.25..3.58).contains(&age) {
+                take_min(Duration::from_secs_f32((3.58 - age).max(0.02)));
+            }
+        }
+
+        // Where shaders don't animate the Home glow, redraw when its 8-bit opacity changes.
+        if !gpui::anim::SUPPORTED
+            && !self.full_player
+            && !reduced_motion()
+            && self.np_slots.borrow().iter().any(|s| matches!(s.1, Slot::Glow(_)))
+        {
+            take_min(glow_step(self.started.elapsed().as_secs_f32()));
+        }
+
+        let Some(wait) = wait else { return };
+        let due = now + wait;
+        if self.glow_wake.get().is_some_and(|at| at > now && at <= due + Duration::from_millis(8)) {
             return;
         }
-        let t0 = self.started.elapsed().as_secs_f32();
-        let l0 = glow_level(t0);
-        let step = 1. / 480.;
-        let mut dt = step;
-        while dt < 2. && glow_level(t0 + dt) == l0 {
-            dt += step;
-        }
-        let wait = Duration::from_secs_f32(dt);
-        self.glow_wake.set(Some(now + wait));
+        self.glow_wake.set(Some(due));
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(wait).await;
             let _ = cx.update(|cx| cx.notify(ticker));
+        })
+        .detach();
+    }
+
+    /// Keeps presenting the last drawn scene while the shaders animate parts of it.
+    /// Called while painting, when it's known which slots are on screen.
+    fn run_gpu_motion(state: &Rc<GpuMotion>, player: &gpui::WeakEntity<Self>, pace: GpuPace, window: &Window, cx: &mut App) {
+        if state.pace.replace(pace) == pace {
+            return;
+        }
+        let epoch = state.epoch.get().wrapping_add(1);
+        state.epoch.set(epoch);
+        if pace == GpuPace::Off {
+            return;
+        }
+        let (state, player, handle) = (state.clone(), player.clone(), window.window_handle());
+        cx.spawn(async move |cx| loop {
+            let wait = match pace {
+                GpuPace::Off => return,
+                GpuPace::Fast => Duration::from_millis(33),
+                GpuPace::Glow => glow_step(gpui::anim::time()),
+                GpuPace::Slow => Duration::from_millis(250),
+            };
+            cx.background_executor().timer(wait).await;
+            if state.epoch.get() != epoch {
+                return;
+            }
+            let alive = handle.update(cx, |_, window, cx| {
+                if pace == GpuPace::Fast && !window.is_occluded() {
+                    let _ = player.update(cx, |p, _| gpui::anim::set_bass(p.bass_now()));
+                }
+                window.request_present();
+            });
+            if alive.is_err() {
+                return;
+            }
+        })
+        .detach();
+    }
+
+    /// The bass level right now, for the shaders.
+    fn bass_now(&mut self) -> f32 {
+        let pos = self.eng.smooth_pos + self.eng.last_frame.elapsed().as_secs_f64() * self.eng.lib.tune.speed;
+        self.eng.viz.live = self.eng.player.live_spectrum();
+        self.eng.viz.bass_target(pos, &self.eng.lib.eq)
+    }
+
+    /// Schedules 30 Hz paced redraws of ONLY the Lyrics panel during active karaoke word sweep.
+    fn schedule_karaoke(&self, panel: gpui::EntityId, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.karaoke_wake.get().is_some_and(|at| at > now) {
+            return;
+        }
+        let wait = Duration::from_millis(33);
+        self.karaoke_wake.set(Some(now + wait));
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = cx.update(|cx| cx.notify(panel));
         })
         .detach();
     }
@@ -1028,52 +1183,82 @@ impl Player {
         )
     }
 
-    /// Paints the recorded slots: glows when `behind`, else the equalizer bars.
-    fn slot_painter(&self, behind: bool) -> gpui::Canvas<()> {
+    /// Paints the recorded slots: glow and bass line when `behind` (under the panes), else the
+    /// equalizer bars and seek fill.
+    /// They're tagged for the shaders to animate, so moving them needs no redraw.
+    fn slot_painter(&self, behind: bool, cx: &mut Context<Self>) -> gpui::Canvas<()> {
+        use gpui::anim::{self, Anim};
         let slots = self.np_slots.clone();
         let playing = self.is_playing();
-        let (any, glow, bars) = {
-            let v = slots.borrow();
-            let mine = || v.iter().filter(|s| s.1.behind() == behind);
-            (mine().count() > 0, mine().any(|s| matches!(s.1, Slot::Glow(_))), mine().any(|s| matches!(s.1, Slot::Bars)))
-        };
-        let animate = !reduced_motion() && ((glow && behind) || (bars && playing));
-        // The glow alone needn't keep the root drawing every frame (see `schedule_glow`).
-        let t = if bars && playing && animate && !behind { self.elapsed() } else { self.started.elapsed().as_secs_f32() };
+        let moving = !reduced_motion();
+        let gpu = anim::SUPPORTED;
+        let t = self.started.elapsed().as_secs_f32();
         let color = accent_h();
         let progress = self.progress();
-        let bass = if playing { 0.35 + 0.65 * self.eng.viz.bass.clamp(0., 1.) } else { 0.2 };
-        if !any {
-            return gpui::canvas(|_, _, _| {}, |_, _, _, _| {}).absolute().size_0();
+        let run = (gpu && playing && self.seek_drag.is_none() && self.eng.pb.dur > 0.).then(|| {
+            let speed = self.eng.lib.tune.speed.max(0.05);
+            let start = anim::time() as f64 - self.eng.smooth_pos / speed;
+            (start, (self.eng.pb.dur / speed) as f32)
+        });
+        if !behind {
+            self.gpu.seek_start.set(run.map(|r| r.0));
         }
+        let (gpu_bass, bass) = match (playing, moving) {
+            (true, true) if gpu => (Anim::Bass, 1.),
+            (true, _) => (Anim::None, 0.35 + 0.65 * self.eng.viz.bass.clamp(0., 1.)),
+            (false, _) => (Anim::None, 0.2),
+        };
+        let (motion, player) = (self.gpu.clone(), cx.weak_entity());
         gpui::canvas(
             |_, _, _| {},
-            move |_, _, window, _| {
+            move |_, _, window, cx| {
+                if gpu && !behind {
+                    let slots = slots.borrow();
+                    let has = |f: fn(&Slot) -> bool| slots.iter().any(|s| f(&s.1));
+                    let pace = if playing && moving && has(|s| matches!(s, Slot::Bars | Slot::BassLine)) {
+                        GpuPace::Fast
+                    } else if playing && has(|s| matches!(s, Slot::Progress(_))) {
+                        GpuPace::Slow
+                    } else if moving && has(|s| matches!(s, Slot::Glow(_))) {
+                        GpuPace::Glow
+                    } else {
+                        GpuPace::Off
+                    };
+                    Self::run_gpu_motion(&motion, &player, pace, window, cx);
+                }
                 for (_, what, b, mask) in slots.borrow().iter() {
                     window.with_content_mask(Some(mask.clone()), |window| match *what {
                         Slot::Glow(c) if behind => {
-                            let level = if animate { glow_level(t) } else { glow_level(0.) };
-                            window.paint_shadows(
+                            let (level, anim) = match (moving, gpu) {
+                                (true, true) => (1., Anim::Breathe),
+                                (true, false) => (glow_level(t) as f32 / 255., Anim::None),
+                                (false, _) => (glow_level(0.) as f32 / 255., Anim::None),
+                            };
+                            window.paint_shadows_animated(
                                 *b,
                                 gpui::Corners::all(b.size.height / 2.),
                                 &[gpui::BoxShadow {
-                                    color: c.opacity(level as f32 / 255.),
+                                    color: c.opacity(level),
                                     offset: gpui::point(px(0.), px(0.)),
                                     blur_radius: px(160.),
                                     spread_radius: px(10.),
                                 }],
+                                anim,
                             );
                         }
                         Slot::Progress(c) if !behind => {
-                            let w = b.size.width * progress;
-                            if w > px(0.) {
-                                let fill = Bounds::new(b.origin, size(w, b.size.height));
-                                window.paint_quad(gpui::fill(fill, c).corner_radii(b.size.height / 2.));
+                            let radius = b.size.height / 2.;
+                            if let Some((start, span)) = run {
+                                let fill = gpui::solid_background(c).animated(Anim::Progress { start: start as f32, span });
+                                window.paint_quad(gpui::fill(*b, fill).corner_radii(radius));
+                            } else if progress > 0. {
+                                let fill = Bounds::new(b.origin, size(b.size.width * progress, b.size.height));
+                                window.paint_quad(gpui::fill(fill, c).corner_radii(radius));
                             }
                         }
                         Slot::BassLine if behind => {
                             let c = color;
-                            window.paint_shadows(
+                            window.paint_shadows_animated(
                                 *b,
                                 gpui::Corners::default(),
                                 &[gpui::BoxShadow {
@@ -1082,23 +1267,22 @@ impl Player {
                                     blur_radius: px(10.),
                                     spread_radius: px(0.),
                                 }],
+                                gpu_bass,
                             );
-                            window.paint_quad(gpui::fill(
-                                *b,
-                                gpui::linear_gradient(90., gpui::linear_color_stop(c.opacity(0.), 0.), gpui::linear_color_stop(c.opacity(0.9 * bass), 0.5)),
-                            ));
+                            let line = gpui::linear_gradient(90., gpui::linear_color_stop(c.opacity(0.), 0.), gpui::linear_color_stop(c.opacity(0.9 * bass), 0.5));
+                            window.paint_quad(gpui::fill(*b, line.animated(gpu_bass)));
                         }
                         Slot::Bars if !behind => {
-                            for i in 0..3 {
-                                let h = if playing && animate {
-                                    let ph = t * (5.2 + i as f32 * 1.3) + i as f32 * 1.7;
-                                    3. + 9. * (ph.sin() * 0.5 + 0.5)
-                                } else {
-                                    [5., 8., 4.][i]
+                            for i in 0..3u8 {
+                                let k = i as f32;
+                                let (h, anim) = match (playing && moving, gpu) {
+                                    (true, true) => (12., Anim::EqBar(i)),
+                                    (true, false) => (3. + 9. * ((t * (5.2 + k * 1.3) + k * 1.7).sin() * 0.5 + 0.5), Anim::None),
+                                    (false, _) => ([5., 8., 4.][i as usize], Anim::None),
                                 };
-                                let x = b.origin.x + px(i as f32 * 5.);
+                                let x = b.origin.x + px(k * 5.);
                                 let bar = Bounds::new(gpui::point(x, b.origin.y + b.size.height - px(h)), size(px(3.), px(h)));
-                                window.paint_quad(gpui::fill(bar, color).corner_radii(px(1.)));
+                                window.paint_quad(gpui::fill(bar, gpui::solid_background(color).animated(anim)).corner_radii(px(1.)));
                             }
                         }
                         _ => {}
@@ -1119,6 +1303,9 @@ impl Player {
             if self.back.last() != Some(&prev) {
                 self.back.push(prev);
                 self.fwd.clear();
+            }
+            if !matches!(self.eng.view, View::Stats) {
+                self.eng.stats_summary = None;
             }
             self.page = browse::Page::Engine;
             self.last_view = self.eng.view.clone();
@@ -1227,6 +1414,47 @@ fn glow_level(t: f32) -> u8 {
     ((0.22 + 0.1 * breathe) * 255.).round() as u8
 }
 
+/// Seconds from `t0` until the glow's 8-bit opacity changes.
+fn glow_step(t0: f32) -> Duration {
+    let l0 = glow_level(t0);
+    let step = 1. / 480.;
+    let mut dt = step;
+    while dt < 2. && glow_level(t0 + dt) == l0 {
+        dt += step;
+    }
+    Duration::from_secs_f32(dt)
+}
+
+/// How often the last scene is presented again for shader-driven motion.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum GpuPace {
+    #[default]
+    Off,
+    /// Equalizer bars and bass line.
+    Fast,
+    /// Whenever the Home glow's opacity changes by a visible step.
+    Glow,
+    /// Seek bar only.
+    Slow,
+}
+
+#[derive(Default)]
+struct GpuMotion {
+    pace: Cell<GpuPace>,
+    /// Bumped to retire the running present loop.
+    epoch: Cell<u32>,
+    /// `gpui::anim` time of position 0 the seek fill was last drawn with.
+    seek_start: Cell<Option<f64>>,
+}
+
+impl GpuMotion {
+    fn stop(&self) {
+        self.pace.set(GpuPace::Off);
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.seek_start.set(None);
+    }
+}
+
 /// What a recorded slot draws (see `Player::np_slots`).
 #[derive(Clone, Copy)]
 pub(crate) enum Slot {
@@ -1238,13 +1466,6 @@ pub(crate) enum Slot {
     Progress(gpui::Hsla),
     /// The bar's bottom edge, pulsing with the bass.
     BassLine,
-}
-
-impl Slot {
-    /// Painted before the panes (under them) rather than on top.
-    fn behind(&self) -> bool {
-        !matches!(self, Slot::Bars | Slot::Progress(_))
-    }
 }
 
 impl Focusable for Player {
@@ -1265,16 +1486,19 @@ impl Render for Player {
         }
         if self.panes.is_none() {
             let me = cx.entity();
-            self.panes = Some(panes::Panes::new(&me, cx));
+            let panes = panes::Panes::new(&me, cx);
+            set_sole_hover_ticker(panes.ticker.entity_id());
+            self.panes = Some(panes);
         }
         let (sidebar, main, panel, bar, ticker) = {
             let p = self.panes.as_ref().expect("created above");
             (p.sidebar.clone(), p.main.clone(), p.panel.clone(), p.bar.clone(), p.ticker.clone())
         };
+        let panel_id = panel.entity_id();
         // The bar's clock labels tick once a second.
         let clock = {
             let pos = self.seek_drag.map(|f| f as f64 * self.eng.pb.dur).unwrap_or(self.eng.smooth_pos).max(0.);
-            (pos as u64, (self.eng.pb.dur - pos).max(0.) as u64)
+            (pos as u64, self.eng.pb.dur.max(0.) as u64)
         };
         let clock_ticked = clock != self.bar_clock;
         self.bar_clock = clock;
@@ -1297,6 +1521,10 @@ impl Render for Player {
         self.cur_pane.set(0);
 
         let covered = self.full_player && self.full_opened.elapsed() > Duration::from_millis(anim_ms(380) + 120);
+        if covered {
+            // The slots aren't drawn (so nothing else stops them).
+            self.gpu.stop();
+        }
         let cinema = matches!(self.eng.view, View::Cinema);
         let show_panel = !cinema && self.panel() != Panel::None && !matches!(self.eng.view, View::Queue);
         // Forget icons of panes that aren't shown this frame (and the root's own, redone below).
@@ -1483,9 +1711,9 @@ impl Render for Player {
             // what's underneath.
             .when(!covered, |d| {
                 d.child(gpui::AnyView::from(bar).cached(gpui::StyleRefinement::default().w_full().flex_none().h(px(64.))))
-                    .child(self.slot_painter(true))
+                    .child(self.slot_painter(true, cx))
                     .child(body)
-                    .child(self.slot_painter(false))
+                    .child(self.slot_painter(false, cx))
             })
             .when(self.full_player, |d| d.child(self.render_full_player(cx)));
 
@@ -1495,7 +1723,14 @@ impl Render for Player {
             let id = ticker.entity_id();
             window.on_next_frame(move |_, cx| cx.notify(id));
         } else {
-            self.schedule_glow(ticker.entity_id(), cx);
+            self.schedule_paced_root(ticker.entity_id(), window.is_occluded(), cx);
+        }
+        // Paced 30 Hz karaoke sweep for the Lyrics panel (never spins the rest of the window).
+        if !covered && show_panel && !window.is_occluded() && !self.live.panel && self.is_playing() && self.panel() == Panel::Lyrics {
+            let pos = self.eng.lyric_position();
+            if lyrics::karaoke_moving(&self.eng, pos) {
+                self.schedule_karaoke(panel_id, cx);
+            }
         }
         gpui::image_cache(self.images.clone()).size_full().child(root)
     }
@@ -1614,6 +1849,9 @@ pub(crate) fn pop_in<E: IntoElement + Styled + 'static>(el: E, id: impl Into<gpu
 }
 
 pub fn run(env_max_mb: Option<u64>) {
+    // Motion the app drives itself tops out at 60 fps (input still follows the display).
+    let fps = std::env::var("PEAR_MAX_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    gpui::anim::set_fps_cap(fps);
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
         // Cinema "Edit" typefaces (bundled, OFL).
         let _ = cx.text_system().add_fonts(vec![

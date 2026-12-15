@@ -152,8 +152,32 @@ pub fn font_mono() -> SharedString {
     fonts()[2].clone()
 }
 
+macro_rules! with_icon_names {
+    ($cb:ident) => {
+        $cb!(
+            "play", "pause", "next", "prev", "shuffle", "repeat", "repeat-one", "heart",
+            "heart-fill", "search", "queue", "lyrics", "volume", "volume-low", "note",
+            "playlist", "chart", "download", "x", "plus", "chevron-down", "expand", "clock",
+            "gear", "sliders", "filter", "film", "user", "disc", "more", "trash", "chevron-left",
+            "chevron-right", "help", "mute", "moon", "loop", "sparkles", "command", "check",
+            "link", "external", "refresh", "info", "gauge", "wave", "inbox", "play-next", "eye",
+            "zap", "minus", "grid", "mic", "palette", "grip", "home", "clock-plus", "album",
+            "mic-artist", "more-h", "eye-off", "radio", "save", "chevron-up", "arrow-up-top", "mini", "share",
+            "copy", "headphones",
+        )
+    };
+}
+
 pub fn icon(name: &'static str) -> Svg {
-    svg().path(SharedString::from(format!("icons/{name}.svg"))).flex_none()
+    macro_rules! icon_path {
+        ($($n:literal),* $(,)?) => {
+            match name {
+                $($n => SharedString::new_static(concat!("icons/", $n, ".svg")),)*
+                _ => SharedString::from(format!("icons/{name}.svg")),
+            }
+        };
+    }
+    svg().path(with_icon_names!(icon_path)).flex_none()
 }
 
 /// Embedded icon assets for GPUI's `svg()` element.
@@ -171,17 +195,7 @@ impl gpui::AssetSource for Assets {
                 }
             };
         }
-        let bytes = icons!(
-            "play", "pause", "next", "prev", "shuffle", "repeat", "repeat-one", "heart",
-            "heart-fill", "search", "queue", "lyrics", "volume", "volume-low", "note",
-            "playlist", "chart", "download", "x", "plus", "chevron-down", "expand", "clock",
-            "gear", "sliders", "filter", "film", "user", "disc", "more", "trash", "chevron-left",
-            "chevron-right", "help", "mute", "moon", "loop", "sparkles", "command", "check",
-            "link", "external", "refresh", "info", "gauge", "wave", "inbox", "play-next", "eye",
-            "zap", "minus", "grid", "mic", "palette", "grip", "home", "clock-plus", "album",
-            "mic-artist", "more-h", "eye-off", "radio", "save", "chevron-up", "arrow-up-top", "mini", "share",
-            "copy", "headphones",
-        );
+        let bytes = with_icon_names!(icons);
         Ok(bytes.map(std::borrow::Cow::Borrowed))
     }
 
@@ -411,6 +425,11 @@ pub fn art_placeholder_icon(size: f32, radius: f32, glyph: &'static str) -> Div 
         .child(icon(glyph).size(px((size * 0.42).max(10.))).text_color(text3()))
 }
 
+/// Remaining time, ticking over together with the elapsed time.
+pub fn fmt_remaining(dur: f64, pos: f64) -> String {
+    format!("-{}", fmt_time(dur.floor() - pos.max(0.0).floor()))
+}
+
 pub fn fmt_time(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     if s >= 3600 {
@@ -495,6 +514,13 @@ pub fn hex(c: u32) -> Hsla {
 
 thread_local! {
     static SOLE_HOVER: RefCell<Option<SharedString>> = const { RefCell::new(None) };
+    static SOLE_HOVER_TICKER: Cell<Option<gpui::EntityId>> = const { Cell::new(None) };
+}
+
+/// Registers the root ticker entity so menu hover only redraws the cheap overlay root
+/// instead of busting all 4 cached panes via `window.refresh()`.
+pub fn set_sole_hover_ticker(id: gpui::EntityId) {
+    SOLE_HOVER_TICKER.with(|t| t.set(Some(id)));
 }
 
 /// Forgets the hovered menu item (call when a menu opens).
@@ -507,7 +533,7 @@ pub fn clear_sole_hover() {
 pub fn sole_hover(el: Stateful<Div>, key: impl Into<SharedString>, bg: Hsla, fg: Option<Hsla>) -> Stateful<Div> {
     let key: SharedString = key.into();
     let on = SOLE_HOVER.with(|h| h.borrow().as_ref() == Some(&key));
-    el.when(on, |d| d.bg(bg).when_some(fg, |d, c| d.text_color(c))).on_hover(move |hovered, window, _| {
+    el.when(on, |d| d.bg(bg).when_some(fg, |d, c| d.text_color(c))).on_hover(move |hovered, window, cx| {
         let changed = SOLE_HOVER.with(|h| {
             let mut h = h.borrow_mut();
             if *hovered {
@@ -522,7 +548,11 @@ pub fn sole_hover(el: Stateful<Div>, key: impl Into<SharedString>, bg: Hsla, fg:
             false
         });
         if changed {
-            window.refresh();
+            if let Some(id) = SOLE_HOVER_TICKER.with(|t| t.get()) {
+                cx.notify(id);
+            } else {
+                window.refresh();
+            }
         }
     })
 }

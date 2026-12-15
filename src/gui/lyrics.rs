@@ -117,6 +117,16 @@ fn active_line(eng: &Engine, pos: f64) -> Option<usize> {
     eng.lrc_lines.iter().rposition(|l| l.time_sec <= pos)
 }
 
+/// Seconds from `pos` until the active line changes or its word sweep starts.
+pub(super) fn next_change(eng: &Engine, pos: f64) -> Option<f64> {
+    let next_line = eng.lrc_lines.iter().map(|l| l.time_sec).filter(|t| *t > pos);
+    let sweep = active_line(eng, pos)
+        .and_then(|i| eng.lrc_lines[i].words.first())
+        .map(|w| w.start - 0.3)
+        .filter(|t| *t > pos);
+    next_line.chain(sweep).min_by(f64::total_cmp).map(|t| t - pos)
+}
+
 /// True while the line being sung has a word-by-word fill that is still moving.
 pub(super) fn karaoke_moving(eng: &Engine, pos: f64) -> bool {
     let Some(line) = active_line(eng, pos).and_then(|i| eng.lrc_lines.get(i)) else { return false };
@@ -295,19 +305,21 @@ impl Player {
     /// Which lyric lines have a Genius annotation. Annotations are fetched once per song in
     /// the background; lines get a "?" button once they are known.
     fn refresh_genius_marks(&mut self) {
-        let Some(cur) = self.eng.current_track_entry().cloned() else { return };
-        let Some(file) = self.eng.lrc_file.clone() else { return };
         if self.eng.lrc_lines.is_empty() {
             return;
         }
+        let Some(file) = self.eng.lrc_file.as_deref() else { return };
+        let Some(cur) = self.eng.current_track_entry() else { return };
         let key = format!("{}|{}", cur.artist, cur.title);
-        let cached = self.eng.meta_cache.get_genius(&key).cloned();
-        let have = cached.is_some();
+        let have = self.eng.meta_cache.get_genius(&key).is_some();
         let n = self.eng.lrc_lines.len();
+        // Fast check BEFORE cloning GeniusSongAnnotations or TrackEntry!
         if self.genius_marks.as_ref().is_some_and(|m| m.0 == file && m.1 == have && m.2.len() == n) {
             return;
         }
-        let marks = match &cached {
+        let file = file.to_string();
+        let (title, artist) = (cur.title.clone(), cur.artist.clone());
+        let marks = match self.eng.meta_cache.get_genius(&key) {
             Some(song) => self
                 .eng
                 .lrc_lines
@@ -316,7 +328,7 @@ impl Player {
                 .collect(),
             None => {
                 if self.genius_requested.insert(key.clone()) {
-                    let (title, artist, tx) = (cur.title.clone(), cur.artist.clone(), self.eng.tx.clone());
+                    let tx = self.eng.tx.clone();
                     std::thread::spawn(move || {
                         let res = crate::genius::fetch_song_annotations(&title, &artist);
                         let _ = tx.send(crate::WorkerMsg::GeniusLoaded(key, String::new(), res));
@@ -383,6 +395,7 @@ impl Player {
         let offset = anim.offset;
         let manual = anim.manual.is_some();
 
+        let gap_px = if full { 10. } else { 6. };
         let mut col = div()
             .absolute()
             .left_0()
@@ -390,7 +403,7 @@ impl Player {
             .top(px(-offset))
             .flex()
             .flex_col()
-            .gap(px(if full { 10. } else { 6. }))
+            .gap(px(gap_px))
             .pb(px(400.))
             .child(
                 canvas(
@@ -404,24 +417,28 @@ impl Player {
                 .w_full(),
             );
 
+        // Collapse contiguous offscreen runs into single spacer divs (instead of 80+ offscreen
+        // divs + canvases per karaoke frame) while keeping exact vertical layout.
+        let mut spacer_h = 0.0f32;
+        let mut spacer_n = 0usize;
+        let flush_spacer = |col: gpui::Div, spacer_h: &mut f32, spacer_n: &mut usize| -> gpui::Div {
+            if *spacer_n == 0 {
+                return col;
+            }
+            // Account for the flex gaps between the collapsed items (`n - 1` internal gaps).
+            let total = *spacer_h + (*spacer_n - 1) as f32 * gap_px;
+            *spacer_h = 0.0;
+            *spacer_n = 0;
+            col.child(div().flex_none().h(px(total)))
+        };
+
         for (i, line) in lines.iter().enumerate() {
             if let Some(h) = offscreen(i) {
-                let tops_i = tops.clone();
-                col = col.child(
-                    div().id(("lyr", i)).flex_none().h(px(h)).child(
-                        canvas(
-                            move |b, _, _| {
-                                if let Some(slot) = tops_i.borrow_mut().get_mut(i) {
-                                    slot.0 = f32::from(b.origin.y);
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .size_full(),
-                    ),
-                );
+                spacer_h += h;
+                spacer_n += 1;
                 continue;
             }
+            col = flush_spacer(col, &mut spacer_h, &mut spacer_n);
             let e = anim.emph.get(i).copied().unwrap_or(0.);
             // While scrolling by hand everything stays readable.
             // Lines fade a little more the further they are from the one being sung
@@ -449,33 +466,36 @@ impl Player {
             let annotated = marks.get(i).copied().unwrap_or(false);
             let group = SharedString::from(format!("lyrg{}{i}", if full { "f" } else { "p" }));
             let q_size = if full { 18. } else { 14. };
-            let explain = div()
-                .id(("lyr-q", i))
-                .flex_none()
-                .mt(px(font_px * 0.22))
-                .size(px(q_size + 10.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(white(0.10))
-                .opacity(if active == Some(i) { 0.85 } else { 0. })
-                .group_hover(group.clone(), |s| s.opacity(1.))
-                .hover(|s| s.bg(white(0.22)))
-                .cursor_pointer()
-                .child(div().text_size(px(q_size * 0.8)).font_weight(gpui::FontWeight::BOLD).text_color(gold()).child("?"))
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.eng.open_genius_for_lyric(i);
-                    cx.notify();
-                }));
             let text_el = div()
                 .flex()
                 .items_start()
                 .gap(px(10.))
                 .child(div().flex_1().min_w_0().child(text_el))
-                .when(annotated, |d| d.child(explain));
+                .when(annotated, |d| {
+                    d.child(
+                        div()
+                            .id(("lyr-q", i))
+                            .flex_none()
+                            .mt(px(font_px * 0.22))
+                            .size(px(q_size + 10.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(white(0.10))
+                            .opacity(if active == Some(i) { 0.85 } else { 0. })
+                            .group_hover(group.clone(), |s| s.opacity(1.))
+                            .hover(|s| s.bg(white(0.22)))
+                            .cursor_pointer()
+                            .child(div().text_size(px(q_size * 0.8)).font_weight(gpui::FontWeight::BOLD).text_color(gold()).child("?"))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.eng.open_genius_for_lyric(i);
+                                cx.notify();
+                            })),
+                    )
+                });
             col = col.child(
                 div()
                     .id(("lyr", i))
@@ -518,6 +538,7 @@ impl Player {
                     })),
             );
         }
+        col = flush_spacer(col, &mut spacer_h, &mut spacer_n);
 
         let viewport = anim.viewport.clone();
         div()
@@ -528,10 +549,11 @@ impl Player {
             .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
                 if full {
                     this.full_lyr.wheel(ev);
+                    this.notify_root(cx);
                 } else {
                     this.lyr.wheel(ev);
+                    this.notify_pane(super::panes::PaneKind::Panel, cx);
                 }
-                cx.notify();
             }))
             .child(bounds_probe_h(viewport))
             .child(col)

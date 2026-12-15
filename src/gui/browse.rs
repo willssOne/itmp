@@ -42,7 +42,9 @@ pub struct NavState {
 pub struct LocalAlbum {
     pub key: String,
     pub title: String,
+    pub title_lower: String,
     pub artist: String,
+    pub artist_lower: String,
     pub files: Vec<String>,
     pub added: u64,
     pub plays: u32,
@@ -50,6 +52,7 @@ pub struct LocalAlbum {
 
 pub struct LocalArtist {
     pub name: String,
+    pub name_lower: String,
     pub files: Vec<String>,
     /// Indices into `LibIndex::albums` where this artist is the album artist.
     pub albums: Vec<usize>,
@@ -66,6 +69,9 @@ pub struct LibIndex {
     pub album_by_key: HashMap<String, usize>,
     pub artist_by_norm: HashMap<String, usize>,
     pub added: HashMap<String, u64>,
+    pub albums_by_added: Vec<usize>,
+    pub albums_by_title: Vec<usize>,
+    pub albums_by_artist: Vec<usize>,
 }
 
 /// Splits "A, B & C feat. D" into the individual artists, keeping the separators so the
@@ -146,10 +152,14 @@ impl LibIndex {
             }
             let key = album_key(&e.artist, &e.album);
             let ix = *album_by_key.entry(key.clone()).or_insert_with(|| {
+                let title = e.album.trim().to_string();
+                let artist = first_artist(&e.artist);
                 albums.push(LocalAlbum {
                     key: key.clone(),
-                    title: e.album.trim().to_string(),
-                    artist: first_artist(&e.artist),
+                    title_lower: title.to_lowercase(),
+                    title,
+                    artist_lower: artist.to_lowercase(),
+                    artist,
                     files: Vec::new(),
                     added: 0,
                     plays: 0,
@@ -173,7 +183,14 @@ impl LibIndex {
                 }
                 let n = crate::names::norm(name);
                 let ix = *artist_by_norm.entry(n).or_insert_with(|| {
-                    artists.push(LocalArtist { name: name.to_string(), files: Vec::new(), albums: Vec::new(), added: 0, plays: 0 });
+                    artists.push(LocalArtist {
+                        name_lower: name.to_lowercase(),
+                        name: name.to_string(),
+                        files: Vec::new(),
+                        albums: Vec::new(),
+                        added: 0,
+                        plays: 0,
+                    });
                     artists.len() - 1
                 });
                 let a = &mut artists[ix];
@@ -184,15 +201,30 @@ impl LibIndex {
                 }
             }
         }
-        for (i, al) in albums.iter().enumerate() {
+        for (i, al) in albums.iter_mut().enumerate() {
+            al.files = track_order(&al.files);
             if let Some(&ai) = artist_by_norm.get(&crate::names::norm(&al.artist)) {
                 artists[ai].albums.push(i);
             }
         }
+        let mut albums_by_added: Vec<usize> = (0..albums.len()).collect();
+        albums_by_added.sort_by(|&a, &b| albums[b].added.cmp(&albums[a].added));
+        let mut albums_by_title: Vec<usize> = (0..albums.len()).collect();
+        albums_by_title.sort_by(|&a, &b| albums[a].title_lower.cmp(&albums[b].title_lower));
+        let mut albums_by_artist: Vec<usize> = (0..albums.len()).collect();
+        albums_by_artist.sort_by(|&a, &b| {
+            albums[a]
+                .artist_lower
+                .cmp(&albums[b].artist_lower)
+                .then_with(|| albums[a].title_lower.cmp(&albums[b].title_lower))
+        });
         self.albums = albums;
         self.album_by_key = album_by_key;
         self.artists = artists;
         self.artist_by_norm = artist_by_norm;
+        self.albums_by_added = albums_by_added;
+        self.albums_by_title = albums_by_title;
+        self.albums_by_artist = albums_by_artist;
     }
 
     pub fn artist(&self, name: &str) -> Option<&LocalArtist> {
@@ -392,12 +424,12 @@ impl Player {
 
     /// Square album card: lifts, glows in the cover's colour and zooms its art on hover.
     fn album_tile(&mut self, ix: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
-        let (key, title, artist, files) = {
+        let (key, title, artist, first, files) = {
             let a = &self.index.albums[ix];
-            (a.key.clone(), a.title.clone(), a.artist.clone(), track_order(&a.files))
+            (a.key.clone(), a.title.clone(), a.artist.clone(), a.files.first().cloned(), a.files.clone())
         };
-        let art = files.first().and_then(|f| self.thumbs.get_large(&self.eng, f)).or_else(|| files.first().and_then(|f| self.thumbs.get(&self.eng, f)));
-        let tint = files.first().and_then(|f| self.thumbs.tint(&self.eng, f)).unwrap_or(accent_h());
+        let art = first.as_deref().and_then(|f| self.thumbs.get_large(&self.eng, f)).or_else(|| first.as_deref().and_then(|f| self.thumbs.get(&self.eng, f)));
+        let tint = first.as_deref().and_then(|f| self.thumbs.tint(&self.eng, f)).unwrap_or(accent_h());
         let hkey = SharedString::from(format!("alb:{key}"));
         let h = self.hover_t(&hkey);
         let group = SharedString::from(format!("alb{}{ix}", self.view_epoch));
@@ -416,7 +448,7 @@ impl Player {
             .cursor_pointer()
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                 this.set_hover(hkey.clone(), *on);
-                cx.notify();
+                this.notify_pane(super::panes::PaneKind::Main, cx);
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.open_page(Page::Album(k2.clone()), cx)))
             .child(
@@ -505,7 +537,7 @@ impl Player {
             .cursor_pointer()
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                 this.set_hover(hkey.clone(), *on);
-                cx.notify();
+                this.notify_pane(super::panes::PaneKind::Main, cx);
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.open_page(Page::Artist(n2.clone()), cx)))
             .child(
@@ -797,7 +829,7 @@ impl Player {
                 .shadow(vec![gpui::BoxShadow { color: c.opacity(0.18 + 0.4 * h), offset: gpui::point(px(0.), px(6. + 6. * h)), blur_radius: px(18. + 18. * h), spread_radius: px(-4.) }])
                 .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                     this.set_hover(hk.clone(), *on);
-                    cx.notify();
+                    this.notify_pane(super::panes::PaneKind::Main, cx);
                 }))
                 .flex()
                 .flex_col()
@@ -936,18 +968,18 @@ impl Player {
     }
 
     fn render_albums(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let mut ix: Vec<usize> = (0..self.index.albums.len()).collect();
         let sort = self.album_sort;
-        match sort {
-            0 => ix.sort_by(|&a, &b| self.index.albums[b].added.cmp(&self.index.albums[a].added)),
-            1 => ix.sort_by_key(|&a| self.index.albums[a].title.to_lowercase()),
-            _ => ix.sort_by_key(|&a| (self.index.albums[a].artist.to_lowercase(), self.index.albums[a].title.to_lowercase())),
-        }
+        let ix: Vec<usize> = match sort {
+            0 => self.index.albums_by_added.clone(),
+            1 => self.index.albums_by_title.clone(),
+            _ => self.index.albums_by_artist.clone(),
+        };
         let epoch = self.view_epoch;
         let mut seg = segmented();
         for (i, label) in ["Recently Added", "Title", "Artist"].into_iter().enumerate() {
             seg = seg.child(segment(("albsort", i), label, sort == i as u8).on_click(cx.listener(move |this, _, _, cx| {
                 this.album_sort = i as u8;
+                this.list.reset();
                 cx.notify();
             })));
         }
@@ -960,22 +992,48 @@ impl Player {
                 .child(Self::page_header("Albums", format!("{} albums", self.index.albums.len())))
                 .child(seg),
         );
-        let mut g = self.grid();
-        for (k, i) in ix.into_iter().enumerate() {
-            let tile = self.album_tile(i, 168., cx);
-            g = g.child(fade_up_delayed(div().child(tile), ("al-in", epoch * 4096 + k), 360, (k as u64).min(24) * 22, 12.));
+        if ix.is_empty() {
+            page = page.child(div().py(px(30.)).text_color(text3()).child("Songs with album info show up here."));
+        } else {
+            // Virtualized grid: only construct & decode album cards in the visible viewport (+1 buffer row).
+            const TILE_W: f32 = 168.;
+            const GAP: f32 = 22.;
+            const CARD_H: f32 = 214.;
+            const ROW_H: f32 = CARD_H + GAP;
+            let avail_w = (self.page_w.get().max(800.) - 64.).max(TILE_W);
+            let cols = ((avail_w + GAP) / (TILE_W + GAP)).floor().max(1.) as usize;
+            let n_rows = (ix.len() + cols - 1) / cols;
+            let off = (self.list.offset - 108.).max(0.);
+            let vh = self.list.viewport.get().max(720.);
+            let first_row = ((off / ROW_H).floor() as usize).saturating_sub(1).min(n_rows);
+            let end_row = (((off + vh) / ROW_H).ceil() as usize + 2).min(n_rows);
+
+            let mut grid = div().flex().flex_col();
+            if first_row > 0 {
+                grid = grid.child(div().h(px(first_row as f32 * ROW_H)).flex_none());
+            }
+            for row_idx in first_row..end_row {
+                let start = row_idx * cols;
+                let end = (start + cols).min(ix.len());
+                let mut r = div().flex().gap(px(GAP)).h(px(CARD_H)).mb(px(GAP)).flex_none();
+                for k in start..end {
+                    let tile = self.album_tile(ix[k], TILE_W, cx);
+                    r = r.child(fade_up_delayed(div().child(tile), ("al-in", epoch * 4096 + k), 360, (k as u64).min(24) * 22, 12.));
+                }
+                grid = grid.child(r);
+            }
+            if end_row < n_rows {
+                grid = grid.child(div().h(px((n_rows - end_row) as f32 * ROW_H)).flex_none());
+            }
+            page = page.child(grid);
         }
-        if self.index.albums.is_empty() {
-            g = g.child(div().py(px(30.)).text_color(text3()).child("Songs with album info show up here."));
-        }
-        page = page.child(g);
         self.scroll_page("albums", page, cx).into_any_element()
     }
 
     fn render_artists(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mut ix: Vec<usize> = (0..self.index.artists.len()).collect();
         let liked: Vec<bool> = self.index.artists.iter().map(|a| self.eng.is_artist_liked(&a.name)).collect();
-        ix.sort_by(|&a, &b| liked[b].cmp(&liked[a]).then(self.index.artists[a].name.to_lowercase().cmp(&self.index.artists[b].name.to_lowercase())));
+        ix.sort_by(|&a, &b| liked[b].cmp(&liked[a]).then_with(|| self.index.artists[a].name_lower.cmp(&self.index.artists[b].name_lower)));
         let epoch = self.view_epoch;
         let following = liked.iter().filter(|l| **l).count();
         let mut page = div().flex().flex_col().gap(px(18.)).px(px(32.)).pt(px(34.)).pb(px(40.));
@@ -983,12 +1041,39 @@ impl Player {
             "Artists",
             format!("{} artists{}", self.index.artists.len(), if following > 0 { format!(" · following {following}") } else { String::new() }),
         ));
-        let mut g = self.grid().gap(px(26.));
-        for (k, i) in ix.into_iter().enumerate() {
-            let tile = self.artist_tile(i, 132., cx);
-            g = g.child(fade_up_delayed(div().child(tile), ("ar-in", epoch * 4096 + k), 360, (k as u64).min(24) * 20, 12.));
+        if !ix.is_empty() {
+            // Virtualized grid: only construct & decode artist cards in the visible viewport (+1 buffer row).
+            const TILE_W: f32 = 132.;
+            const GAP: f32 = 26.;
+            const CARD_H: f32 = 186.;
+            const ROW_H: f32 = CARD_H + GAP;
+            let avail_w = (self.page_w.get().max(800.) - 64.).max(TILE_W);
+            let cols = ((avail_w + GAP) / (TILE_W + GAP)).floor().max(1.) as usize;
+            let n_rows = (ix.len() + cols - 1) / cols;
+            let off = (self.list.offset - 108.).max(0.);
+            let vh = self.list.viewport.get().max(720.);
+            let first_row = ((off / ROW_H).floor() as usize).saturating_sub(1).min(n_rows);
+            let end_row = (((off + vh) / ROW_H).ceil() as usize + 2).min(n_rows);
+
+            let mut grid = div().flex().flex_col();
+            if first_row > 0 {
+                grid = grid.child(div().h(px(first_row as f32 * ROW_H)).flex_none());
+            }
+            for row_idx in first_row..end_row {
+                let start = row_idx * cols;
+                let end = (start + cols).min(ix.len());
+                let mut r = div().flex().gap(px(GAP)).h(px(CARD_H)).mb(px(GAP)).flex_none();
+                for k in start..end {
+                    let tile = self.artist_tile(ix[k], TILE_W, cx);
+                    r = r.child(fade_up_delayed(div().child(tile), ("ar-in", epoch * 4096 + k), 360, (k as u64).min(24) * 20, 12.));
+                }
+                grid = grid.child(r);
+            }
+            if end_row < n_rows {
+                grid = grid.child(div().h(px((n_rows - end_row) as f32 * ROW_H)).flex_none());
+            }
+            page = page.child(grid);
         }
-        page = page.child(g);
         self.scroll_page("artists", page, cx).into_any_element()
     }
 
@@ -996,10 +1081,9 @@ impl Player {
         let Some(al) = self.index.album(key) else {
             return self.missing_page("This album is no longer in your library.", cx);
         };
-        let (title, artist) = (al.title.clone(), al.artist.clone());
-        let files = track_order(&al.files);
+        let (title, artist, files) = (al.title.clone(), al.artist.clone(), al.files.clone());
         let first = files.first().cloned().unwrap_or_default();
-        let cover = self.eng.cover_path_for(&first);
+        let cover = self.thumbs.get_hero(&self.eng, &first).or_else(|| self.thumbs.get_large(&self.eng, &first));
         let total: u64 = files.iter().filter_map(|f| self.eng.lib.entries.get(f)).map(|e| e.duration_sec).sum();
         let my_plays: u32 = files.iter().filter_map(|f| self.eng.lib.entries.get(f)).map(|e| e.play_count).sum();
         let world = if self.eng.lib.ui.hide_listen_counts { None } else { self.listens.album(&artist, &title).and_then(|s| s.describe()) };
@@ -1091,7 +1175,11 @@ impl Player {
             pb.cmp(&pa)
         });
         top.truncate(5);
-        let photo = self.thumbs.artist(&name).or_else(|| files.first().and_then(|f| self.eng.cover_path_for(f)));
+        let photo = self.thumbs.artist(&name).or_else(|| {
+            files
+                .first()
+                .and_then(|f| self.thumbs.get_hero(&self.eng, f).or_else(|| self.thumbs.get_large(&self.eng, f)))
+        });
         let following = self.eng.is_artist_liked(&name);
         let plays: u32 = files.iter().filter_map(|f| self.eng.lib.entries.get(f)).map(|e| e.play_count).sum();
         let src = PlayContextSource::Artist { name: name.clone(), spotify_id: None };

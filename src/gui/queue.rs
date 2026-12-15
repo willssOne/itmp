@@ -255,7 +255,7 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
         .overflow_hidden()
         .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
             this.queue_scroll.wheel(ev);
-            cx.notify();
+            this.notify_pane(super::panes::PaneKind::Panel, cx);
         }))
         // Dragging near the top or bottom edge scrolls the list.
         .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<QueueDrag>, _, cx| {

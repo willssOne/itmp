@@ -94,9 +94,7 @@ impl Player {
             );
 
         let lib = &self.eng.lib;
-        let sync_ok = crate::sync::available();
-        let s51_ok = crate::surround::available();
-        let s51_gpu = crate::surround::gpu_upgrade_available();
+        let (sync_ok, s51_ok, s51_cuda, s51_gpu) = settings_env_probe();
         let audio = group_card()
             .child(
                 group_row(
@@ -120,7 +118,7 @@ impl Player {
                     "AI 5.1 Surround",
                     Some(if s51_gpu {
                         "Running on the CPU (slow): your NVIDIA GPU isn't being used".into()
-                    } else if s51_ok && crate::surround::torch_has_cuda() == Some(true) {
+                    } else if s51_ok && s51_cuda == Some(true) {
                         "Upmixes to Dolby Digital 5.1 on your GPU (CUDA)".into()
                     } else if s51_ok {
                         "Upmixes to Dolby Digital 5.1 for surround systems".into()
@@ -194,7 +192,7 @@ impl Player {
 
     fn settings_library(&mut self, cx: &mut Context<Self>) -> Div {
         let ui = self.eng.lib.ui.clone();
-        let lfm = !crate::scrobble::load_config().lastfm.api_key.trim().is_empty();
+        let lfm = settings_lfm_configured();
         let off = ui.lyrics_offset_ms;
         let nudge = |id: &'static str, label: &'static str, d: i32| {
             soft_button(id, None, label).h(px(26.)).on_click(cx.listener(move |this, _, _, cx| {
@@ -443,4 +441,44 @@ impl Player {
             ))
             .child(section("Effects", fx))
     }
+}
+
+fn settings_env_probe() -> (bool, bool, Option<bool>, bool) {
+    use std::{cell::RefCell, time::{Duration, Instant}};
+    thread_local! {
+        static CACHE: RefCell<Option<(Instant, (bool, bool, Option<bool>, bool))>> = const { RefCell::new(None) };
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((at, v)) = *c {
+            if at.elapsed() < Duration::from_secs(3) {
+                return v;
+            }
+        }
+        let sync_ok = crate::sync::available();
+        let s51_ok = crate::surround::available();
+        let s51_cuda = if s51_ok { crate::surround::torch_has_cuda() } else { None };
+        let s51_gpu = s51_ok && s51_cuda == Some(false) && crate::surround::gpu_upgrade_available();
+        let v = (sync_ok, s51_ok, s51_cuda, s51_gpu);
+        *c = Some((Instant::now(), v));
+        v
+    })
+}
+
+fn settings_lfm_configured() -> bool {
+    use std::{cell::RefCell, time::{Duration, Instant}};
+    thread_local! {
+        static CACHE: RefCell<Option<(Instant, bool)>> = const { RefCell::new(None) };
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((at, v)) = *c {
+            if at.elapsed() < Duration::from_secs(3) {
+                return v;
+            }
+        }
+        let v = !crate::scrobble::load_config().lastfm.api_key.trim().is_empty();
+        *c = Some((Instant::now(), v));
+        v
+    })
 }

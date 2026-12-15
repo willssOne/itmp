@@ -164,6 +164,7 @@ fn paint_viz(b: Bounds<Pixels>, f: &VizFrame, window: &mut Window) {
             let cx = x0 + w / 2.;
             let cy = y0 + h / 2.;
             let scale = w.max(h) * 0.5;
+            // Render star streaks as fast GPU quads (zero PathBuilder tessellation & zero 4x MSAA VRAM).
             for i in 0..220 {
                 let fi = i as f32;
                 let angle = fi * 2.399_963_2 + f.phase * 0.08 * if i % 2 == 0 { 1. } else { -0.7 };
@@ -174,18 +175,26 @@ fn paint_viz(b: Bounds<Pixels>, f: &VizFrame, window: &mut Window) {
                 let band = i % NB;
                 let energy = f.levels[band];
                 let proj = (spread / zc) * scale * 0.18 * (0.72 + f.bass * 0.22);
-                let (sx, sy) = (cx + angle.cos() * proj, cy + angle.sin() * proj);
+                let (sin_a, cos_a) = angle.sin_cos();
+                let (sx, sy) = (cx + cos_a * proj, cy + sin_a * proj);
                 if sx < x0 || sx > x0 + w || sy < y0 || sy > y0 + h {
                     continue;
                 }
                 let streak = (1. + (1. - zc) * (2.5 + f.bass * 6.5 + energy * 3.)) * 2.2;
-                let (ex, ey) = (sx - angle.cos() * streak, sy - angle.sin() * streak);
-                let mut pb = PathBuilder::stroke(px(1. + (1. - zc) * 2.));
-                pb.move_to(point(px(ex.clamp(x0, x0 + w)), px(ey.clamp(y0, y0 + h))));
-                pb.line_to(point(px(sx), px(sy)));
-                if let Ok(path) = pb.build() {
-                    let c = if energy > 0.55 { f.color(band, NB, energy) } else { hsla(0., 0., 1., 1.) };
-                    window.paint_path(path, c.opacity((1. - zc).clamp(0.15, 1.)));
+                let thickness = 1.2 + (1. - zc) * 2.0;
+                let c = if energy > 0.55 { f.color(band, NB, energy) } else { hsla(0., 0., 1., 1.) };
+                let base_a = (1. - zc).clamp(0.15, 1.);
+                let steps = ((streak / (thickness * 1.1)).ceil() as usize).clamp(1, 5);
+                for s in 0..steps {
+                    let frac = s as f32 / steps as f32;
+                    let px_x = (sx - cos_a * streak * frac).clamp(x0, x0 + w - thickness);
+                    let px_y = (sy - sin_a * streak * frac).clamp(y0, y0 + h - thickness);
+                    let sz = thickness * (1.0 - frac * 0.45);
+                    let alpha = base_a * (1.0 - frac * 0.72);
+                    window.paint_quad(
+                        fill(rect(px_x - sz * 0.5, px_y - sz * 0.5, sz, sz), c.opacity(alpha))
+                            .corner_radii(px(sz * 0.5)),
+                    );
                 }
             }
         }
@@ -204,7 +213,11 @@ impl Player {
             bass: v.bass,
             phase: v.phase,
             warp: v.warp_z,
-            history: v.history.iter().rev().take(90).copied().collect(),
+            history: if mode == VizMode::Waterfall {
+                v.history.iter().rev().take(90).copied().collect()
+            } else {
+                Vec::new()
+            },
             accent: accent_h(),
             rainbow: lib.effects.rainbow_spectrum,
         };

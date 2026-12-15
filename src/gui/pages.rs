@@ -22,12 +22,25 @@ impl Player {
         let off = self.list.offset;
         let viewport = self.list.viewport.clone();
         let h = self.page_h.clone();
+        let w = self.page_w.clone();
         let body = div()
             .absolute()
             .left_0()
             .right_0()
             .top(px(-off))
-            .child(canvas(move |b, _, _| h.set(f32::from(b.size.height)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        h.set(f32::from(b.size.height));
+                        w.set(f32::from(b.size.width));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .child(content);
         let page = div()
             .id((id, self.view_epoch))
@@ -36,7 +49,7 @@ impl Player {
             .overflow_hidden()
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
                 this.list.wheel(ev);
-                cx.notify();
+                this.notify_pane(super::panes::PaneKind::Main, cx);
             }))
             .child(bounds_probe_h(viewport))
             .child(body)

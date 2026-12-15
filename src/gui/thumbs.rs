@@ -14,8 +14,10 @@ use super::Player;
 use crate::App as Engine;
 
 const THUMB_PX: u32 = 112;
-/// Album cards and artist heroes.
-pub const LARGE_PX: u32 = 384;
+/// Album cards and artist grid tiles.
+pub const LARGE_PX: u32 = 256;
+/// Full Player & local Album/Artist hero artwork (caps multi-thousand-px raw covers).
+pub const HERO_PX: u32 = 512;
 const MAX_IN_FLIGHT: usize = 6;
 
 #[derive(Default)]
@@ -54,6 +56,11 @@ impl Thumbs {
         self.get_sized(eng, fname, LARGE_PX)
     }
 
+    /// Crisp 512px artwork for Full Player and local Album/Artist heroes (avoids decoding raw 3000px covers).
+    pub fn get_hero(&mut self, eng: &Engine, fname: &str) -> Option<PathBuf> {
+        self.get_sized(eng, fname, HERO_PX)
+    }
+
     fn get_sized(&mut self, eng: &Engine, fname: &str, size: u32) -> Option<PathBuf> {
         let cover = eng.lib.entries.get(fname)?.cover.as_ref()?;
         let key = if size == THUMB_PX { cover.clone() } else { format!("{cover}@{size}") };
@@ -68,37 +75,29 @@ impl Thumbs {
         }
     }
 
-    /// A vivid colour taken from a song's cover (saturation-weighted average of its thumbnail).
+    /// A vivid colour taken from a song's cover (computed off the UI thread alongside its thumbnail).
     pub fn tint(&mut self, eng: &Engine, fname: &str) -> Option<gpui::Hsla> {
         let cover = eng.lib.entries.get(fname)?.cover.clone()?;
         if let Some(t) = self.tints.get(&cover) {
             return *t;
         }
-        let thumb = self.get(eng, fname)?;
-        let img = image::open(&thumb).ok()?.to_rgb8();
-        let (mut r, mut g, mut b, mut w) = (0f32, 0f32, 0f32, 0f32);
-        for p in img.pixels().step_by(3) {
-            let [pr, pg, pb] = p.0.map(|v| v as f32 / 255.);
-            let mx = pr.max(pg).max(pb);
-            let mn = pr.min(pg).min(pb);
-            let sat = if mx > 0. { (mx - mn) / mx } else { 0. };
-            let wt = 0.04 + sat * sat * mx;
-            r += pr * wt;
-            g += pg * wt;
-            b += pb * wt;
-            w += wt;
-        }
-        let c: gpui::Hsla = gpui::Rgba { r: r / w, g: g / w, b: b / w, a: 1. }.into();
-        // Keep it lively but legible on the dark UI.
-        let c = gpui::hsla(c.h, (c.s * 1.25).clamp(0.25, 0.9), c.l.clamp(0.38, 0.6), 1.);
-        self.tints.insert(cover, Some(c));
-        Some(c)
+        // Trigger off-thread thumbnail + tint generation without ever blocking the UI thread on image::open.
+        let _ = self.get(eng, fname);
+        None
     }
 
     /// Blurred, dithered, full-window backdrop made from a song's cover.
     pub fn backdrop(&mut self, eng: &Engine, fname: &str) -> Option<PathBuf> {
+        self.artwork(eng, fname, "backdrop")
+    }
+
+    pub fn cinema(&mut self, eng: &Engine, fname: &str) -> Option<PathBuf> {
+        self.artwork(eng, fname, "cinema")
+    }
+
+    fn artwork(&mut self, eng: &Engine, fname: &str, kind: &str) -> Option<PathBuf> {
         let cover = eng.lib.entries.get(fname)?.cover.as_ref()?;
-        let key = format!("{cover}@backdrop");
+        let key = format!("{cover}@{kind}");
         match self.ready.get(&key) {
             Some(p) => p.clone(),
             None => {
@@ -120,24 +119,36 @@ impl Thumbs {
             let src = eng.dir.join(&cover);
             let bg = cx.background_executor().clone();
             let thumbs_dir = eng.dir.join(".thumbs");
+            let need_tint = kind.is_none() && !self.tints.contains_key(&cover);
+            let cover_name = cover.clone();
             let cover_c = key.clone();
             cx.spawn(async move |this, cx| {
-                let made = bg
+                let (made, tint) = bg
                     .spawn(async move {
-                        match kind.as_deref() {
+                        let made = match kind.as_deref() {
+                            Some("cinema") => make_cinema(&src, &thumbs_dir.join(format!("{}.cinema2.png", safe_name(&cover)))),
                             Some("backdrop") => make_backdrop(&src, &thumbs_dir.join(backdrop_name(&cover))),
                             Some(n) => {
                                 let px: u32 = n.parse().unwrap_or(THUMB_PX);
                                 make_thumb(&src, &thumbs_dir.join(thumb_name(&cover, px)), px)
                             }
                             None => make_thumb(&src, &thumbs_dir.join(thumb_name(&cover, THUMB_PX)), THUMB_PX),
-                        }
+                        };
+                        let tint = if need_tint {
+                            made.as_deref().and_then(compute_tint)
+                        } else {
+                            None
+                        };
+                        (made, tint)
                     })
                     .await;
                 let cover = cover_c;
                 let _ = this.update(cx, |p, cx| {
                     p.thumbs.pending.remove(&cover);
                     p.thumbs.ready.insert(cover, made);
+                    if need_tint {
+                        p.thumbs.tints.insert(cover_name, tint);
+                    }
                     cx.notify();
                 });
             })
@@ -163,7 +174,29 @@ fn thumb_name(cover: &str, px: u32) -> String {
 }
 
 fn backdrop_name(cover: &str) -> String {
-    format!("{}.backdrop2.png", safe_name(cover))
+    format!("{}.backdrop3.png", safe_name(cover))
+}
+
+fn compute_tint(thumb: &Path) -> Option<gpui::Hsla> {
+    let img = image::open(thumb).ok()?.to_rgb8();
+    let (mut r, mut g, mut b, mut w) = (0f32, 0f32, 0f32, 0f32);
+    for p in img.pixels().step_by(3) {
+        let [pr, pg, pb] = p.0.map(|v| v as f32 / 255.);
+        let mx = pr.max(pg).max(pb);
+        let mn = pr.min(pg).min(pb);
+        let sat = if mx > 0. { (mx - mn) / mx } else { 0. };
+        let wt = 0.04 + sat * sat * mx;
+        r += pr * wt;
+        g += pg * wt;
+        b += pb * wt;
+        w += wt;
+    }
+    if w <= 0. {
+        return None;
+    }
+    let c: gpui::Hsla = gpui::Rgba { r: r / w, g: g / w, b: b / w, a: 1. }.into();
+    // Keep it lively but legible on the dark UI.
+    Some(gpui::hsla(c.h, (c.s * 1.25).clamp(0.25, 0.9), c.l.clamp(0.38, 0.6), 1.))
 }
 
 fn is_fresh(src: &Path, dst: &Path) -> bool {
@@ -173,6 +206,28 @@ fn is_fresh(src: &Path, dst: &Path) -> bool {
         _ => true,
     };
     fresh && m.len() > 0
+}
+
+// Feather the edges into the full-bleed backdrop. Keep the original aspect ratio
+// and cache one softened image for all window sizes.
+fn make_cinema(src: &Path, dst: &Path) -> Option<PathBuf> {
+    if is_fresh(src, dst) {
+        return Some(dst.to_path_buf());
+    }
+    let mut art = image::open(src).ok()?.resize(640, 640, image::imageops::FilterType::Triangle)
+        .blur(1.15).to_rgba8();
+    let (w, h) = art.dimensions();
+    for (x, y, pixel) in art.enumerate_pixels_mut() {
+        let edge = (x.min(w - 1 - x) as f32 / w as f32)
+            .min(y.min(h - 1 - y) as f32 / h as f32);
+        let t = (edge / 0.095).min(1.);
+        pixel[3] = (pixel[3] as f32 * t * t * (3. - 2. * t)) as u8;
+    }
+    std::fs::create_dir_all(dst.parent()?).ok()?;
+    let tmp = dst.with_extension("tmp");
+    art.save_with_format(&tmp, image::ImageFormat::Png).ok()?;
+    std::fs::rename(tmp, dst).ok()?;
+    Some(dst.to_path_buf())
 }
 
 /// Full-window backdrop: the cover shrunk, blurred twice (small then large, so there are no
@@ -185,9 +240,9 @@ fn make_backdrop(src: &Path, dst: &Path) -> Option<PathBuf> {
     let img = image::open(src).ok()?.to_rgb8();
     let small = imageops::resize(&img, 48, 48, imageops::FilterType::Triangle);
     let small = imageops::blur(&small, 2.2);
-    let big = imageops::resize(&small, 768, 768, imageops::FilterType::CatmullRom);
-    let big = imageops::blur(&big, 9.);
-    let mut out = RgbImage::new(768, 768);
+    let big = imageops::resize(&small, 256, 256, imageops::FilterType::CatmullRom);
+    let big = imageops::blur(&big, 3.0);
+    let mut out = RgbImage::new(256, 256);
     let mut seed: u32 = 0x9e37_79b9;
     for (x, y, p) in big.enumerate_pixels() {
         let [r, g, b] = p.0.map(|v| v as f32);

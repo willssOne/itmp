@@ -659,7 +659,7 @@ impl Player {
             .overflow_hidden()
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
                 this.list.wheel(ev);
-                cx.notify();
+                this.notify_pane(super::panes::PaneKind::Main, cx);
             }))
             .child(bounds_probe_h(viewport))
             .child(header)

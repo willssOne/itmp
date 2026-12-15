@@ -52,8 +52,8 @@ enum Req {
 pub struct Listens {
     map: HashMap<String, (Option<Stat>, u64)>,
     pending: HashSet<String>,
-    tx: Sender<Req>,
-    rx: Receiver<(String, Option<Stat>)>,
+    tx: Option<Sender<Req>>,
+    rx: Option<Receiver<(String, Option<Stat>)>>,
     path: Option<PathBuf>,
     dirty: bool,
     pub enabled: bool,
@@ -91,10 +91,18 @@ impl Listens {
             .and_then(|s| serde_json::from_str::<Disk>(&s).ok())
             .map(|d| d.entries)
             .unwrap_or_default();
-        let (tx, req_rx) = channel::<Req>();
-        let (done_tx, rx) = channel();
-        thread::spawn(move || worker(req_rx, done_tx));
-        Self { map, pending: HashSet::new(), tx, rx, path: Some(path), dirty: false, enabled: true }
+        Self { map, pending: HashSet::new(), tx: None, rx: None, path: Some(path), dirty: false, enabled: true }
+    }
+
+    fn ensure_worker(&mut self) -> &Sender<Req> {
+        if self.tx.is_none() {
+            let (tx, req_rx) = channel::<Req>();
+            let (done_tx, rx) = channel();
+            thread::spawn(move || worker(req_rx, done_tx));
+            self.tx = Some(tx);
+            self.rx = Some(rx);
+        }
+        self.tx.as_ref().unwrap()
     }
 
     fn get(&mut self, key: String, req: impl FnOnce(String) -> Req) -> Option<Stat> {
@@ -109,31 +117,49 @@ impl Listens {
             }
         }
         if self.pending.insert(key.clone()) {
-            let _ = self.tx.send(req(key.clone()));
+            let tx = self.ensure_worker();
+            let _ = tx.send(req(key.clone()));
         }
         self.map.get(&key).and_then(|(s, _)| s.clone())
     }
 
     pub fn track(&mut self, artist: &str, title: &str) -> Option<Stat> {
-        if title.trim().is_empty() {
+        if !self.enabled || title.trim().is_empty() {
             return None;
         }
-        let (a, t) = (artist.to_string(), title.to_string());
-        self.get(track_key(artist, title), move |key| Req::Track { key, artist: a, title: t })
+        let key = track_key(artist, title);
+        let t = now();
+        if let Some((stat, at)) = self.map.get(&key) {
+            let ttl = if stat.is_some() { TTL_SECS } else { MISS_TTL_SECS };
+            if t.saturating_sub(*at) < ttl {
+                return stat.clone();
+            }
+        }
+        let (a, tt) = (artist.to_string(), title.to_string());
+        self.get(key, move |key| Req::Track { key, artist: a, title: tt })
     }
 
     pub fn album(&mut self, artist: &str, album: &str) -> Option<Stat> {
-        if album.trim().is_empty() {
+        if !self.enabled || album.trim().is_empty() {
             return None;
         }
+        let key = album_key(artist, album);
+        let t = now();
+        if let Some((stat, at)) = self.map.get(&key) {
+            let ttl = if stat.is_some() { TTL_SECS } else { MISS_TTL_SECS };
+            if t.saturating_sub(*at) < ttl {
+                return stat.clone();
+            }
+        }
         let (a, al) = (artist.to_string(), album.to_string());
-        self.get(album_key(artist, album), move |key| Req::Album { key, artist: a, album: al })
+        self.get(key, move |key| Req::Album { key, artist: a, album: al })
     }
 
     /// Collects finished lookups; returns true when something new arrived.
     pub fn pump(&mut self) -> bool {
+        let Some(rx) = &self.rx else { return false };
         let mut got = false;
-        while let Ok((key, stat)) = self.rx.try_recv() {
+        while let Ok((key, stat)) = rx.try_recv() {
             self.pending.remove(&key);
             self.map.insert(key, (stat, now()));
             got = true;

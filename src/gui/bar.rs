@@ -38,16 +38,20 @@ impl Player {
         if self.seek_drag.is_some() {
             let b = if self.full_player { self.full_seek_bounds.get() } else { self.seek_bounds.get() };
             self.seek_drag = Some(frac_in(b, ev.position.x));
-            cx.notify();
+            if self.full_player {
+                self.notify_root(cx);
+            } else {
+                self.notify_pane(super::panes::PaneKind::Bar, cx);
+            }
         } else if self.vol_drag {
             let v = (frac_in(self.vol_bounds.get(), ev.position.x) * 100.).round() as i32;
             self.eng.player.set_volume(v);
-            cx.notify();
+            self.notify_pane(super::panes::PaneKind::Bar, cx);
         } else if let Some(band) = self.eq_drag {
             let b = self.eq_bounds.borrow().get(band).copied();
             if let Some(b) = b {
                 self.set_eq_from_y(band, b, ev.position.y);
-                cx.notify();
+                self.notify_pane(super::panes::PaneKind::Main, cx);
             }
         }
     }
@@ -249,21 +253,7 @@ impl Player {
             None => art_placeholder(46., 0.).into_any_element(),
         };
 
-        let (title, sub) = match &entry {
-            Some(e) => {
-                let mut sub = e.artist.clone();
-                if !e.album.trim().is_empty() {
-                    if !sub.is_empty() {
-                        sub.push_str(" — ");
-                    }
-                    sub.push_str(&e.album);
-                }
-                (e.title.clone(), sub)
-            }
-            None => (String::new(), String::new()),
-        };
-
-        let _ = sub;
+        let title = entry.as_ref().map(|e| e.title.clone()).unwrap_or_default();
         let lcd_sub = match &entry {
             Some(e) => {
                 let mut row = div().flex().max_w_full().min_w_0().overflow_hidden().justify_center().child(self.artist_links("lcd-ar", &e.artist, 12., text2(), cx));
@@ -328,7 +318,7 @@ impl Player {
                                 .justify_end()
                                 .text_size(px(10.5))
                                 .text_color(text3())
-                                .child(if dur > 0. { format!("-{}", fmt_time((dur - pos).max(0.))) } else { String::new() }),
+                                .child(if dur > 0. { fmt_remaining(dur, pos) } else { String::new() }),
                         ),
                 )
                 .child(div().absolute().left(px(8.)).right(px(8.)).bottom(px(-1.)).child(self.seek_bar("seek", false, cx)))
@@ -513,8 +503,9 @@ impl Player {
     pub(super) fn render_full_player(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let cur = self.eng.player.current_file.clone().unwrap_or_default();
         let entry = self.eng.lib.entries.get(&cur).cloned();
-        let cover = self.eng.cover_path_for(&cur);
         let thumb = self.thumbs.get(&self.eng, &cur);
+        // Use capped 512px hero art instead of raw 2000-3000px covers (saves ~16-36 MB GPU/CPU per cover).
+        let cover = self.thumbs.get_hero(&self.eng, &cur).or_else(|| thumb.clone());
         let pos = self.seek_drag.map(|f| f as f64 * self.eng.pb.dur).unwrap_or(self.eng.smooth_pos);
         let dur = self.eng.pb.dur;
         let liked = entry.as_ref().map(|e| e.liked).unwrap_or(false);
@@ -522,8 +513,8 @@ impl Player {
         // Pre-blurred, dithered backdrop (made off-thread from the full cover); the tiny
         // thumbnail stands in until it is ready. It drifts slowly unless motion is reduced.
         let soft = self.thumbs.backdrop(&self.eng, &cur);
-        let still = reduced_motion() || self.eng.lib.ui.static_backdrop;
-        let t = if still { 0. } else { self.elapsed() };
+        let still = reduced_motion() || self.eng.lib.ui.static_backdrop || !self.is_playing();
+        let t = if still { 0. } else { self.started.elapsed().as_secs_f32() };
         let (dx, dy) = if still { (0., 0.) } else { ((t * 0.045).sin() * 46., (t * 0.031).cos() * 34.) };
         let since = self.art_changed.1.elapsed().as_secs_f32();
         let fade_in = if reduced_motion() { 1. } else { (since / 0.7).clamp(0., 1.) };
@@ -631,7 +622,7 @@ impl Player {
                             .text_size(px(11.))
                             .text_color(hsla(0., 0., 1., 0.55))
                             .child(fmt_time(pos))
-                            .child(if dur > 0. { format!("-{}", fmt_time((dur - pos).max(0.))) } else { String::new() }),
+                            .child(if dur > 0. { fmt_remaining(dur, pos) } else { String::new() }),
                     ),
             )
             .child(div().flex().justify_center().child(self.transport(true, cx)));
