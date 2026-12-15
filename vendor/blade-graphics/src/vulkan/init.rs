@@ -658,7 +658,20 @@ impl super::Context {
             let memory_types =
                 &mem_properties.memory_types[..mem_properties.memory_type_count as usize];
             let limits = &capabilities.properties.limits;
-            let config = gpu_alloc::Config::i_am_prototyping(); //TODO?
+            // Pear Music: `i_am_prototyping()` sets 8 MiB initial buddy chunks & 32 MiB dedicated
+            // threshold, pinning ~16+ MiB of host-mapped Vulkan memory even for tiny staging belts.
+            // A 2D UI only holds a few dozen allocations; 256 KiB buddy chunks + 2 MiB dedicated
+            // threshold cuts host-mapped `nvidiactl` RSS dramatically and returns freed textures
+            // and staging chunks straight to the driver.
+            let config = gpu_alloc::Config {
+                dedicated_threshold: 2 * 1024 * 1024,
+                preferred_dedicated_threshold: 512 * 1024,
+                transient_dedicated_threshold: 4 * 1024 * 1024,
+                starting_free_list_chunk: 256 * 1024,
+                final_free_list_chunk: 2 * 1024 * 1024,
+                minimal_buddy_size: 4 * 1024,
+                initial_buddy_dedicated_size: 256 * 1024,
+            };
 
             let properties = gpu_alloc::DeviceProperties {
                 max_memory_allocation_count: limits.max_memory_allocation_count,

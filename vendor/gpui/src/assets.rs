@@ -44,7 +44,9 @@ pub struct RenderImage {
     pub id: ImageId,
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
-    data: SmallVec<[Frame; 1]>,
+    /// Cached dimensions and frame delays so CPU pixel buffers can be freed immediately after GPU upload.
+    dims: SmallVec<[(Size<DevicePixels>, Delay); 1]>,
+    data: parking_lot::Mutex<SmallVec<[Option<Frame>; 1]>>,
 }
 
 impl PartialEq for RenderImage {
@@ -59,25 +61,37 @@ impl RenderImage {
     /// Create a new image from the given data.
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let frames: SmallVec<[Frame; 1]> = data.into();
+        let dims = frames
+            .iter()
+            .map(|frame| {
+                let (width, height) = frame.buffer().dimensions();
+                (size(width.into(), height.into()), frame.delay())
+            })
+            .collect();
+        let data = frames.into_iter().map(Some).collect();
 
         Self {
             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
-            data: data.into(),
+            dims,
+            data: parking_lot::Mutex::new(data),
         }
     }
 
-    /// Convert this image into a byte slice.
-    pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
+    /// Take the CPU pixel buffer for a frame out of this image with zero copies so it can be
+    /// uploaded to the GPU atlas and immediately freed from RAM.
+    pub(crate) fn take_frame_bytes(&self, frame_index: usize) -> Option<Vec<u8>> {
         self.data
-            .get(frame_index)
-            .map(|frame| frame.buffer().as_raw().as_slice())
+            .lock()
+            .get_mut(frame_index)
+            .and_then(Option::take)
+            .map(|frame| frame.into_buffer().into_raw())
     }
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        let (width, height) = self.data[frame_index].buffer().dimensions();
-        size(width.into(), height.into())
+        self.dims[frame_index].0
     }
 
     /// Get the size of this image, in pixels for display, adjusted for the scale factor.
@@ -88,12 +102,12 @@ impl RenderImage {
 
     /// Get the delay of this frame from the previous
     pub fn delay(&self, frame_index: usize) -> Delay {
-        self.data[frame_index].delay()
+        self.dims[frame_index].1
     }
 
     /// Get the number of frames for this image.
     pub fn frame_count(&self) -> usize {
-        self.data.len()
+        self.dims.len()
     }
 }
 

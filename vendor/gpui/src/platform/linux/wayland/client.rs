@@ -73,7 +73,7 @@ use super::{
 use crate::platform::{PlatformWindow, blade::BladeContext};
 use crate::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DOUBLE_CLICK_INTERVAL, DevicePixels, DisplayId,
-    FileDropEvent, ForegroundExecutor, KeyDownEvent, KeyUpEvent, Keystroke, LinuxCommon,
+    BackgroundExecutor, FileDropEvent, ForegroundExecutor, KeyDownEvent, KeyUpEvent, Keystroke, LinuxCommon,
     LinuxKeyboardLayout, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
     PlatformInput, PlatformKeyboardLayout, Point, SCROLL_LINES, ScrollDelta, ScrollWheelEvent,
@@ -118,12 +118,14 @@ pub struct Globals {
     pub blur_manager: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
     pub text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     pub executor: ForegroundExecutor,
+    pub background_executor: BackgroundExecutor,
 }
 
 impl Globals {
     fn new(
         globals: GlobalList,
         executor: ForegroundExecutor,
+        background_executor: BackgroundExecutor,
         qh: QueueHandle<WaylandClientStatePtr>,
         seat: wl_seat::WlSeat,
     ) -> Self {
@@ -155,6 +157,7 @@ impl Globals {
             blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
             executor,
+            background_executor,
             qh,
         }
     }
@@ -504,6 +507,7 @@ impl WaylandClient {
         let globals = Globals::new(
             globals,
             common.foreground_executor.clone(),
+            common.background_executor.clone(),
             qh.clone(),
             seat.clone(),
         );
@@ -969,6 +973,32 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
 
         if let wl_callback::Event::Done { .. } = event {
             window.frame();
+        }
+    }
+}
+
+/// Marks the frame callback sent along with a presented frame, see
+/// `WaylandWindowStatePtr::presented`.
+pub(crate) struct PresentAck(pub ObjectId);
+
+impl Dispatch<WlCallback, PresentAck> for WaylandClientStatePtr {
+    fn event(
+        state: &mut WaylandClientStatePtr,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        ack: &PresentAck,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = state.get_client();
+        let mut state = client.borrow_mut();
+        let Some(window) = get_window(&mut state, &ack.0) else {
+            return;
+        };
+        drop(state);
+
+        if let wl_callback::Event::Done { .. } = event {
+            window.presented();
         }
     }
 }

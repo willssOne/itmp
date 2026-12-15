@@ -820,6 +820,8 @@ struct Shadow {
     Corners corner_radii;
     Bounds content_mask;
     Hsla color;
+    uint anim;
+    uint pad;
 };
 
 struct ShadowVertexOutput {

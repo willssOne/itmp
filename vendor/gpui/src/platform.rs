@@ -499,6 +499,25 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn draw(&self, scene: &Scene);
     fn completed_frame(&self) {}
+    /// Optional callback that wakes the platform's frame loop on demand (used on Wayland to
+    /// sleep at 0 Hz when the window is idle instead of spinning at monitor VSync).
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        None
+    }
+    fn schedule_frame(&self) {}
+    /// Like `schedule_frame` for decorative motion: may be held back while the window isn't
+    /// on screen.
+    fn schedule_present(&self) {
+        self.schedule_frame();
+    }
+    /// Whether the compositor has stopped showing this window (hidden workspace, covered,
+    /// display off). Best effort.
+    fn is_occluded(&self) -> bool {
+        false
+    }
+    /// Ends a frame. With `wants_next`, the next one follows at the display's pace, or no
+    /// sooner than `min_interval` after this one started.
+    fn finish_frame(&self, _wants_next: bool, _min_interval: Option<Duration>) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
 
     // macOS specific methods

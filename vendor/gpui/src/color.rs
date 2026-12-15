@@ -693,7 +693,7 @@ pub struct Background {
     pub(crate) solid: Hsla,
     pub(crate) gradient_angle_or_pattern_height: f32,
     pub(crate) colors: [LinearColorStop; 2],
-    /// Padding for alignment for repr(C) layout.
+    /// `Anim` code read by the shaders (0 = static).
     pad: u32,
 }
 
@@ -808,6 +808,18 @@ impl LinearColorStop {
 }
 
 impl Background {
+    /// Lets the shaders animate the quad painted with this background, see [`crate::anim`].
+    pub fn animated(mut self, anim: crate::anim::Anim) -> Self {
+        self.pad = anim.code();
+        if let crate::anim::Anim::Progress { start, span } = anim {
+            // A solid background leaves the gradient stops unused; they carry the timing.
+            debug_assert!(self.tag == BackgroundTag::Solid);
+            self.colors[0].percentage = start;
+            self.colors[1].percentage = span;
+        }
+        self
+    }
+
     /// Use specified color space for color interpolation.
     ///
     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/color-interpolation-method>

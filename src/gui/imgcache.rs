@@ -18,11 +18,12 @@ use gpui::{
 };
 
 /// Stale images kept anyway (most recent first), so going back a page doesn't re-decode.
-const KEEP_BYTES: usize = 24 << 20;
+/// CPU pixel buffers are released immediately after GPU upload, so this bounds GPU atlas usage.
+const KEEP_BYTES: usize = 6 << 20;
 /// Stale images older than this aren't kept even within the budget.
-const KEEP_FOR: Duration = Duration::from_secs(120);
+const KEEP_FOR: Duration = Duration::from_secs(45);
 /// How long an image may go unrequested before it is a candidate for freeing.
-const STALE_AFTER: Duration = Duration::from_secs(8);
+const STALE_AFTER: Duration = Duration::from_secs(6);
 /// How often to look for stale images.
 const SWEEP_EVERY: Duration = Duration::from_secs(4);
 
@@ -85,9 +86,10 @@ impl LruImages {
     pub fn frame(&mut self, window: &mut Window, cx: &mut App) {
         let Some(mark) = self.marked_at else { return };
         self.frames_since_mark += 1;
-        // Frame 1 is the forced full redraw; this is frame 2, so every visible image has
-        // re-requested itself by now.
+        // Frame 1 is the forced full redraw; schedule Frame 2 explicitly so stale images
+        // are still reclaimed even when the app is otherwise idle at 0 Hz.
         if self.frames_since_mark < 2 {
+            window.request_animation_frame();
             return;
         }
         self.marked_at = None;
@@ -120,7 +122,12 @@ impl LruImages {
 }
 
 fn image_bytes(img: &RenderImage) -> usize {
-    (0..img.frame_count()).map(|i| img.as_bytes(i).map_or(0, |b| b.len())).sum()
+    (0..img.frame_count())
+        .map(|i| {
+            let s = img.size(i);
+            (s.width.0.max(0) as usize) * (s.height.0.max(0) as usize) * 4
+        })
+        .sum()
 }
 
 impl ImageCache for LruImages {

@@ -8,6 +8,7 @@ extern crate self as gpui;
 
 #[macro_use]
 mod action;
+pub mod anim;
 mod app;
 
 mod arena;

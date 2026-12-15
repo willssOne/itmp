@@ -25,16 +25,31 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [profile.release]
-# Speed over size: the GPUI front end renders every frame.
+# Keep hot app code (DSP, FFT, UI layout) at -O3 while optimizing heavy dependencies for size
+# (cuts mapped binary RSS by ~4-6 MB and improves I-cache locality).
 opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
 
+[profile.release.package."*"]
+opt-level = "s"
+
+# Scene building and layout run on every redraw: these two stay at -O3.
+[profile.release.package.gpui]
+opt-level = 3
+[profile.release.package.taffy]
+opt-level = 3
+
 # xattr 0.2 (pulled in by GPUI) still reads libc::ENOATTR, which libc removed on Linux.
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
-# blade-graphics 0.7.1 with ray tracing off unless asked for (saves ~40 MB on NVIDIA).
+# blade-graphics 0.7.1 with ray tracing opt-in + lean Vulkan memory allocator config.
 blade-graphics = { path = "vendor/blade-graphics" }
 blade-util = { path = "vendor/blade-util" }
+# gpui 0.2.2 patched for zero-leak atlas eviction, CPU pixel release after GPU upload,
+# lazy path/MSAA textures, SwashCache/font memory fixes, HarfBuzz color-run caching,
+# shader-driven animation (`gpui::anim`), and Wayland frames that are capped, demand-driven
+# and paused while the window is hidden.
+gpui = { path = "vendor/gpui" }

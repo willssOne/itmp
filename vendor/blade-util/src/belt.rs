@@ -17,7 +17,7 @@ pub struct BufferBeltDescriptor {
 /// Idle buffer space kept for reuse; finished buffers beyond this are destroyed on `flush`.
 /// (Pear Music: upstream kept every chunk forever, so one burst of cover-art uploads left
 /// tens of MB of mapped staging memory behind for the life of the app.)
-const KEEP_IDLE_BYTES: u64 = 4 << 20;
+const KEEP_IDLE_BYTES: u64 = 1 << 20;
 
 /// The context the belt allocates from, remembered so `flush` can free buffers. GPUI owns
 /// the context in an `Arc` that outlives the belt and always passes the same one.
@@ -70,10 +70,14 @@ impl BufferBelt {
             }
         }
 
+        let max_reuse = size.max(self.desc.min_chunk_size).saturating_mul(4);
         let index_maybe = self
             .buffers
             .iter()
-            .position(|(rb, sp)| size <= rb.size && gpu.wait_for(sp, 0));
+            .enumerate()
+            .filter(|(_, (rb, sp))| size <= rb.size && rb.size <= max_reuse && gpu.wait_for(sp, 0))
+            .min_by_key(|(_, (rb, _))| rb.size)
+            .map(|(i, _)| i);
         if let Some(index) = index_maybe {
             let (rb, _) = self.buffers.remove(index);
             let piece = rb.raw.into();

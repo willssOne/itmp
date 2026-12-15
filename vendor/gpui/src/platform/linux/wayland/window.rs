@@ -25,9 +25,9 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, Globals, GpuSpecs, Modifiers, Output, Pixels,
+    AnyWindowHandle, Bounds, Decorations, ForegroundExecutor, Globals, GpuSpecs, Modifiers, Output, Pixels,
     PlatformDisplay, PlatformInput, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    ResizeEdge, Size, Tiling, WaylandClientStatePtr, WindowAppearance, WindowBackgroundAppearance,
+    ResizeEdge, Size, Task, Tiling, WaylandClientStatePtr, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowControls, WindowDecorations, WindowParams, px, size,
 };
 use crate::{
@@ -35,10 +35,17 @@ use crate::{
     platform::{
         PlatformAtlas, PlatformInputHandler, PlatformWindow,
         blade::{BladeContext, BladeRenderer, BladeSurfaceConfig},
-        linux::wayland::{display::WaylandDisplay, serial::SerialKind},
+        linux::wayland::{client::PresentAck, display::WaylandDisplay, serial::SerialKind},
     },
 };
 use crate::{WindowKind, scene::Scene};
+
+/// A presented frame the compositor hasn't shown after this long means it isn't showing the
+/// window at all.
+const OCCLUDED_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Least time between frames while the window isn't shown.
+const OCCLUDED_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -114,6 +121,19 @@ pub struct WaylandWindowState {
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
+    frame_scheduled: bool,
+    /// When the pending wake is a compositor frame callback, when it was requested.
+    compositor_frame_at: Option<std::time::Instant>,
+    frame_started_at: std::time::Instant,
+    /// When the oldest frame the compositor hasn't shown yet was presented.
+    present_ack_at: Option<std::time::Instant>,
+    /// Least time between frames, from the last `finish_frame`.
+    min_interval: Option<std::time::Duration>,
+    /// `schedule_present` was held back until that frame is shown.
+    present_held: bool,
+    /// The window just came back on screen: redraw it in full, timers were slowed down.
+    redraw_next: bool,
+    in_frame: bool,
 }
 
 #[derive(Clone)]
@@ -123,6 +143,24 @@ pub struct WaylandWindowStatePtr {
 }
 
 impl WaylandWindowState {
+    fn is_occluded(&self) -> bool {
+        self.present_ack_at
+            .is_some_and(|at| at.elapsed() > OCCLUDED_AFTER)
+    }
+
+    /// A timer for the rest of the least time between frames, if the next isn't due yet.
+    fn frame_delay(&self) -> Option<Task<()>> {
+        let interval = if self.is_occluded() {
+            OCCLUDED_INTERVAL
+        } else {
+            self.min_interval?
+        };
+        let wait = interval
+            .checked_sub(self.frame_started_at.elapsed())
+            .filter(|wait| !wait.is_zero())?;
+        Some(self.globals.background_executor.timer(wait))
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         surface: wl_surface::WlSurface,
@@ -189,6 +227,14 @@ impl WaylandWindowState {
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
+            frame_scheduled: false,
+            compositor_frame_at: None,
+            frame_started_at: std::time::Instant::now(),
+            present_ack_at: None,
+            min_interval: None,
+            present_held: false,
+            redraw_next: false,
+            in_frame: false,
         })
     }
 
@@ -354,15 +400,92 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn frame(&self) {
-        let mut state = self.state.borrow_mut();
-        state.surface.frame(&state.globals.qh, state.surface.id());
-        state.resize_throttle = false;
-        drop(state);
+        let force_render = {
+            let mut state = self.state.borrow_mut();
+            state.frame_scheduled = false;
+            state.compositor_frame_at = None;
+            state.frame_started_at = std::time::Instant::now();
+            state.in_frame = true;
+            state.resize_throttle = false;
+            std::mem::take(&mut state.redraw_next)
+        };
 
         let mut cb = self.callbacks.borrow_mut();
         if let Some(fun) = cb.request_frame.as_mut() {
-            fun(Default::default());
+            fun(RequestFrameOptions {
+                force_render,
+                ..Default::default()
+            });
         }
+        drop(cb);
+
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.in_frame = false;
+        }
+    }
+
+    /// Wakes an idle window for one frame. A compositor frame callback requested with an
+    /// empty commit is only answered when the output repaints for some other reason
+    /// (Hyprland skips undamaged outputs), which stalled timer-driven redraws for seconds,
+    /// so idle wake-ups run the frame from the event loop instead. Continuous animation
+    /// still follows compositor callbacks via `finish_frame`.
+    pub fn schedule_frame(&self) {
+        let (executor, delay) = {
+            let Ok(mut state) = self.state.try_borrow_mut() else { return };
+            if !state.acknowledged_first_configure || state.in_frame {
+                return;
+            }
+            // A compositor callback normally lands within a refresh; one that hasn't after
+            // 100 ms may never come (undamaged or occluded output), so don't wait on it.
+            let stale = state
+                .compositor_frame_at
+                .is_some_and(|at| at.elapsed() >= std::time::Duration::from_millis(100));
+            if state.frame_scheduled && !stale {
+                return;
+            }
+            state.frame_scheduled = true;
+            state.compositor_frame_at = None;
+            (state.globals.executor.clone(), state.frame_delay())
+        };
+        self.spawn_frame(executor, delay);
+    }
+
+    /// The compositor showed a presented frame.
+    pub fn presented(&self) {
+        let held = {
+            let Ok(mut state) = self.state.try_borrow_mut() else { return };
+            let was_occluded = state.is_occluded();
+            state.present_ack_at = None;
+            if was_occluded {
+                state.redraw_next = true;
+                // Don't sit out a slowed-down frame that's already scheduled.
+                state.frame_scheduled = false;
+                state.min_interval = None;
+            }
+            std::mem::take(&mut state.present_held) || state.redraw_next
+        };
+        if held {
+            self.schedule_frame();
+        }
+    }
+
+    fn spawn_frame(&self, executor: ForegroundExecutor, delay: Option<Task<()>>) {
+        let this = self.clone();
+        executor
+            .spawn(async move {
+                if let Some(delay) = delay {
+                    delay.await;
+                }
+                let due = this
+                    .state
+                    .try_borrow()
+                    .map(|s| s.frame_scheduled && !s.in_frame)
+                    .unwrap_or(false);
+                if due {
+                    this.frame();
+                }
+            })
+            .detach();
     }
 
     pub fn handle_xdg_surface_event(&self, event: xdg_surface::Event) {
@@ -435,6 +558,9 @@ impl WaylandWindowStatePtr {
                 state.acknowledged_first_configure = true;
                 drop(state);
                 self.frame();
+            } else {
+                drop(state);
+                self.schedule_frame();
             }
         }
     }
@@ -1019,12 +1145,60 @@ impl PlatformWindow for WaylandWindow {
 
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
+        if state.present_ack_at.is_none() {
+            // Committed together with the buffer the renderer presents.
+            state.present_ack_at = Some(std::time::Instant::now());
+            state
+                .surface
+                .frame(&state.globals.qh, PresentAck(state.surface.id()));
+        }
         state.renderer.draw(scene);
     }
 
-    fn completed_frame(&self) {
-        let state = self.borrow();
-        state.surface.commit();
+    fn completed_frame(&self) {}
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let ptr = self.0.clone();
+        Some(Rc::new(move || ptr.schedule_frame()))
+    }
+
+    fn schedule_frame(&self) {
+        self.0.schedule_frame();
+    }
+
+    fn schedule_present(&self) {
+        {
+            let mut state = self.borrow_mut();
+            // Keep a 1 Hz trickle in case a callback was lost.
+            if state.present_ack_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
+                state.present_held = true;
+                return;
+            }
+            state.present_ack_at = None;
+        }
+        self.0.schedule_frame();
+    }
+
+    fn is_occluded(&self) -> bool {
+        self.borrow().is_occluded()
+    }
+
+    fn finish_frame(&self, wants_next: bool, min_interval: Option<std::time::Duration>) {
+        let mut state = self.borrow_mut();
+        state.in_frame = false;
+        state.min_interval = min_interval;
+        if wants_next && state.acknowledged_first_configure && !state.frame_scheduled {
+            state.frame_scheduled = true;
+            if let Some(delay) = state.frame_delay() {
+                let executor = state.globals.executor.clone();
+                drop(state);
+                self.0.spawn_frame(executor, Some(delay));
+                return;
+            }
+            state.compositor_frame_at = Some(std::time::Instant::now());
+            state.surface.frame(&state.globals.qh, state.surface.id());
+            state.surface.commit();
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -1147,6 +1321,9 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
     }
 
     region.destroy();
+    if state.acknowledged_first_configure && !state.in_frame && !state.frame_scheduled {
+        state.surface.commit();
+    }
 }
 
 impl WindowDecorations {

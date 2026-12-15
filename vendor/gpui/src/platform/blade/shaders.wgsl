@@ -60,7 +60,12 @@ fn apply_contrast_and_gamma_correction(sample: f32, color: vec3<f32>, enhanced_c
 struct GlobalParams {
     viewport_size: vec2<f32>,
     premultiplied_alpha: u32,
-    pad: u32,
+    // Animation clock in seconds and smoothed bass level, see `anim.rs`
+    anim_time: f32,
+    anim_bass: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 var<uniform> globals: GlobalParams;
@@ -114,7 +119,8 @@ struct Background {
     solid: Hsla,
     gradient_angle_or_pattern_height: f32,
     colors: array<LinearColorStop, 2>,
-    pad: u32,
+    // `Anim` code
+    anim: u32,
 }
 
 struct AtlasTextureId {
@@ -487,6 +493,45 @@ struct Quad {
 }
 var<storage, read> b_quads: array<Quad>;
 
+// `Anim::Bass`
+fn anim_bass_alpha() -> f32 {
+    return 0.35 + 0.65 * globals.anim_bass;
+}
+
+// Applies the quad's `Anim`. Both stages call this so the SDF matches the moved geometry.
+fn animate_quad(quad_in: Quad) -> Quad {
+    var quad = quad_in;
+    let code = quad.background.anim;
+    switch (code & 0xffu) {
+        case 1u: {
+            let i = f32(code >> 8u);
+            let wave = sin(globals.anim_time * (5.2 + 1.3 * i) + 1.7 * i) * 0.5 + 0.5;
+            let height = quad.bounds.size.y * (0.25 + 0.75 * wave);
+            quad.bounds.origin.y += quad.bounds.size.y - height;
+            quad.bounds.size.y = height;
+        }
+        case 3u: {
+            let a = anim_bass_alpha();
+            quad.background.solid.a *= a;
+            quad.background.colors[0].color.a *= a;
+            quad.background.colors[1].color.a *= a;
+        }
+        case 4u: {
+            let start = quad.background.colors[0].percentage;
+            let span = max(quad.background.colors[1].percentage, 0.001);
+            let width = quad.bounds.size.x * clamp((globals.anim_time - start) / span, 0.0, 1.0);
+            let r = width * 0.5;
+            quad.bounds.size.x = width;
+            quad.corner_radii.top_left = min(quad.corner_radii.top_left, r);
+            quad.corner_radii.top_right = min(quad.corner_radii.top_right, r);
+            quad.corner_radii.bottom_right = min(quad.corner_radii.bottom_right, r);
+            quad.corner_radii.bottom_left = min(quad.corner_radii.bottom_left, r);
+        }
+        default: {}
+    }
+    return quad;
+}
+
 struct QuadVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) border_color: vec4<f32>,
@@ -501,7 +546,7 @@ struct QuadVarying {
 @vertex
 fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> QuadVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let quad = b_quads[instance_id];
+    let quad = animate_quad(b_quads[instance_id]);
 
     var out = QuadVarying();
     out.position = to_device_position(unit_vertex, quad.bounds);
@@ -528,7 +573,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let quad = b_quads[input.quad_id];
+    let quad = animate_quad(b_quads[input.quad_id]);
 
     let background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
         input.background_solid, input.background_color0, input.background_color1);
@@ -914,6 +959,9 @@ struct Shadow {
     corner_radii: Corners,
     content_mask: Bounds,
     color: Hsla,
+    // `Anim` code
+    anim: u32,
+    pad: u32,
 }
 var<storage, read> b_shadows: array<Shadow>;
 
@@ -938,6 +986,11 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
 
     var out = ShadowVarying();
     out.position = to_device_position(unit_vertex, shadow.bounds);
+    if (shadow.anim == 2u) {
+        shadow.color.a *= 0.22 + 0.1 * (sin(0.6 * globals.anim_time) * 0.5 + 0.5);
+    } else if (shadow.anim == 3u) {
+        shadow.color.a *= anim_bass_alpha();
+    }
     out.color = hsla_to_rgba(shadow.color);
     out.shadow_id = instance_id;
     out.clip_distances = distance_from_clip_rect(unit_vertex, shadow.bounds, shadow.content_mask);

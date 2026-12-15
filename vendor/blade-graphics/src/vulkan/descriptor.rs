@@ -92,7 +92,7 @@ impl super::Device {
                 Err(other) => panic!("Unexpected descriptor allocation error: {:?}", other),
             };
 
-            let next_max_sets = COUNT_BASE.pow(pool.growth_iter as u32 + 1);
+            let next_max_sets = COUNT_BASE << (pool.growth_iter as u32 + 1).min(10);
             pool.growth_iter += 1;
             let vk_pool = self.create_descriptor_sub_pool(next_max_sets);
             pool.sub_pools.insert(0, vk_pool);

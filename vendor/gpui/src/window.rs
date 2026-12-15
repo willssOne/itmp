@@ -100,16 +100,18 @@ struct WindowInvalidatorInner {
 #[derive(Clone)]
 pub(crate) struct WindowInvalidator {
     inner: Rc<RefCell<WindowInvalidatorInner>>,
+    waker: Option<Rc<dyn Fn()>>,
 }
 
 impl WindowInvalidator {
-    pub fn new() -> Self {
+    pub fn new(waker: Option<Rc<dyn Fn()>>) -> Self {
         WindowInvalidator {
             inner: Rc::new(RefCell::new(WindowInvalidatorInner {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
             })),
+            waker,
         }
     }
 
@@ -118,6 +120,10 @@ impl WindowInvalidator {
         inner.dirty_views.insert(entity);
         if inner.draw_phase == DrawPhase::None {
             inner.dirty = true;
+            drop(inner);
+            if let Some(waker) = &self.waker {
+                waker();
+            }
             cx.push_effect(Effect::Notify { emitter: entity });
             true
         } else {
@@ -130,7 +136,12 @@ impl WindowInvalidator {
     }
 
     pub fn set_dirty(&self, dirty: bool) {
-        self.inner.borrow_mut().dirty = dirty
+        self.inner.borrow_mut().dirty = dirty;
+        if dirty {
+            if let Some(waker) = &self.waker {
+                waker();
+            }
+        }
     }
 
     pub fn set_phase(&self, phase: DrawPhase) {
@@ -986,7 +997,7 @@ impl Window {
         let scale_factor = platform_window.scale_factor();
         let appearance = platform_window.appearance();
         let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
-        let invalidator = WindowInvalidator::new();
+        let invalidator = WindowInvalidator::new(platform_window.frame_waker());
         let active = Rc::new(Cell::new(platform_window.is_active()));
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
@@ -1023,23 +1034,30 @@ impl Window {
             let next_frame_callbacks = next_frame_callbacks.clone();
             let last_input_timestamp = last_input_timestamp.clone();
             move |request_frame_options| {
-                let next_frame_callbacks = next_frame_callbacks.take();
-                if !next_frame_callbacks.is_empty() {
+                let pending_callbacks = next_frame_callbacks.take();
+                if !pending_callbacks.is_empty() {
                     handle
                         .update(&mut cx, |_, window, cx| {
-                            for callback in next_frame_callbacks {
+                            for callback in pending_callbacks {
                                 callback(window, cx);
                             }
                         })
                         .log_err();
                 }
 
-                // Keep presenting the current scene for 1 extra second since the
-                // last input to prevent the display from underclocking the refresh rate.
-                let needs_present = request_frame_options.require_presentation
-                    || needs_present.get()
-                    || (active.get()
-                        && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
+                // Keep presenting the current scene for 1 extra second since the last input
+                // only on macOS (ProMotion dynamic refresh rate); on Linux/Windows this wastes
+                // 60-240 full GPU frames after every hover or keystroke.
+                #[cfg(target_os = "macos")]
+                let keep_alive =
+                    active.get() && last_input_timestamp.get().elapsed() < Duration::from_secs(1);
+                #[cfg(not(target_os = "macos"))]
+                let keep_alive = {
+                    let _ = &active;
+                    false
+                };
+                let needs_present_now =
+                    request_frame_options.require_presentation || needs_present.get() || keep_alive;
 
                 if invalidator.is_dirty() || request_frame_options.force_render {
                     measure("frame duration", || {
@@ -1052,7 +1070,7 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present {
+                } else if needs_present_now {
                     handle
                         .update(&mut cx, |_, window, _| window.present())
                         .log_err();
@@ -1061,6 +1079,14 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, _| {
                         window.complete_frame();
+                        let wants_next = invalidator.is_dirty()
+                            || !next_frame_callbacks.borrow().is_empty()
+                            || needs_present.get();
+                        // Input-driven motion follows the display; self-driven motion is capped.
+                        let min_interval = crate::anim::frame_interval().filter(|_| {
+                            last_input_timestamp.get().elapsed() > Duration::from_millis(600)
+                        });
+                        window.platform_window.finish_frame(wants_next, min_interval);
                     })
                     .log_err();
             }
@@ -1643,6 +1669,7 @@ impl Window {
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+        self.platform_window.schedule_frame();
     }
 
     /// Schedule a frame to be drawn on the next animation frame.
@@ -1976,6 +2003,7 @@ impl Window {
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
         self.needs_present.set(true);
+        self.platform_window.schedule_frame();
 
         ArenaClearNeeded
     }
@@ -2001,6 +2029,19 @@ impl Window {
             self.mark_view_dirty(entity);
         }
         self.invalidator.replace_views(views);
+    }
+
+    /// Presents the last drawn scene again without redrawing any view. Primitives tagged
+    /// with an [`crate::anim::Anim`] move; everything else stays as it was.
+    pub fn request_present(&self) {
+        self.needs_present.set(true);
+        self.platform_window.schedule_present();
+    }
+
+    /// Whether the compositor has stopped showing this window (hidden workspace, covered,
+    /// display off), so animation can pause. Best effort; `false` where unknown.
+    pub fn is_occluded(&self) -> bool {
+        self.platform_window.is_occluded()
     }
 
     #[profiling::function]
@@ -2809,6 +2850,17 @@ impl Window {
         corner_radii: Corners<Pixels>,
         shadows: &[BoxShadow],
     ) {
+        self.paint_shadows_animated(bounds, corner_radii, shadows, crate::anim::Anim::None);
+    }
+
+    /// [`Self::paint_shadows`], with the shadows' opacity animated by the shaders.
+    pub fn paint_shadows_animated(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        shadows: &[BoxShadow],
+        anim: crate::anim::Anim,
+    ) {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
@@ -2823,6 +2875,8 @@ impl Window {
                 content_mask: content_mask.scale(scale_factor),
                 corner_radii: corner_radii.scale(scale_factor),
                 color: shadow.color.opacity(opacity),
+                anim: anim.code(),
+                pad: 0,
             });
         }
     }
@@ -3143,18 +3197,17 @@ impl Window {
             frame_index,
         };
 
-        let tile = self
+        let Some(tile) = self
             .sprite_atlas
             .get_or_insert_with(&params.into(), &mut || {
-                Ok(Some((
-                    data.size(frame_index),
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
+                let Some(bytes) = data.take_frame_bytes(frame_index) else {
+                    return Ok(None);
+                };
+                Ok(Some((data.size(frame_index), Cow::Owned(bytes))))
             })?
-            .expect("Callback above only returns Some");
+        else {
+            return Ok(());
+        };
         let content_mask = self.content_mask().scale(scale_factor);
         let corner_radii = corner_radii.scale(scale_factor);
         let opacity = self.element_opacity();
@@ -3579,7 +3632,10 @@ impl Window {
     /// Dispatch a mouse or keyboard event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
-        self.last_input_timestamp.set(Instant::now());
+        // Merely hovering doesn't need the display's full refresh rate.
+        if !matches!(&event, PlatformInput::MouseMove(m) if m.pressed_button.is_none()) {
+            self.last_input_timestamp.set(Instant::now());
+        }
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.

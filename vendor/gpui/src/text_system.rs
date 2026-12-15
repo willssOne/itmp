@@ -457,7 +457,6 @@ impl WindowTextSystem {
                 let font_id = self.resolve_font(&run.font);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
-                    && !decoration_changed
                 {
                     font_run.len += run_len_within_line;
                 } else {
@@ -466,6 +465,7 @@ impl WindowTextSystem {
                         font_id,
                     });
                 }
+                let _ = decoration_changed;
 
                 if run_len_within_line == run.len {
                     runs.next();
@@ -539,32 +539,18 @@ impl WindowTextSystem {
         runs: &[TextRun],
         force_width: Option<Pixels>,
     ) -> Arc<LineLayout> {
-        let mut last_run = None::<&TextRun>;
         let mut last_font: Option<FontId> = None;
         let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
         font_runs.clear();
 
         for run in runs.iter() {
-            let decoration_changed = if let Some(last_run) = last_run
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-            // we do not consider differing background color relevant, as it does not affect glyphs
-            // && last_run.background_color == run.background_color
-            {
-                false
-            } else {
-                last_run = Some(run);
-                true
-            };
-
+            let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && Some(font_run.font_id) == last_font
-                && !decoration_changed
+                && font_id == font_run.font_id
             {
                 font_run.len += run.len;
             } else {
-                let font_id = self.resolve_font(&run.font);
                 last_font = Some(font_id);
                 font_runs.push(FontRun {
                     len: run.len,

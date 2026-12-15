@@ -104,17 +104,21 @@ impl PlatformAtlas for BladeAtlas {
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
 
-        let Some(id) = lock.tiles_by_key.remove(key).map(|tile| tile.texture_id) else {
+        let Some(tile) = lock.tiles_by_key.remove(key) else {
             return;
         };
+        let id = tile.texture_id;
 
         let Some(texture_slot) = lock.storage[id.kind].textures.get_mut(id.index as usize) else {
             return;
         };
 
         if let Some(mut texture) = texture_slot.take() {
+            texture.deallocate(tile.tile_id);
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
+                lock.initializations.retain(|init_id| *init_id != id);
+                lock.uploads.retain(|upload| upload.id != id);
                 lock.storage[id.kind]
                     .free_list
                     .push(texture.id.index as usize);
@@ -128,19 +132,23 @@ impl PlatformAtlas for BladeAtlas {
 
 impl BladeAtlasState {
     fn allocate(&mut self, size: Size<DevicePixels>, texture_kind: AtlasTextureKind) -> AtlasTile {
-        {
+        // Large images (>512px) get their own exact-sized dedicated texture so they don't
+        // create oversized shared atlas pages that stay pinned in VRAM by small thumbnails.
+        let dedicated = size.width.0 > 512 || size.height.0 > 512;
+        if !dedicated {
             let textures = &mut self.storage[texture_kind];
 
             if let Some(tile) = textures
                 .iter_mut()
                 .rev()
+                .filter(|texture| !texture.dedicated)
                 .find_map(|texture| texture.allocate(size))
             {
                 return tile;
             }
         }
 
-        let texture = self.push_texture(size, texture_kind);
+        let texture = self.push_texture(size, texture_kind, dedicated);
         texture.allocate(size).unwrap()
     }
 
@@ -148,13 +156,18 @@ impl BladeAtlasState {
         &mut self,
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
+        dedicated: bool,
     ) -> &mut BladeAtlasTexture {
         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(1024),
             height: DevicePixels(1024),
         };
 
-        let size = min_size.max(&DEFAULT_ATLAS_SIZE);
+        let size = if dedicated {
+            min_size
+        } else {
+            min_size.max(&DEFAULT_ATLAS_SIZE)
+        };
         let format;
         let usage;
         match kind {
@@ -206,6 +219,7 @@ impl BladeAtlasState {
             raw,
             raw_view,
             live_atlas_keys: 0,
+            dedicated,
         };
 
         self.initializations.push(atlas_texture.id);
@@ -233,6 +247,10 @@ impl BladeAtlasState {
 
     fn flush(&mut self, encoder: &mut gpu::CommandEncoder) {
         self.flush_initializations(encoder);
+
+        if self.uploads.is_empty() {
+            return;
+        }
 
         let mut transfers = encoder.transfer("atlas");
         for upload in self.uploads.drain(..) {
@@ -314,6 +332,7 @@ struct BladeAtlasTexture {
     raw_view: gpu::TextureView,
     format: gpu::TextureFormat,
     live_atlas_keys: u32,
+    dedicated: bool,
 }
 
 impl BladeAtlasTexture {
@@ -330,6 +349,10 @@ impl BladeAtlasTexture {
         };
         self.live_atlas_keys += 1;
         Some(tile)
+    }
+
+    fn deallocate(&mut self, tile_id: crate::TileId) {
+        self.allocator.deallocate(tile_id.into());
     }
 
     fn destroy(&mut self, gpu: &gpu::Context) {
