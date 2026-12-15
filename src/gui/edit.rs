@@ -1,5 +1,5 @@
 //! Cinema "Edit" look: a lyric edit in the style of the good TikTok edits. The song's own
-//! cover is the footage (blurred plate + slow Ken Burns on the sharp art, graded with its
+//! cover is the footage (blurred plate + slow Ken Burns on the softened art, graded with its
 //! accent colour), lyrics pop in word by word in one clean typeface with a single serif
 //! italic accent word, and the beat drives short zoom punches instead of camera shake.
 //!
@@ -22,15 +22,19 @@ pub const EDIT_SERIF: &str = "DM Serif Display";
 /// Per-frame motion state for the Edit look.
 pub struct EditFx {
     last: Instant,
+    paused_t: f32,
+    letter_rise: bool,
     bass_avg: f32,
     punch: f32,
     last_punch: Instant,
     line: Option<usize>,
-    line_at: Instant,
-    prev_line: Option<usize>,
     flash: f32,
     frame: u64,
     pub grain: Option<std::path::PathBuf>,
+    /// Cached precomputed backing vocal schedule for `(lrc_file, line_count, aligned_count)`.
+    backing_cache: Option<(Option<String>, usize, usize, Vec<(usize, Phrase)>)>,
+    /// Cached active lead line measurements `(lrc_file, line_idx, words, accent_idx, widths_em)`.
+    lead_cache: Option<(Option<String>, usize, Vec<TimedWord>, Option<usize>, Vec<f32>)>,
 }
 
 impl EditFx {
@@ -38,15 +42,17 @@ impl EditFx {
         let now = Instant::now();
         Self {
             last: now,
+            paused_t: 0.,
+            letter_rise: true,
             bass_avg: 0.,
             punch: 0.,
             last_punch: now,
             line: None,
-            line_at: now,
-            prev_line: None,
             flash: 0.,
             frame: 0,
             grain: None,
+            backing_cache: None,
+            lead_cache: None,
         }
     }
 }
@@ -55,6 +61,23 @@ const STOP: &[&str] = &[
     "the", "and", "that", "this", "with", "your", "you're", "it's", "i'm", "just", "they", "them", "what", "when", "then", "from",
     "like", "have", "been", "were", "where", "there", "their", "gonna", "wanna", "into", "ain't", "don't", "can't", "yeah",
 ];
+
+// Use playback time so seeking straight into a break never shows the intro.
+fn intro_opacity(pos: f64, first: f64) -> f32 {
+    if first < 0.8 {
+        return 0.;
+    }
+    ((first - pos - 0.06) / 0.42).clamp(0., 1.) as f32 * 0.9
+}
+
+#[test]
+fn title_only_precedes_the_first_lyric() {
+    assert_eq!(intro_opacity(0., 0.3), 0.);
+    assert_eq!(intro_opacity(0., 4.), 0.9);
+    assert!((0.1..0.8).contains(&intro_opacity(3.75, 4.)));
+    assert_eq!(intro_opacity(3.96, 4.), 0.);
+    assert_eq!(intro_opacity(38., 4.), 0.);
+}
 
 /// Words of a line with timings; lines without word timings get an even spread.
 fn timed_words(lines: &[crate::lyrics::LrcLine], i: usize) -> Vec<(String, f64, f64, bool)> {
@@ -73,11 +96,231 @@ fn timed_words(lines: &[crate::lyrics::LrcLine], i: usize) -> Vec<(String, f64, 
         .collect()
 }
 
-fn line_end(lines: &[crate::lyrics::LrcLine], i: usize) -> f64 {
-    let words = timed_words(lines, i);
-    let sung = words.last().map(|w| w.2).unwrap_or(lines[i].time_sec + 2.);
-    let next = lines.get(i + 1).map(|n| n.time_sec).unwrap_or(f64::MAX);
-    (sung + 1.6).min(next)
+type TimedWord = (String, f64, f64, bool);
+
+fn backing_line(line: &crate::lyrics::LrcLine) -> bool {
+    let text = line.text.trim();
+    (text.starts_with('(') && text.trim_end_matches([',', '.', '!', '?']).ends_with(')'))
+        || (!line.words.is_empty() && line.words.iter().all(|w| w.is_adlib))
+}
+
+// Main phrases replace one another. Backing vocals can start early or continue
+// across that cut, including parenthesized lines with the same timestamp.
+#[cfg_attr(not(test), allow(dead_code))]
+fn vocals(lines: &[crate::lyrics::LrcLine], pos: f64) -> (Option<usize>, Vec<TimedWord>) {
+    let main = lines.iter().rposition(|l| l.time_sec <= pos + 0.04 && !backing_line(l));
+    let mut words = main.map(|i| timed_words(lines, i)).unwrap_or_default();
+    words.retain(|w| !w.3);
+    if !words.iter().any(|w| pos < w.2 + 1.6) {
+        words.clear();
+    }
+    let active = main.filter(|_| !words.is_empty());
+    (active, words)
+}
+
+#[derive(Debug, Clone)]
+struct Phrase {
+    line: usize,
+    range: std::ops::Range<usize>,
+    start: f64,
+    finish: f64,
+    lane: usize,
+}
+
+/// Precomputes all backing-vocal phrases and their overlap-group lane counts once per track,
+/// avoiding O(song) scans and sorts on every frame of Cinema mode.
+fn build_backing_schedule(lines: &[crate::lyrics::LrcLine]) -> Vec<(usize, Phrase)> {
+    let mut phrases = Vec::new();
+    for (line, l) in lines.iter().enumerate() {
+        let all = backing_line(l);
+        if all && l.words.is_empty() {
+            let words = timed_words(lines, line);
+            if let Some(last) = words.last() {
+                phrases.push(Phrase {
+                    line,
+                    range: 0..words.len(),
+                    start: l.time_sec - 0.12,
+                    finish: last.2 + 0.55,
+                    lane: 0,
+                });
+            }
+        }
+        let mut i = 0;
+        while i < l.words.len() {
+            let first = &l.words[i];
+            if !all && !first.is_adlib {
+                i += 1;
+                continue;
+            }
+            let begin = i;
+            let mut end = first.end.max(first.start + 0.15);
+            i += 1;
+            while i < l.words.len()
+                && (all || l.words[i].is_adlib)
+                && l.words[i].start <= end + 0.45
+                && !l.words[i].text.starts_with('(')
+            {
+                end = end.max(l.words[i].end).max(l.words[i].start + 0.15);
+                i += 1;
+            }
+            phrases.push(Phrase {
+                line,
+                range: begin..i,
+                start: first.start - 0.12,
+                finish: end + 0.55,
+                lane: 0,
+            });
+        }
+    }
+    phrases.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut out: Vec<(usize, Phrase)> = Vec::with_capacity(phrases.len());
+    let mut ends: Vec<f64> = Vec::new();
+    let mut group_start = 0usize;
+    for phrase in &mut phrases {
+        if ends.iter().all(|&end| end <= phrase.start) {
+            let lanes = ends.len();
+            for item in &mut out[group_start..] {
+                item.0 = lanes;
+            }
+            group_start = out.len();
+            ends.clear();
+        }
+        phrase.lane = ends.iter().position(|&end| end <= phrase.start).unwrap_or(ends.len());
+        if phrase.lane == ends.len() {
+            ends.push(phrase.finish);
+        } else {
+            ends[phrase.lane] = phrase.finish;
+        }
+        out.push((0, phrase.clone()));
+    }
+    let lanes = ends.len();
+    for item in &mut out[group_start..] {
+        item.0 = lanes;
+    }
+    out
+}
+
+fn active_backing_from_schedule(schedule: &[(usize, Phrase)], pos: f64) -> (usize, Vec<Phrase>) {
+    let mut lanes = 0usize;
+    let mut visible = Vec::new();
+    for (group_lanes, p) in schedule {
+        if p.start > pos {
+            break;
+        }
+        if pos < p.finish {
+            lanes = lanes.max(*group_lanes);
+            visible.push(p.clone());
+        }
+    }
+    (lanes, visible)
+}
+
+// Schedule whole phrases, including their fades. Allocate from the start of
+// the overlap group so seeking and expiring neighbours never move a phrase.
+#[cfg_attr(not(test), allow(dead_code))]
+fn backing_phrases(lines: &[crate::lyrics::LrcLine], pos: f64) -> (usize, Vec<Phrase>) {
+    let schedule = build_backing_schedule(lines);
+    active_backing_from_schedule(&schedule, pos)
+}
+
+fn fit_lead(widths: &[f32], preferred: f32, width: f32, height: f32) -> f32 {
+    let mut size = preferred.min(width / widths.iter().copied().fold(1., f32::max));
+    for _ in 0..24 {
+        let mut rows = 1;
+        let mut used = 0.;
+        for &em in widths {
+            if used > 0. && used + em * size > width {
+                rows += 1;
+                used = 0.;
+            }
+            used += (em + 0.24) * size;
+        }
+        if size * (rows as f32 * 1.52 + 0.42) <= height {
+            break;
+        }
+        size *= 0.9;
+    }
+    size
+}
+
+#[test]
+fn short_windows_and_long_words_fit_the_lead_band() {
+    assert!(fit_lead(&[4.; 12], 80., 500., 160.) < 40.);
+    assert!(fit_lead(&[20.], 80., 500., 160.) <= 25.);
+    assert_eq!(fit_lead(&[2., 3.], 80., 800., 400.), 80.);
+}
+
+#[test]
+fn multiword_backing_phrase_keeps_its_layout_during_reveal() {
+    let line = crate::lyrics::LrcLine {
+        time_sec: 1., text: "(oh yeah)".into(), aligned: false, audio_matched: false,
+        words: vec![],
+    };
+    let lines = [line];
+    for pos in [0.89, 1.5, 3.5] {
+        let (count, phrases) = backing_phrases(&lines, pos);
+        assert_eq!(count, 1);
+        assert_eq!(phrases[0].range, 0..2);
+    }
+    assert_eq!(smooth(0.), 0.);
+    assert_eq!(smooth(0.5), 0.5);
+    assert_eq!(smooth(1.), 1.);
+}
+
+// Reserve the shaped word's width throughout the reveal. Only the entering
+// letters need separate elements. Keep combining marks with their bases.
+fn rising_word(window: &Window, text: SharedString, font: gpui::Font, size: f32,
+               color: gpui::Hsla, progress: f64) -> gpui::Div {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut layer = div().relative();
+    if progress >= 1. {
+        return layer.child(text);
+    }
+    layer = layer.child(div().opacity(0.).child(text.clone()));
+    if progress <= 0. { return layer; }
+    let run = gpui::TextRun { len: text.len(), font, color, background_color: None,
+        underline: None, strikethrough: None };
+    let line = window.text_system().shape_line(text.clone(), px(size), &[run], None);
+    let count = text.graphemes(true).count();
+    for (i, (byte, letter)) in text.grapheme_indices(true).enumerate() {
+        let delay = 0.42 * i as f64 / count.saturating_sub(1).max(1) as f64;
+        let t = smooth((progress - delay) / 0.58);
+        if t > 0. {
+            layer = layer.child(div().absolute().left(line.x_for_index(byte))
+                .top(px(size * 0.29 * (1. - t))).opacity(t)
+                .child(SharedString::from(letter.to_owned())));
+        }
+    }
+    layer
+}
+
+fn smooth(t: f64) -> f32 {
+    let t = t.clamp(0., 1.) as f32;
+    t * t * (3. - 2. * t)
+}
+
+#[test]
+fn backing_vocals_survive_a_main_line_cut() {
+    use crate::lyrics::{LrcLine, LrcWord};
+    let line = |text: &str, start| LrcLine {
+        time_sec: start, text: text.into(), aligned: false, audio_matched: false,
+        words: vec![LrcWord { text: text.into(), start, end: start + 1., is_adlib: false }],
+    };
+    let mut first = line("one", 0.);
+    first.words.push(LrcWord { text: "(hey)".into(), start: 0.95, end: 1.35, is_adlib: true });
+    let lines = [first, line("two", 1.), line("(yeah)", 1.)];
+    let (main, words) = vocals(&lines, 1.2);
+    assert_eq!(main, Some(1));
+    assert_eq!(words.len(), 1);
+    let (lanes, phrases) = backing_phrases(&lines, 1.2);
+    assert_eq!(lanes, 2);
+    assert_eq!(phrases.len(), 2);
+    assert_ne!(phrases[0].lane, phrases[1].lane);
+    let (later_lanes, later) = backing_phrases(&lines, 2.1);
+    assert_eq!(later_lanes, lanes);
+    assert_eq!(later[0].lane, phrases[1].lane);
+    assert!(backing_phrases(&lines, 5.).1.is_empty());
+    assert!(vocals(&lines, 5.).1.is_empty());
 }
 
 /// Stable choice of one word per line to set in serif italic.
@@ -115,11 +358,11 @@ fn lighten(c: Hsla, k: f32) -> Hsla {
 
 /// A tileable film-grain sprite (white / black specks in alpha), made once.
 fn ensure_grain(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let p = dir.join(".thumbs").join("edit-grain-v2.png");
+    let p = dir.join(".thumbs").join("edit-grain-v3.png");
     if p.is_file() {
         return Some(p);
     }
-    let n = 1280u32;
+    let n = 384u32;
     let mut im = image::RgbaImage::new(n, n);
     let mut s: u32 = 0x2545_f491;
     for px in im.pixels_mut() {
@@ -143,6 +386,7 @@ impl Player {
         self.edit.last = now;
         self.edit.frame += 1;
         let still = reduced_motion();
+        let letters = self.edit.letter_rise && !still;
         let vp = window.viewport_size();
         let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
         let scale = (vw / 1600.).min(vh / 1000.).clamp(0.55, 1.6);
@@ -160,8 +404,71 @@ impl Player {
 
         // ---- which line --------------------------------------------------------------
         let pos = self.eng.lyric_position();
+        let aligned_n = self.eng.lrc_lines.iter().filter(|l| l.aligned).count();
+        let lrc_key = (self.eng.lrc_file.clone(), self.eng.lrc_lines.len(), aligned_n);
+        if !self.edit.backing_cache.as_ref().is_some_and(|c| c.0 == lrc_key.0 && c.1 == lrc_key.1 && c.2 == lrc_key.2) {
+            let sched = build_backing_schedule(&self.eng.lrc_lines);
+            self.edit.backing_cache = Some((lrc_key.0.clone(), lrc_key.1, lrc_key.2, sched));
+            self.edit.lead_cache = None;
+        }
+        let (lanes, phrases) = self
+            .edit
+            .backing_cache
+            .as_ref()
+            .map(|c| active_backing_from_schedule(&c.3, pos))
+            .unwrap_or((0, Vec::new()));
         let lines = &self.eng.lrc_lines;
-        let cur = lines.iter().rposition(|l| l.time_sec <= pos + 0.04).filter(|&i| pos < line_end(lines, i));
+        let intro = lines.first().map_or(0., |l| intro_opacity(pos, l.time_sec));
+        let main_idx = lines.iter().rposition(|l| l.time_sec <= pos + 0.04 && !backing_line(l));
+        let accent = accent_h();
+        let tint = lighten(accent, 0.45);
+        // Reuse cached word timings + shaped em-widths when the active line hasn't changed.
+        let (cur, words, acc, widths) = if let Some(idx) = main_idx {
+            let cache_hit = self
+                .edit
+                .lead_cache
+                .as_ref()
+                .is_some_and(|c| c.0 == lrc_key.0 && c.1 == idx);
+            if !cache_hit {
+                let mut w = timed_words(lines, idx);
+                w.retain(|x| !x.3);
+                let a = accent_word(&w, lines[idx].text.as_str());
+                let widths: Vec<f32> = w
+                    .iter()
+                    .enumerate()
+                    .map(|(i, wd)| {
+                        let serif = a == Some(i);
+                        let mut font = gpui::font(if serif { EDIT_SERIF } else { EDIT_FONT });
+                        if serif {
+                            font.style = FontStyle::Italic;
+                        } else {
+                            font.weight = FontWeight::EXTRA_BOLD;
+                        }
+                        let word = SharedString::from(wd.0.to_lowercase());
+                        let run = gpui::TextRun {
+                            len: word.len(),
+                            font,
+                            color: tint,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let width = window.text_system().shape_line(word, px(64.), &[run], None).width;
+                        f32::from(width) / 64. * if serif { 1.14 } else { 1. }
+                    })
+                    .collect();
+                self.edit.lead_cache = Some((lrc_key.0.clone(), idx, w, a, widths));
+            }
+            let c = self.edit.lead_cache.as_ref().unwrap();
+            if c.2.iter().any(|w| pos < w.2 + 1.6) {
+                (Some(idx), c.2.clone(), c.3, c.4.clone())
+            } else {
+                (None, Vec::new(), None, Vec::new())
+            }
+        } else {
+            (None, Vec::new(), None, Vec::new())
+        };
+        let height = (vh - 64.).max(1.);
         if cur != self.edit.line {
             if cur.is_some() {
                 // Line change: brief zoom kick, and a soft flash on hard-hitting lines.
@@ -172,23 +479,25 @@ impl Player {
                     }
                 }
             }
-            self.edit.prev_line = self.edit.line;
             self.edit.line = cur;
-            self.edit.line_at = now;
         }
-        let since_line = self.edit.line_at.elapsed().as_secs_f32();
 
-        let accent = accent_h();
-        let tint = lighten(accent, 0.45);
         let file = self.eng.player.current_file.clone().unwrap_or_default();
 
         // ---- background: the cover is the footage --------------------------------
-        let cover = self.eng.cover_path_for(&file);
+        let cover = self.thumbs.cinema(&self.eng, &file);
         let soft = self.thumbs.backdrop(&self.eng, &file);
         if self.edit.grain.is_none() {
             self.edit.grain = ensure_grain(&self.eng.dir);
         }
-        let t = self.elapsed();
+        // Freeze time cleanly when paused so Cinema sleeps at 0 Hz instead of spinning VSync.
+        let t = if self.is_playing() {
+            let now_t = self.elapsed();
+            self.edit.paused_t = now_t;
+            now_t
+        } else {
+            self.edit.paused_t
+        };
         let kb = if still { 0.0 } else { (t * 0.035).sin() * 0.5 + 0.5 };
         let zoom = 1.08 + 0.07 * kb + 0.035 * self.edit.punch;
         let drift = if still { (0., 0.) } else { ((t * 0.021).sin() * 0.018, (t * 0.017).cos() * 0.012) };
@@ -209,7 +518,9 @@ impl Player {
             bg = bg.child(plate(s, zoom + 0.06, 1.));
         }
         if let Some(c) = cover {
-            bg = bg.child(plate(c, zoom, 0.72));
+            // Contain uses the actual Cinema bounds below the player bar.
+            bg = bg.child(div().absolute().top_0().left_0().size_full()
+                .child(img(c).size_full().object_fit(ObjectFit::Contain).opacity(0.82)));
         }
         bg = bg
             // grade: darken for legibility, then pull the whole frame toward the cover colour
@@ -240,10 +551,7 @@ impl Player {
         }
 
         // ---- text -------------------------------------------------------------------
-        let text_layer = |this: &Self, li: usize, exiting: f32| -> gpui::Div {
-            let lines = &this.eng.lrc_lines;
-            let words = timed_words(lines, li);
-            let text = &lines[li].text;
+        let text_layer = || -> gpui::Div {
             let chars: usize = words.iter().filter(|w| !w.3).map(|w| w.0.chars().count() + 1).sum();
             let base = match chars {
                 0..=14 => 148.,
@@ -251,7 +559,8 @@ impl Player {
                 27..=42 => 88.,
                 _ => 68.,
             } * scale;
-            let acc = accent_word(&words, text);
+            // Quantize to whole pixels so the glyph atlas doesn't cache fractional giant sizes.
+            let base = fit_lead(&widths, base, vw * 0.81, height * 0.55).round().max(18.);
             let mut row = div()
                 .flex()
                 .flex_wrap()
@@ -259,41 +568,50 @@ impl Player {
                 .items_baseline()
                 .max_w(relative(0.84))
                 .gap_x(px(base * 0.24))
-                .gap_y(px(base * 0.02));
-            // Adlibs sit on their own line underneath, small and italic.
-            let mut adl = div().flex().flex_wrap().justify_center().gap_x(px(base * 0.18)).max_w(relative(0.7));
-            let mut n_adl = 0;
-            for (k, (w, start, end, adlib)) in words.iter().enumerate() {
-                let shown = if exiting > 0. { 1. } else { ((pos - (start - 0.06)) / 0.16).clamp(0., 1.) as f32 };
+                .gap_y(px(base * 0.14));
+            for (k, (w, start, end, _)) in words.iter().enumerate() {
+                let shown = ((pos - (start - 0.06)) / 0.16).clamp(0., 1.) as f32;
                 let pop = if still { shown } else { ease_out_back(shown) };
-                let dy = (1. - pop) * base * 0.22;
-                let singing = exiting == 0. && pos >= *start - 0.03 && pos < end + 0.25;
-                let glow = if singing { 1. } else if exiting == 0. && pos >= *end { (1. - ((pos - end - 0.25) / 0.45) as f32).clamp(0., 1.) } else { 0. };
+                let dy = if still { 0. } else { (1. - pop) * base * 0.22 };
+                // Let finished words recede as the vocal moves on, without changing layout.
+                let focus = (1. - ((pos - end - 0.08) / 0.36) as f32).clamp(0., 1.);
+                let glow = focus * shown;
                 let is_acc = acc == Some(k);
                 let word = w.to_lowercase();
-                let (family, style, weight, size, color) = if *adlib {
-                    (EDIT_SERIF, FontStyle::Italic, FontWeight::NORMAL, base * 0.56, tint.opacity(0.85))
-                } else if is_acc {
-                    (EDIT_SERIF, FontStyle::Italic, FontWeight::NORMAL, base * 1.14, tint)
+                let (family, style, weight, size, color) = if is_acc {
+                    (EDIT_SERIF, FontStyle::Italic, FontWeight::NORMAL, (base * 1.14).round(), tint)
                 } else {
                     (EDIT_FONT, FontStyle::Normal, FontWeight::EXTRA_BOLD, base, hsla(0., 0., 1., 1.))
                 };
+                let progress = (pos - start + 0.09) / 0.27;
+                if is_acc && letters && progress < 1. {
+                    let mut font = gpui::font(family);
+                    font.weight = weight;
+                    font.style = style;
+                    row = row.child(div().relative().flex_shrink_0().font_family(family)
+                        .font_weight(weight).when(is_acc, |d| d.italic())
+                        .text_size(px(size)).line_height(px(size * 1.18))
+                        .whitespace_nowrap().text_color(color)
+                        .child(rising_word(window, word.into(), font, size, color, progress)));
+                    continue;
+                }
                 let glyphs = |c: Hsla| {
                     div()
                         .font_family(family)
                         .font_weight(weight)
                         .when(style == FontStyle::Italic, |d| d.italic())
                         .text_size(px(size))
-                        .line_height(px(size * 1.08))
+                        .line_height(px(size * 1.18))
                         .whitespace_nowrap()
                         .text_color(c)
                         .child(SharedString::from(word.clone()))
                 };
-                let bloom_c = if is_acc || *adlib { accent } else { hsla(0., 0., 1., 1.) };
+                let bloom_c = if is_acc { accent } else { tint };
                 let cell = div()
+                        .flex_shrink_0()
                         .relative()
                         .top(px(dy))
-                        .opacity(shown)
+                        .opacity(shown * (0.72 + 0.28 * focus))
                         // soft bloom behind the word being sung
                         .child(
                             div()
@@ -311,17 +629,19 @@ impl Player {
                                     spread_radius: px(size * 0.05),
                                 }]),
                         )
+                        // A short colour trail resolves into the sharp glyph on the beat.
+                        .when(!still && shown > 0. && shown < 1., |d| {
+                            let lag = 1. - shown;
+                            d.child(div().absolute().top(px(size * 0.14 * lag))
+                                .left(px(-size * 0.045 * lag)).opacity(0.65 * lag)
+                                .child(glyphs(tint)))
+                        })
                         // one soft drop shadow, then the word
                         .child(div().absolute().top(px(size * 0.03)).left(px(0.)).child(glyphs(hsla(0., 0., 0., 0.42))))
                         .child(div().relative().child(glyphs(color)));
-                if *adlib {
-                    adl = adl.child(cell);
-                    n_adl += 1;
-                } else {
-                    row = row.child(cell);
-                }
+                row = row.child(cell);
             }
-            div().flex().flex_col().items_center().w_full().gap(px(base * 0.08)).child(row).when(n_adl > 0, |d| d.child(adl))
+            div().flex().justify_center().w_full().child(row)
         };
 
         let mut stage = div().absolute().top_0().left_0().size_full().flex().items_center().justify_center();
@@ -341,39 +661,55 @@ impl Player {
                     spread_radius: px(40. * scale),
                 }]),
         );
-        if let Some(prev) = self.edit.prev_line.filter(|_| since_line < 0.16 && !still) {
-            if prev < self.eng.lrc_lines.len() {
-                let k = (since_line / 0.16).clamp(0., 1.);
-                stage = stage.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .opacity(1. - k)
-                        .child(div().relative().w_full().top(px(-k * 70. * scale)).child(text_layer(self, prev, 1.))),
-                );
-            }
-        }
-        if let Some(li) = self.edit.line {
-            let zoom_txt = 1. + 0.0; // size stays fixed; the plate carries the punch
-            let _ = zoom_txt;
-            stage = stage.child(div().w_full().child(text_layer(self, li, 0.)));
-        } else if let Some(e) = self.eng.current_track_entry().cloned() {
-            // Instrumental / intro: a quiet title card.
+        if !words.is_empty() {
+            stage = stage.child(div().absolute().left_0().w_full()
+                .top(relative(0.08)).h(relative(0.55)).overflow_hidden()
+                .flex().items_center().child(text_layer()));
+        } else if let Some(e) = self.eng.current_track_entry().filter(|_| intro > 0. && phrases.is_empty()) {
             stage = stage.child(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap(px(6. * scale))
-                    .opacity(0.9)
+                    .opacity(intro)
                     .child(div().font_family(EDIT_SERIF).italic().text_size(px(30. * scale)).text_color(tint).child(SharedString::from(e.artist.to_lowercase())))
                     .child(div().font_family(EDIT_FONT).font_weight(FontWeight::EXTRA_BOLD).text_size(px(64. * scale)).text_color(hsla(0., 0., 1., 1.)).child(SharedString::from(e.title.to_lowercase()))),
             );
+        }
+
+        // A separate band keeps backing vocals clear of wrapped lead lyrics.
+        // Measure the entire phrase once per layout, even its silent words.
+        for phrase in phrases {
+            let timed = timed_words(lines, phrase.line);
+            let mut font = gpui::font(EDIT_SERIF);
+            font.style = FontStyle::Italic;
+            let parts: Vec<_> = timed[phrase.range].iter().map(|(text, start, _, _)| {
+                let text = SharedString::from(text.to_lowercase());
+                let run = gpui::TextRun { len: text.len(), font: font.clone(), color: tint,
+                    background_color: None, underline: None, strikethrough: None };
+                let width = window.text_system().shape_line(text.clone(), px(64.), &[run], None).width;
+                (text, *start, f32::from(width) / 64.)
+            }).collect();
+            let ems = parts.iter().map(|p| p.2 + 0.32).sum::<f32>();
+            let band = 0.30 / lanes.max(1) as f32;
+            let size = (58. * scale).min(height * band * 0.59).min(vw * 0.82 / ems).round().max(14.);
+            let fade = smooth((phrase.finish - pos) / 0.28);
+            let mut row = div().absolute().left_0().w_full().overflow_hidden()
+                .top(relative(0.65 + band * phrase.lane as f32)).h(relative(band))
+                .flex().justify_center().items_center().gap_x(px(size * 0.32));
+            for (text, start, _) in parts {
+                let progress = (pos - start + 0.12) / 0.30;
+                let enter = if letters { 1. } else { smooth(progress) };
+                let lift = if still { 0. } else { (1. - enter) * size * 0.18 };
+                row = row.child(div().relative().flex_shrink_0().top(px(lift))
+                    .opacity(enter * fade).font_family(EDIT_SERIF).italic()
+                    .font_weight(FontWeight::NORMAL).text_size(px(size)).line_height(px(size * 1.25))
+                    .whitespace_nowrap().text_color(tint)
+                    .when_else(letters, |d| d.child(rising_word(window, text.clone(), font.clone(), size, tint, progress)),
+                        |d| d.child(text.clone())));
+            }
+            stage = stage.child(row);
         }
 
         let flash = (!still && self.edit.flash > 0.02).then(|| div().absolute().top_0().left_0().size_full().bg(hsla(0., 0., 1., self.edit.flash * 0.16)));
@@ -397,6 +733,12 @@ impl Player {
             .hover(|s| s.opacity(1.))
             .child(soft_button("edit-exit", Some("chevron-left"), "Exit").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::Home, cx))))
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(hsla(0., 0., 1., 0.7)).child(SharedString::from(title)))
+            .when(!still, |d| d.child(soft_button("letter-rise", None,
+                if letters { "Letter rise · On" } else { "Letter rise · Off" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.edit.letter_rise = !this.edit.letter_rise;
+                    cx.notify();
+                }))))
             .child(icon_button("edit-hud", "eye", 14., hsla(0., 0., 1., 0.7)).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCinemaHud, cx))));
 
         div()
