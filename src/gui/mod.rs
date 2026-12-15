@@ -764,6 +764,14 @@ impl Player {
                 }
             }
             "seek" => self.seek_to(arg.parse().unwrap_or(30.)),
+            // `end:20` seeks to 20 s before the end; `next:` queues a file name.
+            "end" => self.seek_to((self.eng.pb.dur - arg.parse().unwrap_or(20.)).max(0.)),
+            "next" => self.eng.queue.push_back(arg.to_string()),
+            "vibe" => {
+                let i = arg.parse().unwrap_or(0usize).min(crate::dsp::AudioVibe::ALL.len() - 1);
+                self.act(ButtonAction::AudioVibe(crate::dsp::AudioVibe::ALL[i]), cx)
+            }
+            "say" => eprintln!("  {:?} at {:.2}/{:.2}: {}", self.eng.player.current_file, self.eng.smooth_pos, self.eng.pb.dur, self.eng.status),
             "pause" => self.act(ButtonAction::PlayPause, cx),
             "home" => self.open_page(Page::Home, cx),
             "albums" => self.open_page(Page::Albums, cx),
@@ -793,6 +801,7 @@ impl Player {
             "unfull" => self.open_full_player(false, cx),
             "cinema" => self.act(ButtonAction::OpenCinema, cx),
             "settings" => self.act(ButtonAction::Settings, cx),
+            "studio" => self.act(ButtonAction::OpenVisualizer, cx),
             "effects" => self.act(ButtonAction::SettingsTab(crate::SettingsTab::Effects), cx),
             "lyrics" => self.set_panel(Panel::Lyrics, cx),
             "queue" => self.set_panel(Panel::Queue, cx),
@@ -1032,6 +1041,9 @@ impl Player {
         let mut dt = 1. - pos.fract();
         if let Some(b) = self.eng.ab_loop.b.filter(|b| *b > pos) {
             dt = dt.min(b - pos);
+        }
+        if let Some(cue) = self.eng.next_cue() {
+            dt = dt.min((cue - pos).max(0.03));
         }
         if self.full_player || self.eng.show_lyrics_pane {
             let lpos = self.eng.lyric_position();

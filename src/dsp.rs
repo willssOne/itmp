@@ -107,23 +107,29 @@ impl ToneFilter {
         }
     }
 
-    fn filter(self) -> Option<&'static str> {
-        match self {
-            ToneFilter::Clean => None,
+    fn filter(self, dsp: &AudioDsp) -> Option<String> {
+        Some(match self {
+            ToneFilter::Clean => return None,
             ToneFilter::LoFi => {
-                Some("highpass=f=140,lowpass=f=3600,acompressor=threshold=-18dB:ratio=2.8")
+                "highpass=f=140,lowpass=f=3600,acompressor=threshold=-18dB:ratio=2.8".into()
             }
-            ToneFilter::Underwater => Some("lowpass=f=480,aecho=0.85:0.85:55:0.32"),
+            ToneFilter::Underwater => {
+                let mut g = format!("lowpass=f={}:poles=2", dsp.uw_cutoff_hz);
+                if dsp.uw_warmth_db > 0 {
+                    g.push_str(&format!(",equalizer=f=180:t=o:w=1.2:g={}", dsp.uw_warmth_db));
+                }
+                g
+            }
             ToneFilter::ClubBass => {
-                Some("volume=-3.5dB,bass=g=6.5:f=72:w=0.65,acompressor=threshold=-16dB:ratio=2.5")
+                "volume=-3.5dB,bass=g=6.5:f=72:w=0.65,acompressor=threshold=-16dB:ratio=2.5".into()
             }
-            ToneFilter::Radio => Some("highpass=f=420,lowpass=f=2400,acompressor=threshold=-20dB:ratio=4"),
-        }
+            ToneFilter::Radio => "highpass=f=420,lowpass=f=2400,acompressor=threshold=-20dB:ratio=4".into(),
+        })
     }
 }
 
 /// Real-time audio DSP settings persisted in `Library`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioDsp {
     pub reverb: ReverbMode,
@@ -135,9 +141,43 @@ pub struct AudioDsp {
     pub vocal_cut: bool,
     /// Dynamic loudness normalizer to keep quiet & loud songs at a consistent level.
     pub normalize: bool,
+    /// Underwater tone: how muffled it is (low-pass cutoff, Hz) and how much low-end warmth (dB).
+    pub uw_cutoff_hz: u16,
+    pub uw_warmth_db: u8,
+}
+
+/// (min, max, default) of the Underwater controls.
+pub const UW_CUTOFF: (u16, u16, u16) = (150, 3000, 460);
+pub const UW_WARMTH: (u8, u8, u8) = (0, 9, 3);
+
+impl Default for AudioDsp {
+    fn default() -> Self {
+        Self {
+            reverb: ReverbMode::default(),
+            spatial_8d: false,
+            stereo: StereoMode::default(),
+            tone: ToneFilter::default(),
+            vocal_cut: false,
+            normalize: false,
+            uw_cutoff_hz: UW_CUTOFF.2,
+            uw_warmth_db: UW_WARMTH.2,
+        }
+    }
 }
 
 impl AudioDsp {
+    /// One step of the Underwater cutoff (about 20 %, so each step sounds even).
+    pub fn step_uw_cutoff(&mut self, dir: i8) {
+        let c = self.uw_cutoff_hz.clamp(UW_CUTOFF.0, UW_CUTOFF.1) as f64;
+        let n = if dir > 0 { c * 1.2 } else { c / 1.2 };
+        self.uw_cutoff_hz = ((n / 10.0).round() as u16 * 10).clamp(UW_CUTOFF.0, UW_CUTOFF.1);
+    }
+
+    pub fn step_uw_warmth(&mut self, dir: i8) {
+        let v = self.uw_warmth_db as i16 + dir as i16;
+        self.uw_warmth_db = v.clamp(UW_WARMTH.0 as i16, UW_WARMTH.1 as i16) as u8;
+    }
+
     pub fn is_active(&self) -> bool {
         self.reverb != ReverbMode::Off
             || self.spatial_8d
@@ -191,26 +231,26 @@ impl AudioDsp {
         if !self.is_active() {
             return None;
         }
-        let mut parts: Vec<&'static str> = Vec::with_capacity(6);
+        let mut parts: Vec<String> = Vec::with_capacity(6);
         if self.vocal_cut && !surround_51 {
-            parts.push("stereotools=mlev=0.05");
+            parts.push("stereotools=mlev=0.05".into());
         }
-        if let Some(f) = self.tone.filter() {
+        if let Some(f) = self.tone.filter(self) {
             parts.push(f);
         }
         if !surround_51 {
             if let Some(f) = self.stereo.filter() {
-                parts.push(f);
+                parts.push(f.into());
             }
         }
         if let Some(f) = self.reverb.filter() {
-            parts.push(f);
+            parts.push(f.into());
         }
         if self.spatial_8d && !surround_51 {
-            parts.push("apulsator=mode=sine:hz=0.14:amount=0.85");
+            parts.push("apulsator=mode=sine:hz=0.14:amount=0.85".into());
         }
         if self.normalize {
-            parts.push("dynaudnorm=f=150:g=15:p=0.92");
+            parts.push("dynaudnorm=f=150:g=15:p=0.92".into());
         }
         if parts.is_empty() {
             None
@@ -273,6 +313,7 @@ impl AudioVibe {
 
     pub fn apply(self, dsp: &mut AudioDsp, tune: &mut Tune, eq: &mut Equalizer) {
         let keep_norm = dsp.normalize;
+        let keep_uw = (dsp.uw_cutoff_hz, dsp.uw_warmth_db);
         match self {
             AudioVibe::Clean => {
                 dsp.reset();
@@ -369,6 +410,7 @@ impl AudioVibe {
                 eq.reset();
             }
         }
+        (dsp.uw_cutoff_hz, dsp.uw_warmth_db) = keep_uw;
     }
 }
 
@@ -398,5 +440,18 @@ mod tests {
         AudioVibe::Clean.apply(&mut dsp, &mut tune, &mut eq);
         assert!(!dsp.is_active());
         assert!((tune.speed - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn underwater_controls_shape_the_filter() {
+        let mut dsp = AudioDsp { tone: ToneFilter::Underwater, ..AudioDsp::default() };
+        assert_eq!(dsp.filter_graph().unwrap(), "lowpass=f=460:poles=2,equalizer=f=180:t=o:w=1.2:g=3");
+        dsp.step_uw_cutoff(-1);
+        dsp.uw_warmth_db = 0;
+        assert_eq!(dsp.filter_graph().unwrap(), "lowpass=f=380:poles=2");
+        for _ in 0..40 {
+            dsp.step_uw_cutoff(1);
+        }
+        assert_eq!(dsp.uw_cutoff_hz, UW_CUTOFF.1);
     }
 }

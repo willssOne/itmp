@@ -92,6 +92,21 @@ pub struct Library {
     /// Optional AI spatial 5.1 surround (Dolby Digital AC-3) encoder & playback.
     #[serde(default)]
     pub surround_51: bool,
+    /// Crossfade length in seconds (0 = off); `None` means the default.
+    #[serde(default)]
+    pub crossfade_secs: Option<u8>,
+    /// Plain fade of the set length instead of the song-DNA smart mix.
+    #[serde(default)]
+    pub crossfade_smart_off: bool,
+    /// Don't sync tempos / swap bass during smart mixes.
+    #[serde(default)]
+    pub crossfade_beatmatch_off: bool,
+    /// How long the equalizer glides to new settings, in ms (0 = instant); `None` = default.
+    #[serde(default)]
+    pub eq_fade_ms: Option<u16>,
+    /// How long an Audio FX / vibe change takes to fade in, in ms (0 = instant); `None` = default.
+    #[serde(default)]
+    pub fx_fade_ms: Option<u16>,
     /// Desktop app preferences.
     #[serde(default)]
     pub ui: UiPrefs,
@@ -415,6 +430,7 @@ pub fn remove_track_files(dir: &Path, filename: &str) {
         let _ = fs::remove_file(dir.join(format!("{stem}.lrc")));
         let _ = fs::remove_file(dir.join(format!("{stem}.words.json")));
         let _ = fs::remove_file(dir.join(format!("{stem}.51.ac3")));
+        let _ = fs::remove_file(dir.join(format!("{stem}.dna.json")));
         for ext in ["jpg", "jpeg", "png", "webp"] {
             let _ = fs::remove_file(dir.join(format!("{stem}.{ext}")));
         }

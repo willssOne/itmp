@@ -415,6 +415,27 @@ impl Player {
             .child(tile("dsp-voc", "mic", "Vocal Cut", onoff(d.vocal_cut), d.vocal_cut).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleVocalCut, cx))))
             .child(tile("dsp-norm", "gauge", "Normalize", onoff(d.normalize), d.normalize).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleNormalize, cx))));
 
+        // The Underwater tone has two controls of its own.
+        let knob = |id: &'static str, name: &'static str, value: String, act: fn(i8) -> ButtonAction, cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(div().text_size(px(12.)).text_color(text2()).child(name))
+                .child(icon_button((id, 0usize), "minus", 11., text()).on_click(cx.listener(move |this, _, _, cx| this.act(act(-1), cx))))
+                .child(div().w(px(58.)).text_center().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(value)))
+                .child(icon_button((id, 1usize), "plus", 11., text()).on_click(cx.listener(move |this, _, _, cx| this.act(act(1), cx))))
+        };
+        let underwater = (d.tone == ToneFilter::Underwater).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(20.))
+                .child(div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text2()).child("Underwater"))
+                .child(knob("uw-cut", "Cutoff", format!("{} Hz", d.uw_cutoff_hz), ButtonAction::UwCutoff, cx))
+                .child(knob("uw-warm", "Warmth", format!("+{} dB", d.uw_warmth_db), ButtonAction::UwWarmth, cx))
+        });
+
         let mut vibes = div().flex().flex_wrap().gap(px(6.));
         for (i, v) in AudioVibe::ALL.into_iter().enumerate() {
             vibes = vibes.child(chip(("vibe", i), v.label(), false).on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::AudioVibe(v), cx))));
@@ -443,5 +464,6 @@ impl Player {
             .child(div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text2()).child("One-click vibes"))
             .child(vibes)
             .child(tiles)
+            .children(underwater)
     }
 }

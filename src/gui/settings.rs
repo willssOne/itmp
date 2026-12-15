@@ -131,6 +131,8 @@ impl Player {
                 .child(div().id("s51-sw").cursor_pointer().child(switch(lib.surround_51)).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleSurround51, cx)))),
             );
 
+        let transitions = crate::xfade::SUPPORTED.then(|| self.settings_transitions(cx));
+
         // Scrobbling
         let sc = &self.eng.scrobble;
         let mut scrob = group_card();
@@ -185,9 +187,59 @@ impl Player {
             .flex_col()
             .child(section("Storage", storage))
             .child(section("Lyrics & Audio", audio))
+            .children(transitions.map(|t| section("Transitions", t)))
             .child(section("Library", self.settings_library(cx)))
             .child(section("Scrobbling", scrob))
             .child(section("Spotify", self.settings_spotify(cx)))
+    }
+
+    /// Crossfade, and how gently EQ and effect changes come in.
+    fn settings_transitions(&mut self, cx: &mut Context<Self>) -> Div {
+        use crate::xfade::fade_label;
+        let (secs, smart) = (self.eng.crossfade_secs(), self.eng.crossfade_smart());
+        let stepper = |id: &'static str, value: String, act: fn(i8) -> ButtonAction, cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .items_center()
+                .child(icon_button((id, 0usize), "minus", 12., text()).on_click(cx.listener(move |this, _, _, cx| this.act(act(-1), cx))))
+                .child(div().w(px(76.)).text_center().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(value)))
+                .child(icon_button((id, 1usize), "plus", 12., text()).on_click(cx.listener(move |this, _, _, cx| this.act(act(1), cx))))
+        };
+        group_card()
+            .child(
+                group_row("Crossfade", Some("How long one song fades into the next (up to 12 s)".into()))
+                    .child(stepper("xf", self.eng.crossfade_label(), ButtonAction::CrossfadeStep, cx)),
+            )
+            .when(secs > 0, |d| {
+                d.child(
+                    row_switch(
+                        "xf-smart",
+                        "Smart mix",
+                        Some("Follows each song's tempo, key, intro and outro; clashing songs get a shorter fade".into()),
+                        smart,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCrossfadeSmart, cx))),
+                )
+            })
+            .when(secs > 0 && smart, |d| {
+                d.child(
+                    row_switch(
+                        "xf-beat",
+                        "Beatmatch",
+                        Some("Syncs the two songs' tempos and swaps the bass, like a DJ".into()),
+                        self.eng.crossfade_beatmatch(),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCrossfadeBeatmatch, cx))),
+                )
+            })
+            .child(
+                group_row("Equalizer changes", Some("How long the equalizer glides to new settings".into()))
+                    .child(stepper("eq-fade", fade_label(self.eng.eq_fade_ms()), ButtonAction::EqFadeStep, cx)),
+            )
+            .child(
+                group_row("Effect changes", Some("How long effects, vibes and speed changes blend in".into()))
+                    .child(stepper("fx-fade", fade_label(self.eng.fx_fade_ms()), ButtonAction::FxFadeStep, cx)),
+            )
     }
 
     fn settings_library(&mut self, cx: &mut Context<Self>) -> Div {

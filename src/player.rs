@@ -225,6 +225,21 @@ pub struct PlaybackState {
     pub idle: bool,
 }
 
+/// When and how the next song fades in over the current one (see `dna::plan`).
+#[derive(Debug, Clone)]
+pub struct CrossfadeJob {
+    /// Position in the playing song where the next one starts.
+    pub fire_at: f64,
+    /// Length of the overlap in song seconds.
+    pub overlap: f64,
+    /// Where in the next song to start.
+    pub b_start: f64,
+    /// Beatmatch: (playing BPM, next BPM), both stretched onto one gliding tempo.
+    pub tempo: Option<(f64, f64)>,
+    /// Hand the bass over halfway instead of fading it.
+    pub bass_swap: bool,
+}
+
 pub struct MpvPlayer {
     sock_path: PathBuf,
     child: Option<Child>,
@@ -248,6 +263,9 @@ pub struct MpvPlayer {
     /// Time ranges covered by the censor filter, and how they should sound.
     censored: Vec<(f64, f64)>,
     style: Style,
+    /// The next song is being set up as a crossfade: its censor ranges travel with it, and
+    /// the playing song keeps its own.
+    hold_censor: bool,
     /// Latest playback snapshot updated asynchronously off the render thread.
     cached_pb: Arc<Mutex<Option<(PlaybackState, Instant)>>>,
     poller_running: Arc<AtomicBool>,
@@ -285,6 +303,7 @@ impl MpvPlayer {
             dsp: AudioDsp::default(),
             censored: Vec::new(),
             style: Style::default(),
+            hold_censor: false,
             cached_pb: Arc::new(Mutex::new(None)),
             poller_running: Arc::new(AtomicBool::new(false)),
             poll_kick: Arc::new((Mutex::new(false), Condvar::new())),
@@ -552,7 +571,53 @@ impl MpvPlayer {
         None
     }
 
+    /// True when the playing song and `next` can be mixed (both in the native engine, with
+    /// the same speaker layout).
+    pub fn can_crossfade(&self, next: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let surround = next.extension().is_some_and(|e| e.eq_ignore_ascii_case("ac3"));
+            self.use_native
+                && self.native.is_active()
+                && surround == self.playing_surround
+                && crate::native_audio::supports_path(next)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = next;
+            false
+        }
+    }
+
+    /// From here to `crossfade_to` / `play_file`, censor changes are for the next song only.
+    pub fn begin_crossfade(&mut self) {
+        self.hold_censor = true;
+    }
+
+    /// Cues a song to fade in over the playing one; it counts as the playing song right away.
+    pub fn crossfade_to(&mut self, full_path: &Path, filename: &str, job: &CrossfadeJob) -> Result<(), String> {
+        self.hold_censor = false;
+        #[cfg(target_os = "linux")]
+        if self.can_crossfade(full_path) {
+            self.native.crossfade(full_path, job, self.censored.clone(), self.style)?;
+            self.current_path = Some(full_path.to_path_buf());
+            self.current_file = Some(filename.to_string());
+            return Ok(());
+        }
+        let _ = (full_path, filename, job);
+        Err("crossfade needs the native audio engine".into())
+    }
+
+    /// How long EQ and effect changes take to fade in (ms, 0 = at once). mpv applies them at once.
+    pub fn set_fades(&mut self, eq_ms: u32, fx_ms: u32) {
+        #[cfg(target_os = "linux")]
+        self.native.set_fades(eq_ms, fx_ms);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (eq_ms, fx_ms);
+    }
+
     pub fn play_file(&mut self, full_path: &Path, filename: &str) -> Result<(), String> {
+        self.hold_censor = false;
         let is_ac3 = full_path
             .extension()
             .and_then(|e| e.to_str())
@@ -703,6 +768,9 @@ impl MpvPlayer {
         }
         self.censored = ranges;
         self.style = style;
+        if self.hold_censor {
+            return true;
+        }
         #[cfg(target_os = "linux")]
         if self.use_native {
             self.native.set_censored(self.censored.clone(), self.style);

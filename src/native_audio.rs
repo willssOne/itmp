@@ -12,11 +12,17 @@
 
 #![cfg(target_os = "linux")]
 
+mod fx;
+mod mix;
+
+use fx::{smooth, CensorFx, DspChain};
+use mix::{Deck, Mixer, PendingFade};
+
 use crate::{
     censor::Style as CensorStyle,
     dsp::{AudioDsp, ReverbMode, StereoMode, ToneFilter},
     eq::{Equalizer, BANDS as EQ_BANDS, FREQS as EQ_FREQS},
-    player::PlaybackState,
+    player::{CrossfadeJob, PlaybackState},
     tempo::Tune,
     visualizer::{fft_in_place, SPECTRUM_BANDS},
 };
@@ -3603,6 +3609,7 @@ impl MultiBiquad {
 }
 
 /// Multi-tap feed-forward echo delay line matching FFmpeg's `aecho` presets.
+#[derive(Clone)]
 struct EchoLine {
     buf_l: Vec<f32>,
     buf_r: Vec<f32>,
@@ -3662,6 +3669,7 @@ impl EchoLine {
 }
 
 /// Smooth soft-knee compressor matching `acompressor`.
+#[derive(Clone)]
 struct Compressor {
     threshold_db: f32,
     ratio: f32,
@@ -3703,6 +3711,7 @@ impl Compressor {
 }
 
 /// Smooth adaptive loudness normalizer matching `dynaudnorm`.
+#[derive(Clone)]
 struct LoudnessNorm {
     rms_sq: f32,
     gain: f32,
@@ -3791,6 +3800,10 @@ impl CubicResampler {
     fn process(&mut self, ratio: f64, max_out_frames: usize, out: &mut Vec<f32>) -> (usize, f64) {
         let ch = self.channels;
         let avail = self.available_frames();
+        if (ratio - 1.0).abs() < 1e-6 {
+            // Back at 1.0x after a speed change: drop the sub-sample remainder.
+            self.pos = self.pos.round();
+        }
         // Fast path: native 48 kHz @ 1.0x speed (all WebM Opus + all 5.1 AC-3) -> zero interpolation!
         if (ratio - 1.0).abs() < 1e-6 && (self.pos - self.pos.round()).abs() < 1e-6 {
             let start = self.pos.round() as usize;
@@ -3853,480 +3866,6 @@ fn hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
     let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
     let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
     ((c3 * t + c2) * t + c1) * t + c0
-}
-
-struct DspChain {
-    eq: Equalizer,
-    eq_preamp: f32,
-    eq_bands: [MultiBiquad; EQ_BANDS],
-    dsp: AudioDsp,
-    tone_f1: MultiBiquad,
-    tone_f2: MultiBiquad,
-    tone_gain: f32,
-    tone_comp: Option<Compressor>,
-    tone_echo: Option<EchoLine>,
-    reverb_echo: Option<EchoLine>,
-    pan_phase: f64,
-    norm: LoudnessNorm,
-    // Censor
-    censored: Vec<(f64, f64)>,
-    censor_style: CensorStyle,
-    censor_lp1: MultiBiquad,
-    censor_lp2: MultiBiquad,
-    censor_side_eq: Biquad,
-    // Volume
-    vol_gain: f32,
-}
-
-impl DspChain {
-    fn new() -> Self {
-        let mut me = Self {
-            eq: Equalizer::default(),
-            eq_preamp: 1.0,
-            eq_bands: [MultiBiquad::default(); EQ_BANDS],
-            dsp: AudioDsp::default(),
-            tone_f1: MultiBiquad::default(),
-            tone_f2: MultiBiquad::default(),
-            tone_gain: 1.0,
-            tone_comp: None,
-            tone_echo: None,
-            reverb_echo: None,
-            pan_phase: 0.0,
-            norm: LoudnessNorm::default(),
-            censored: Vec::new(),
-            censor_style: CensorStyle::default(),
-            censor_lp1: MultiBiquad::default(),
-            censor_lp2: MultiBiquad::default(),
-            censor_side_eq: Biquad::bypass(),
-            vol_gain: vol_to_gain(65),
-        };
-        let q = std::f64::consts::FRAC_1_SQRT_2;
-        me.censor_lp1.set_lowpass(550.0, OUT_RATE_F64, q);
-        me.censor_lp1.active = true;
-        me.censor_lp2.set_lowpass(550.0, OUT_RATE_F64, q);
-        me.censor_lp2.active = true;
-        me.censor_side_eq.set_peaking(1300.0, OUT_RATE_F64, 2.6, -12.0);
-        me
-    }
-
-    fn set_volume(&mut self, vol: i32) {
-        self.vol_gain = vol_to_gain(vol);
-    }
-
-    fn set_eq(&mut self, eq: Equalizer) {
-        self.eq = eq;
-        if !eq.is_active() {
-            self.eq_preamp = 1.0;
-            for b in &mut self.eq_bands {
-                b.active = false;
-            }
-            return;
-        }
-        let max_boost = eq.gains.iter().copied().fold(0.0f64, f64::max);
-        self.eq_preamp = if max_boost > 0.5 {
-            let db = -(max_boost * 0.65).min(9.0);
-            10.0f64.powf(db / 20.0) as f32
-        } else {
-            1.0
-        };
-        for i in 0..EQ_BANDS {
-            let g = eq.gains[i];
-            let active = g.abs() >= 0.05;
-            self.eq_bands[i].active = active;
-            if active {
-                self.eq_bands[i].set_peaking(EQ_FREQS[i] as f64, OUT_RATE_F64, 1.0, g);
-            }
-        }
-    }
-
-    fn set_dsp(&mut self, dsp: AudioDsp) {
-        let tone_changed = dsp.tone != self.dsp.tone;
-        let rev_changed = dsp.reverb != self.dsp.reverb;
-        self.dsp = dsp;
-
-        if tone_changed {
-            let q = std::f64::consts::FRAC_1_SQRT_2;
-            self.tone_f1 = MultiBiquad::default();
-            self.tone_f2 = MultiBiquad::default();
-            self.tone_gain = 1.0;
-            self.tone_comp = None;
-            self.tone_echo = None;
-            match dsp.tone {
-                ToneFilter::Clean => {}
-                ToneFilter::LoFi => {
-                    self.tone_f1.set_highpass(140.0, OUT_RATE_F64, q);
-                    self.tone_f1.active = true;
-                    self.tone_f2.set_lowpass(3600.0, OUT_RATE_F64, q);
-                    self.tone_f2.active = true;
-                    self.tone_comp = Some(Compressor::new(-18.0, 2.8));
-                }
-                ToneFilter::Underwater => {
-                    self.tone_f1.set_lowpass(480.0, OUT_RATE_F64, q);
-                    self.tone_f1.active = true;
-                    self.tone_echo = Some(EchoLine::new(0.85, 0.85, &[(55, 0.32)]));
-                }
-                ToneFilter::ClubBass => {
-                    self.tone_gain = 10.0f32.powf(-3.5 / 20.0);
-                    self.tone_f1.set_low_shelf(72.0, OUT_RATE_F64, 6.5, 0.65);
-                    self.tone_f1.active = true;
-                    self.tone_comp = Some(Compressor::new(-16.0, 2.5));
-                }
-                ToneFilter::Radio => {
-                    self.tone_f1.set_highpass(420.0, OUT_RATE_F64, q);
-                    self.tone_f1.active = true;
-                    self.tone_f2.set_lowpass(2400.0, OUT_RATE_F64, q);
-                    self.tone_f2.active = true;
-                    self.tone_comp = Some(Compressor::new(-20.0, 4.0));
-                }
-            }
-        }
-        if rev_changed {
-            self.reverb_echo = match dsp.reverb {
-                ReverbMode::Off => None,
-                ReverbMode::Room => Some(EchoLine::new(0.85, 0.86, &[(45, 0.30), (75, 0.20)])),
-                ReverbMode::Hall => {
-                    Some(EchoLine::new(0.82, 0.88, &[(85, 0.40), (145, 0.28), (210, 0.18)]))
-                }
-                ReverbMode::Cathedral => {
-                    Some(EchoLine::new(0.80, 0.90, &[(120, 0.46), (220, 0.34), (360, 0.24)]))
-                }
-            };
-        }
-    }
-
-    fn set_censored(&mut self, ranges: Vec<(f64, f64)>, style: CensorStyle) {
-        self.censored = ranges;
-        self.censor_style = style;
-    }
-
-    fn reset_state(&mut self) {
-        for b in &mut self.eq_bands {
-            b.reset();
-        }
-        self.tone_f1.reset();
-        self.tone_f2.reset();
-        if let Some(c) = &mut self.tone_comp {
-            c.reset();
-        }
-        if let Some(e) = &mut self.tone_echo {
-            e.reset();
-        }
-        if let Some(e) = &mut self.reverb_echo {
-            e.reset();
-        }
-        self.norm.reset();
-        self.censor_lp1.reset();
-        self.censor_lp2.reset();
-        self.censor_side_eq.reset();
-    }
-
-    #[inline]
-    fn censor_amount(&self, t: f64) -> f32 {
-        if self.censored.is_empty() {
-            return 0.0;
-        }
-        const FADE_IN: f64 = 0.10;
-        const FADE_OUT: f64 = 0.12;
-        let idx = self.censored.partition_point(|&(_, end)| end + FADE_OUT < t);
-        let mut amt = 0.0f64;
-        for &(a, b) in self.censored.get(idx..).unwrap_or(&[]) {
-            if a - FADE_IN > t {
-                break;
-            }
-            let r = ((t - (a - FADE_IN)) / FADE_IN).min(((b + FADE_OUT) - t) / FADE_OUT).clamp(0.0, 1.0);
-            if r > amt {
-                amt = r;
-            }
-        }
-        amt as f32
-    }
-
-    #[cfg(test)]
-    fn process_block(&mut self, stereo: &mut [f32], block_start_sec: f64, speed: f64) {
-        self.process_block_ch(stereo, 2, block_start_sec, speed);
-    }
-
-    fn process_block_ch(&mut self, buf: &mut [f32], ch: usize, block_start_sec: f64, speed: f64) {
-        let eq_on = self.eq.is_active();
-        let dsp_on = self.dsp.is_active();
-        let censor_on = !self.censored.is_empty();
-        let dt = speed / OUT_RATE_F64;
-        let vol = self.vol_gain;
-
-        // Fast path: no EQ, no DSP, no Censor -> pure volume + soft clip for BOTH 2ch & 6ch!
-        if !eq_on && !dsp_on && !censor_on {
-            for s in buf.iter_mut() {
-                *s = soft_clip(*s * vol);
-            }
-            return;
-        }
-
-        if ch == 6 {
-            self.process_block_6ch(buf, block_start_sec, dt, eq_on, dsp_on, censor_on, vol);
-            return;
-        }
-
-        let frames = buf.len() / 2;
-        for f in 0..frames {
-            let mut l = buf[f * 2];
-            let mut r = buf[f * 2 + 1];
-
-            // 1. Timed censor filter
-            if censor_on {
-                let t = block_start_sec + f as f64 * dt;
-                let amt = self.censor_amount(t);
-                if amt > 1e-4 {
-                    let (wl, wr) = match self.censor_style {
-                        CensorStyle::VocalDip => {
-                            let mid = 0.5 * (l + r);
-                            let side = 0.5 * (l - r);
-                            let mid_f = self.censor_lp2.ch[0].process(self.censor_lp1.ch[0].process(mid));
-                            let side_f = self.censor_side_eq.process(side);
-                            (mid_f + side_f, mid_f - side_f)
-                        }
-                        CensorStyle::Underwater => (
-                            self.censor_lp2.ch[0].process(self.censor_lp1.ch[0].process(l)),
-                            self.censor_lp2.ch[1].process(self.censor_lp1.ch[1].process(r)),
-                        ),
-                    };
-                    l = l * (1.0 - amt) + wl * amt;
-                    r = r * (1.0 - amt) + wr * amt;
-                }
-            }
-
-            // 2. 10-band graphic EQ
-            if eq_on {
-                l *= self.eq_preamp;
-                r *= self.eq_preamp;
-                for band in &mut self.eq_bands {
-                    if band.active {
-                        (l, r) = band.process_stereo(l, r);
-                    }
-                }
-            }
-
-            // 3. DSP effects rack (matches AudioDsp::filter_graph_for_channels order)
-            if dsp_on {
-                if self.dsp.vocal_cut {
-                    let mid = 0.5 * (l + r) * 0.05;
-                    let side = 0.5 * (l - r);
-                    l = mid + side;
-                    r = mid - side;
-                }
-                if self.dsp.tone != ToneFilter::Clean {
-                    l *= self.tone_gain;
-                    r *= self.tone_gain;
-                    (l, r) = self.tone_f1.process_stereo(l, r);
-                    (l, r) = self.tone_f2.process_stereo(l, r);
-                    if let Some(c) = &mut self.tone_comp {
-                        (l, r) = c.process(l, r);
-                    }
-                    if let Some(e) = &mut self.tone_echo {
-                        (l, r) = e.process(l, r);
-                    }
-                }
-                match self.dsp.stereo {
-                    StereoMode::Normal => {}
-                    StereoMode::Wide => {
-                        let m = 0.5 * (l + r);
-                        let s = 0.5 * (l - r) * 1.65;
-                        l = m + s;
-                        r = m - s;
-                    }
-                    StereoMode::Mono => {
-                        let m = 0.5 * (l + r);
-                        l = m;
-                        r = m;
-                    }
-                }
-                if let Some(rev) = &mut self.reverb_echo {
-                    (l, r) = rev.process(l, r);
-                }
-                if self.dsp.spatial_8d {
-                    // 0.14 Hz sine auto-pan (amount = 0.85)
-                    let s = self.pan_phase.sin() as f32;
-                    self.pan_phase += 2.0 * std::f64::consts::PI * 0.14 / OUT_RATE_F64;
-                    if self.pan_phase > 2.0 * std::f64::consts::PI {
-                        self.pan_phase -= 2.0 * std::f64::consts::PI;
-                    }
-                    let gl = (1.0 - 0.85 * (0.5 + 0.5 * s)).max(0.12);
-                    let gr = (1.0 - 0.85 * (0.5 - 0.5 * s)).max(0.12);
-                    l *= gl;
-                    r *= gr;
-                }
-                if self.dsp.normalize {
-                    (l, r) = self.norm.process(l, r);
-                }
-            }
-
-            buf[f * 2] = soft_clip(l * vol);
-            buf[f * 2 + 1] = soft_clip(r * vol);
-        }
-    }
-
-    /// Full discrete 5.1 `[FL, FR, FC, LFE, BL, BR]` DSP processing chain.
-    #[allow(clippy::too_many_arguments)]
-    fn process_block_6ch(
-        &mut self,
-        buf: &mut [f32],
-        block_start_sec: f64,
-        dt: f64,
-        eq_on: bool,
-        dsp_on: bool,
-        censor_on: bool,
-        vol: f32,
-    ) {
-        let frames = buf.len() / 6;
-        for f in 0..frames {
-            let base = f * 6;
-            let mut s = [
-                buf[base],
-                buf[base + 1],
-                buf[base + 2],
-                buf[base + 3],
-                buf[base + 4],
-                buf[base + 5],
-            ];
-
-            // 1. Timed censor filter (FC carries discrete vocals in 5.1!)
-            if censor_on {
-                let t = block_start_sec + f as f64 * dt;
-                let amt = self.censor_amount(t);
-                if amt > 1e-4 {
-                    match self.censor_style {
-                        CensorStyle::VocalDip => {
-                            let fc_lp = self.censor_lp2.ch[2].process(self.censor_lp1.ch[2].process(s[2]));
-                            let mid = 0.5 * (s[0] + s[1]);
-                            let side = 0.5 * (s[0] - s[1]);
-                            let mid_f = self.censor_lp2.ch[0].process(self.censor_lp1.ch[0].process(mid));
-                            let side_f = self.censor_side_eq.process(side);
-                            s[0] = s[0] * (1.0 - amt) + (mid_f + side_f) * amt;
-                            s[1] = s[1] * (1.0 - amt) + (mid_f - side_f) * amt;
-                            s[2] = s[2] * (1.0 - amt) + fc_lp * amt;
-                        }
-                        CensorStyle::Underwater => {
-                            let mut w = s;
-                            self.censor_lp1.process_6ch(&mut w);
-                            self.censor_lp2.process_6ch(&mut w);
-                            for c in 0..6 {
-                                if c != 3 {
-                                    s[c] = s[c] * (1.0 - amt) + w[c] * amt;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. 10-band graphic EQ across all 6 channels
-            if eq_on {
-                for x in &mut s {
-                    *x *= self.eq_preamp;
-                }
-                for band in &mut self.eq_bands {
-                    if band.active {
-                        band.process_6ch(&mut s);
-                    }
-                }
-            }
-
-            // 3. DSP effects rack in discrete 5.1
-            if dsp_on {
-                if self.dsp.vocal_cut {
-                    s[2] *= 0.05; // Center channel holds isolated lead vocals in 5.1!
-                    let mid = 0.5 * (s[0] + s[1]) * 0.25;
-                    let side = 0.5 * (s[0] - s[1]);
-                    s[0] = mid + side;
-                    s[1] = mid - side;
-                }
-                if self.dsp.tone != ToneFilter::Clean {
-                    for x in &mut s {
-                        *x *= self.tone_gain;
-                    }
-                    self.tone_f1.process_6ch(&mut s);
-                    self.tone_f2.process_6ch(&mut s);
-                    if let Some(c) = &mut self.tone_comp {
-                        let (fl, fr) = c.process(s[0], s[1]);
-                        let g = if s[0].abs().max(s[1].abs()) > 1e-5 {
-                            (fl.abs().max(fr.abs()) / s[0].abs().max(s[1].abs())).clamp(0.1, 1.0)
-                        } else {
-                            1.0
-                        };
-                        s[0] = fl;
-                        s[1] = fr;
-                        s[2] *= g;
-                        s[4] *= g;
-                        s[5] *= g;
-                    }
-                    if let Some(e) = &mut self.tone_echo {
-                        let (fl, fr) = e.process(s[0], s[1]);
-                        s[0] = fl;
-                        s[1] = fr;
-                    }
-                }
-                match self.dsp.stereo {
-                    StereoMode::Normal => {}
-                    StereoMode::Wide => {
-                        let m = 0.5 * (s[0] + s[1]);
-                        let side = 0.5 * (s[0] - s[1]) * 1.45;
-                        s[0] = m + side;
-                        s[1] = m - side;
-                        s[4] *= 1.25;
-                        s[5] *= 1.25;
-                    }
-                    StereoMode::Mono => {
-                        let m = 0.4 * (s[0] + s[1]) + 0.4 * s[2] + 0.1 * (s[4] + s[5]);
-                        s[0] = m;
-                        s[1] = m;
-                        s[2] = m;
-                        s[4] = m * 0.5;
-                        s[5] = m * 0.5;
-                    }
-                }
-                if let Some(rev) = &mut self.reverb_echo {
-                    let (rl, rr) = rev.process(s[0] + 0.5 * s[2], s[1] + 0.5 * s[2]);
-                    s[0] = 0.7 * s[0] + 0.3 * rl;
-                    s[1] = 0.7 * s[1] + 0.3 * rr;
-                    // Feed diffused reverb energy into rear surrounds for lush 5.1 hall ambience!
-                    s[4] = 0.75 * s[4] + 0.35 * rl;
-                    s[5] = 0.75 * s[5] + 0.35 * rr;
-                }
-                if self.dsp.spatial_8d {
-                    // 360-degree 5.1 surround orbit across FL -> FR -> BR -> BL!
-                    let (sin_p, cos_p) = self.pan_phase.sin_cos();
-                    self.pan_phase += 2.0 * std::f64::consts::PI * 0.14 / OUT_RATE_F64;
-                    if self.pan_phase > 2.0 * std::f64::consts::PI {
-                        self.pan_phase -= 2.0 * std::f64::consts::PI;
-                    }
-                    let sx = sin_p as f32;
-                    let cy = cos_p as f32;
-                    let g_l = (0.55 - 0.45 * sx).max(0.12);
-                    let g_r = (0.55 + 0.45 * sx).max(0.12);
-                    let g_f = (0.60 + 0.40 * cy).max(0.18);
-                    let g_b = (0.60 - 0.40 * cy).max(0.18);
-                    s[0] *= g_l * g_f;
-                    s[1] *= g_r * g_f;
-                    s[2] *= g_f;
-                    s[4] *= g_l * g_b;
-                    s[5] *= g_r * g_b;
-                }
-                if self.dsp.normalize {
-                    let (fl, fr) = self.norm.process(s[0], s[1]);
-                    let g = self.norm.gain;
-                    s[0] = fl;
-                    s[1] = fr;
-                    s[2] *= g;
-                    s[3] *= g;
-                    s[4] *= g;
-                    s[5] *= g;
-                }
-            }
-
-            for c in 0..6 {
-                buf[base + c] = soft_clip(s[c] * vol);
-            }
-        }
-    }
 }
 
 #[inline(always)]
@@ -4480,10 +4019,11 @@ impl LiveFft {
 
 enum AudioCmd {
     Load {
-        decoder: Box<dyn AudioDecoder>,
-        start_pos: f64,
+        deck: Box<Deck>,
         paused: bool,
     },
+    /// Cue the next song to fade in over the one playing.
+    Crossfade(Box<PendingFade>),
     SetPause(bool),
     TogglePause,
     SeekAbs(f64),
@@ -4492,6 +4032,8 @@ enum AudioCmd {
     SetVolume(i32),
     SetEq(Equalizer),
     SetDsp(AudioDsp),
+    /// How long EQ and effect changes take, in ms.
+    SetFades(u32, u32),
     SetTune(Tune),
     SetCensored(Vec<(f64, f64)>, CensorStyle),
     Stop,
@@ -4510,6 +4052,64 @@ pub struct NativeAudio {
     worker: Option<JoinHandle<()>>,
     tune_speed: f64,
     volume: i32,
+    fades: (u32, u32),
+}
+
+/// A decoder that starts on an exact sample, not just on the packet holding it.
+struct CuedDecoder {
+    inner: Box<dyn AudioDecoder>,
+    /// Decoded past the cue already; given out first.
+    head: Vec<f32>,
+    pos: f64,
+}
+
+impl CuedDecoder {
+    fn open(mut inner: Box<dyn AudioDecoder>, at: f64) -> Result<Box<dyn AudioDecoder>, String> {
+        // A little early, so the codec has settled when the cue comes.
+        inner.seek((at - 0.1).max(0.0))?;
+        let (ch, sr) = (inner.channels(), inner.sample_rate().max(1) as f64);
+        let mut skip = ((at - inner.position_sec()) * sr).round().max(0.0) as usize * ch;
+        let mut head = Vec::new();
+        while inner.decode_frames(&mut head)? {
+            if head.len() > skip {
+                break;
+            }
+            skip -= head.len();
+            head.clear();
+        }
+        head.drain(..skip.min(head.len()));
+        Ok(Box::new(Self { inner, head, pos: at }))
+    }
+}
+
+impl AudioDecoder for CuedDecoder {
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+    fn channels(&self) -> usize {
+        self.inner.channels()
+    }
+    fn duration_sec(&self) -> f64 {
+        self.inner.duration_sec()
+    }
+    fn position_sec(&self) -> f64 {
+        if self.head.is_empty() { self.inner.position_sec() } else { self.pos }
+    }
+    fn decode_stereo(&mut self, out: &mut Vec<f32>) -> Result<bool, String> {
+        self.inner.decode_stereo(out)
+    }
+    fn decode_frames(&mut self, out: &mut Vec<f32>) -> Result<bool, String> {
+        if self.head.is_empty() {
+            return self.inner.decode_frames(out);
+        }
+        out.append(&mut self.head);
+        self.head = Vec::new();
+        Ok(true)
+    }
+    fn seek(&mut self, t: f64) -> Result<(), String> {
+        self.head = Vec::new();
+        self.inner.seek(t)
+    }
 }
 
 impl NativeAudio {
@@ -4526,6 +4126,7 @@ impl NativeAudio {
             worker: None,
             tune_speed: 1.0,
             volume: 65,
+            fades: (0, 0),
         }
     }
 
@@ -4543,6 +4144,7 @@ impl NativeAudio {
                 .spawn(move || audio_thread_main(queue, pb_slot, live_fft, active_flag))
                 .expect("spawn pear-audio"),
         );
+        self.push(AudioCmd::SetFades(self.fades.0, self.fades.1));
     }
 
     fn push(&self, cmd: AudioCmd) {
@@ -4579,7 +4181,8 @@ impl NativeAudio {
             let _ = decoder.seek(start_pos);
         }
         let dur = decoder.duration_sec();
-        let pos = decoder.position_sec();
+        let pos = if start_pos > 0.05 { decoder.position_sec() } else { 0.0 };
+        let deck = Box::new(Deck::new(decoder, pos, CensorFx::new(censored, style)));
 
         self.ensure_worker();
         self.volume = volume;
@@ -4604,11 +4207,45 @@ impl NativeAudio {
             q.cmds.push(AudioCmd::SetEq(eq));
             q.cmds.push(AudioCmd::SetDsp(dsp));
             q.cmds.push(AudioCmd::SetTune(tune));
-            q.cmds.push(AudioCmd::SetCensored(censored, style));
-            q.cmds.push(AudioCmd::Load { decoder, start_pos, paused });
+            q.cmds.push(AudioCmd::Load { deck, paused });
             cv.notify_one();
         }
         Ok(())
+    }
+
+    /// Cues `path` to fade in over the playing song. The app treats it as the playing song
+    /// from here on; the old one keeps sounding until the overlap is over.
+    pub fn crossfade(
+        &mut self,
+        path: &Path,
+        job: &CrossfadeJob,
+        censored: Vec<(f64, f64)>,
+        style: CensorStyle,
+    ) -> Result<(), String> {
+        let mut decoder = open_decoder(path)?;
+        let mut pos = 0.0;
+        if job.b_start > 0.01 {
+            // Decoders seek to a packet; decode up to the exact cue so the beat is on time.
+            decoder = CuedDecoder::open(decoder, job.b_start)?;
+            pos = decoder.position_sec();
+        }
+        let deck = Deck::new(decoder, pos, CensorFx::new(censored, style));
+        self.push(AudioCmd::Crossfade(Box::new(PendingFade {
+            deck,
+            fire_at: job.fire_at,
+            overlap: job.overlap,
+            tempo: job.tempo,
+            bass_swap: job.bass_swap,
+        })));
+        Ok(())
+    }
+
+    /// How long EQ and effect changes take to fade in (ms, 0 = at once).
+    pub fn set_fades(&mut self, eq_ms: u32, fx_ms: u32) {
+        self.fades = (eq_ms, fx_ms);
+        if self.worker.is_some() {
+            self.push(AudioCmd::SetFades(eq_ms, fx_ms));
+        }
     }
 
     pub fn set_volume(&mut self, vol: i32) {
@@ -4720,6 +4357,34 @@ impl Drop for NativeAudio {
     }
 }
 
+/// Speed changes glide like a record being pushed, instead of jumping.
+struct SpeedGlide {
+    cur: f64,
+    from: f64,
+    to: f64,
+    t: f64,
+}
+
+impl SpeedGlide {
+    fn set(&mut self, to: f64) {
+        if to != self.to {
+            (self.from, self.to, self.t) = (self.cur, to, 0.0);
+        }
+    }
+
+    fn snap(&mut self) {
+        (self.cur, self.t) = (self.to, 1.0);
+    }
+
+    fn advance(&mut self, fade_ms: u32) {
+        if self.t >= 1.0 {
+            return;
+        }
+        self.t = if fade_ms == 0 { 1.0 } else { (self.t + BLOCK_FRAMES as f64 / (fade_ms as f64 * 48.0)).min(1.0) };
+        self.cur = if self.t >= 1.0 { self.to } else { self.from + (self.to - self.from) * smooth(self.t) };
+    }
+}
+
 fn audio_thread_main(
     queue: Arc<(Mutex<CmdQueue>, Condvar)>,
     pb_slot: Arc<Mutex<Option<(PlaybackState, Instant)>>>,
@@ -4727,32 +4392,27 @@ fn audio_thread_main(
     active_flag: Arc<AtomicBool>,
 ) {
     let mut pulse: Option<PulseOut> = None;
-    let mut decoder: Option<Box<dyn AudioDecoder>> = None;
     let mut paused = false;
     let mut paused_since: Option<Instant> = None;
-    let mut speed = 1.0f64;
-    let mut vol_gain = vol_to_gain(65);
-    let mut dur_sec = 0.0f64;
-    let mut written_pos_sec = 0.0f64;
+    let mut speed = SpeedGlide { cur: 1.0, from: 1.0, to: 1.0, t: 1.0 };
 
-    let mut resampler = CubicResampler::new();
+    let mut mix = Mixer::default();
     let mut dsp = DspChain::new();
     let mut fft = LiveFft::new();
-    let mut decode_buf: Vec<f32> = Vec::with_capacity(8192);
     let mut out_buf: Vec<f32> = Vec::with_capacity(BLOCK_FRAMES * 2);
     let mut pending_cmds: Vec<AudioCmd> = Vec::new();
 
-    let publish = |pb_slot: &Mutex<Option<(PlaybackState, Instant)>>,
-                   active: bool,
-                   paused: bool,
-                   pos: f64,
-                   dur: f64,
-                   idle: bool| {
+    let publish = |active: bool, paused: bool, (pos, dur): (f64, f64), idle: bool| {
         if let Ok(mut g) = pb_slot.lock() {
             *g = Some((
                 PlaybackState { active, paused, pos: pos.max(0.0), dur: dur.max(0.0), idle },
                 Instant::now(),
             ));
+        }
+    };
+    let clear_fft = || {
+        if let Ok(mut f) = live_fft_slot.lock() {
+            *f = None;
         }
     };
 
@@ -4761,7 +4421,7 @@ fn audio_thread_main(
         {
             let (lock, cv) = &*queue;
             let Ok(mut q) = lock.lock() else { break };
-            if q.cmds.is_empty() && (decoder.is_none() || paused) {
+            if q.cmds.is_empty() && (mix.deck.is_none() || paused) {
                 if let (Some(_), Some(since)) = (&pulse, paused_since) {
                     let rem = PAUSE_STREAM_RELEASE.saturating_sub(since.elapsed());
                     if rem.is_zero() {
@@ -4772,7 +4432,7 @@ fn audio_thread_main(
                     let Ok((g, _)) = cv.wait_timeout(q, rem) else { break };
                     q = g;
                 } else {
-                    if decoder.is_none() {
+                    if mix.deck.is_none() {
                         drop(q);
                         pulse = None;
                         let Ok(g) = lock.lock() else { break };
@@ -4803,205 +4463,129 @@ fn audio_thread_main(
                         p.flush();
                     }
                     pulse = None;
-                    decoder = None;
+                    mix.clear();
                     paused = false;
                     paused_since = None;
-                    resampler.reset();
-                    dsp.reset_state();
+                    dsp.reset();
                     fft.reset();
-                    if let Ok(mut f) = live_fft_slot.lock() {
-                        *f = None;
-                    }
-                    publish(&pb_slot, false, false, 0.0, 0.0, true);
+                    clear_fft();
+                    publish(false, false, (0.0, 0.0), true);
                 }
-                AudioCmd::Load { decoder: dec, start_pos, paused: start_paused } => {
-                    let dec_ch = dec.channels();
+                AudioCmd::Load { deck, paused: start_paused } => {
                     if let Some(p) = &mut pulse {
                         p.flush();
-                        if p.channels as usize != dec_ch {
+                        if p.channels as usize != deck.ch {
                             pulse = None; // Reopen PipeWire stream with new channel count (2ch <-> 5.1!)
                         }
                     }
-                    resampler.reset();
-                    resampler.set_channels(dec_ch);
-                    dsp.reset_state();
+                    mix.load(*deck);
+                    dsp.reset();
+                    speed.snap();
                     fft.reset();
-                    dur_sec = dec.duration_sec();
-                    written_pos_sec = if start_pos > 0.05 { dec.position_sec() } else { 0.0 };
-                    decoder = Some(dec);
                     paused = start_paused;
                     paused_since = if paused { Some(Instant::now()) } else { None };
-                    publish(&pb_slot, true, paused, written_pos_sec, dur_sec, false);
+                    publish(true, paused, mix.clock(), false);
                 }
-                AudioCmd::SetPause(p) => {
-                    if paused != p {
-                        paused = p;
-                        if paused {
-                            if let Some(po) = &mut pulse {
-                                let lat = po.latency_sec();
-                                written_pos_sec = (written_pos_sec - lat * speed).max(0.0);
-                                po.flush();
-                            }
-                            paused_since = Some(Instant::now());
-                            if let Ok(mut f) = live_fft_slot.lock() {
-                                *f = None;
-                            }
-                        } else {
-                            paused_since = None;
-                        }
-                        if decoder.is_some() {
-                            publish(&pb_slot, true, paused, written_pos_sec, dur_sec, false);
-                        }
+                AudioCmd::Crossfade(p) => {
+                    if mix.deck.as_ref().is_some_and(|d| d.ch == p.deck.ch) {
+                        mix.cue(*p);
+                    } else {
+                        mix.load(p.deck);
                     }
+                    publish(true, paused, mix.clock(), false);
                 }
-                AudioCmd::TogglePause => {
-                    paused = !paused;
+                AudioCmd::SetPause(_) | AudioCmd::TogglePause => {
+                    let p = if let AudioCmd::SetPause(p) = cmd { p } else { !paused };
+                    if paused == p {
+                        continue;
+                    }
+                    paused = p;
                     if paused {
+                        // What was still buffered is dropped; the position says where it resumes.
                         if let Some(po) = &mut pulse {
-                            let lat = po.latency_sec();
-                            written_pos_sec = (written_pos_sec - lat * speed).max(0.0);
                             po.flush();
                         }
                         paused_since = Some(Instant::now());
-                        if let Ok(mut f) = live_fft_slot.lock() {
-                            *f = None;
-                        }
+                        clear_fft();
                     } else {
                         paused_since = None;
                     }
-                    if decoder.is_some() {
-                        publish(&pb_slot, true, paused, written_pos_sec, dur_sec, false);
+                    if mix.deck.is_some() {
+                        publish(true, paused, mix.clock(), false);
                     }
                 }
-                AudioCmd::SeekAbs(t) => {
-                    if let Some(dec) = &mut decoder {
-                        let clamped = t.clamp(0.0, dur_sec.max(t));
-                        if dec.seek(clamped).is_ok() {
-                            resampler.reset();
-                            dsp.reset_state();
-                            fft.reset();
-                            if let Some(po) = &mut pulse {
-                                po.flush();
-                            }
-                            written_pos_sec = dec.position_sec();
-                            publish(&pb_slot, true, paused, written_pos_sec, dur_sec, false);
+                AudioCmd::SeekAbs(_) | AudioCmd::SeekRel(_) | AudioCmd::SeekPct(_) => {
+                    let (pos, dur) = mix.clock();
+                    let target = match cmd {
+                        AudioCmd::SeekAbs(t) => t.clamp(0.0, dur.max(t)),
+                        AudioCmd::SeekPct(pct) => (pct.clamp(0.0, 100.0) / 100.0) * dur,
+                        AudioCmd::SeekRel(delta) => {
+                            let lat = if paused { 0.0 } else { pulse.as_ref().map_or(0.0, |p| p.latency_sec()) };
+                            ((pos - lat * speed.cur).max(0.0) + delta).clamp(0.0, dur.max(0.0))
                         }
-                    }
-                }
-                AudioCmd::SeekRel(delta) => {
-                    if let Some(dec) = &mut decoder {
-                        let lat = if !paused {
-                            pulse.as_ref().map(|p| p.latency_sec()).unwrap_or(0.0)
-                        } else {
-                            0.0
-                        };
-                        let cur = (written_pos_sec - lat * speed).max(0.0);
-                        let target = (cur + delta).clamp(0.0, dur_sec.max(0.0));
-                        if dec.seek(target).is_ok() {
-                            resampler.reset();
-                            dsp.reset_state();
-                            fft.reset();
-                            if let Some(po) = &mut pulse {
-                                po.flush();
-                            }
-                            written_pos_sec = dec.position_sec();
-                            publish(&pb_slot, true, paused, written_pos_sec, dur_sec, false);
+                        _ => unreachable!(),
+                    };
+                    if mix.seek(target) {
+                        dsp.reset();
+                        fft.reset();
+                        if let Some(po) = &mut pulse {
+                            po.flush();
                         }
+                        publish(true, paused, mix.clock(), false);
                     }
                 }
-                AudioCmd::SeekPct(pct) => {
-                    if let Some(dec) = &mut decoder {
-                        let target = (pct.clamp(0.0, 100.0) / 100.0) * dur_sec;
-                        if dec.seek(target).is_ok() {
-                            resampler.reset();
-                            dsp.reset_state();
-                            fft.reset();
-                            if let Some(po) = &mut pulse {
-                                po.flush();
-                            }
-                            written_pos_sec = dec.position_sec();
-                            publish(&pb_slot, true, paused, written_pos_sec, dur_sec, false);
-                        }
-                    }
-                }
-                AudioCmd::SetVolume(v) => {
-                    vol_gain = vol_to_gain(v);
-                    dsp.set_volume(v);
-                }
+                AudioCmd::SetVolume(v) => dsp.set_volume(v),
                 AudioCmd::SetEq(eq) => dsp.set_eq(eq),
                 AudioCmd::SetDsp(d) => dsp.set_dsp(d),
-                AudioCmd::SetTune(t) => speed = t.speed.clamp(0.25, 4.0),
-                AudioCmd::SetCensored(ranges, style) => dsp.set_censored(ranges, style),
+                AudioCmd::SetFades(eq_ms, fx_ms) => {
+                    dsp.eq_fade_ms = eq_ms;
+                    dsp.fx_fade_ms = fx_ms;
+                }
+                AudioCmd::SetTune(t) => speed.set(t.speed.clamp(0.25, 4.0)),
+                AudioCmd::SetCensored(ranges, style) => mix.set_censored(ranges, style),
             }
         }
         if shutdown {
             break;
         }
 
-        // 3. If playing, decode + resample + DSP + write one 10.67ms block
-        if paused || decoder.is_none() {
-            continue;
-        }
-        let dec_ch = decoder.as_ref().map(|d| d.channels()).unwrap_or(2);
-        if pulse.as_ref().is_some_and(|p| p.channels as usize != dec_ch) {
+        // 3. If playing, mix + DSP + write one 10.67ms block
+        let Some(ch) = mix.deck.as_ref().map(|d| d.ch).filter(|_| !paused) else { continue };
+        if pulse.as_ref().is_some_and(|p| p.channels as usize != ch) {
             pulse = None;
         }
         if pulse.is_none() {
-            match PulseOut::open(dec_ch as u8) {
+            match PulseOut::open(ch as u8) {
                 Ok(p) => pulse = Some(p),
                 Err(_) => {
                     // Audio device unavailable; stop cleanly
-                    decoder = None;
+                    mix.clear();
                     active_flag.store(false, Ordering::Release);
-                    publish(&pb_slot, false, false, 0.0, 0.0, true);
+                    publish(false, false, (0.0, 0.0), true);
                     continue;
                 }
             }
         }
 
-        let Some(dec) = decoder.as_mut() else { continue };
-        let src_sr = dec.sample_rate().max(1) as f64;
-        let ratio = (src_sr / OUT_RATE_F64) * speed;
-        let need_src_frames = ((BLOCK_FRAMES as f64 * ratio).ceil() as usize) + 8;
-
-        let mut eof = false;
-        while resampler.available_frames() < need_src_frames {
-            decode_buf.clear();
-            match dec.decode_frames(&mut decode_buf) {
-                Ok(true) => {
-                    if !decode_buf.is_empty() {
-                        resampler.push_frames(&decode_buf);
-                    }
-                }
-                Ok(false) | Err(_) => {
-                    eof = true;
-                    break;
-                }
-            }
-        }
-
-        out_buf.clear();
-        let (emitted, src_consumed) = resampler.process(ratio, BLOCK_FRAMES, &mut out_buf);
-        if emitted == 0 && eof {
+        speed.advance(dsp.fx_fade_ms);
+        if !mix.render(speed.cur, &mut out_buf) {
             // Drain final buffered audio so last 50ms of the song plays cleanly
             if let Some(po) = &mut pulse {
                 po.drain();
             }
             pulse = None;
-            decoder = None;
-            if let Ok(mut f) = live_fft_slot.lock() {
-                *f = None;
-            }
-            publish(&pb_slot, false, false, dur_sec, dur_sec, true);
+            let dur = mix.clock().1;
+            mix.clear();
+            clear_fft();
+            publish(false, false, (dur, dur), true);
             continue;
         }
-
-        let block_start_sec = written_pos_sec;
-        dsp.process_block_ch(&mut out_buf, dec_ch, block_start_sec, speed);
+        dsp.process(&mut out_buf, ch);
 
         // Tap live 24-band FFT (undo volume scaling so visualizer stays lively at low volume!)
+        let vol_gain = dsp.volume_gain();
         let inv_vol = if vol_gain > 0.005 { 1.0 / vol_gain } else { 0.0 };
-        if let Some(snap) = fft.feed_ch(&out_buf, dec_ch, inv_vol) {
+        if let Some(snap) = fft.feed_ch(&out_buf, ch, inv_vol) {
             if let Ok(mut f) = live_fft_slot.lock() {
                 *f = Some(snap);
             }
@@ -5012,13 +4596,9 @@ fn audio_thread_main(
                 pulse = None;
                 continue;
             }
-            written_pos_sec += src_consumed / src_sr;
-            if dur_sec <= 0.0 {
-                dur_sec = dec.duration_sec();
-            }
             let lat = po.latency_sec();
-            let audible_pos = (written_pos_sec - lat * speed).max(0.0);
-            publish(&pb_slot, true, false, audible_pos, dur_sec, false);
+            let (pos, dur) = mix.clock();
+            publish(true, false, (pos - lat * speed.cur, dur), false);
         }
     }
 }
@@ -5034,6 +4614,38 @@ pub fn supports_path(path: &Path) -> bool {
         "alac" => false,
         "ac3" => a52_lib().is_some(),
         _ => true,
+    }
+}
+
+/// Streams a file as mono at `rate` (below the file's own), in pieces.
+pub fn decode_mono(path: &Path, rate: f64, sink: &mut dyn FnMut(&[f32])) -> Result<(), String> {
+    let mut dec = open_decoder(path)?;
+    let sr = dec.sample_rate().max(1) as f64;
+    let step = sr / rate;
+    let mut lp = [Biquad::bypass(); 2];
+    for f in &mut lp {
+        f.set_lowpass(rate * 0.42, sr, std::f64::consts::FRAC_1_SQRT_2);
+    }
+    let (mut raw, mut out) = (Vec::with_capacity(8192), Vec::with_capacity(8192));
+    // `at` counts input samples until the next output one.
+    let (mut at, mut prev) = (0.0f64, 0.0f32);
+    loop {
+        raw.clear();
+        out.clear();
+        let more = dec.decode_stereo(&mut raw)?;
+        for s in raw.chunks_exact(2) {
+            let x = lp.iter_mut().fold(0.5 * (s[0] + s[1]), |x, f| f.process(x));
+            while at <= 1.0 {
+                out.push(prev + (x - prev) * at as f32);
+                at += step;
+            }
+            at -= 1.0;
+            prev = x;
+        }
+        sink(&out);
+        if !more {
+            return Ok(());
+        }
     }
 }
 
@@ -5212,11 +4824,11 @@ mod tests {
             spatial_8d: true,
             stereo: StereoMode::Wide,
             tone: ToneFilter::LoFi,
-            vocal_cut: false,
             normalize: true,
+            ..AudioDsp::default()
         });
-        chain.set_censored(vec![(0.0, 0.5)], CensorStyle::VocalDip);
         chain.set_volume(80);
+        let mut censor = CensorFx::new(vec![(0.0, 0.5)], CensorStyle::VocalDip);
 
         let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
         for i in 0..BLOCK_FRAMES {
@@ -5224,7 +4836,8 @@ mod tests {
             block[i * 2] = s;
             block[i * 2 + 1] = s;
         }
-        chain.process_block(&mut block, 0.2, 1.0);
+        censor.process(&mut block, 2, 0.2, 1.0);
+        chain.process(&mut block, 2);
         assert!(block.iter().all(|v| v.is_finite() && v.abs() <= 1.01));
 
         let mut fft = LiveFft::new();
@@ -5246,7 +4859,8 @@ mod tests {
                 block_6ch[i * 6 + c] = s * (0.5 + 0.1 * c as f32);
             }
         }
-        chain.process_block_ch(&mut block_6ch, 6, 0.2, 1.0);
+        censor.process(&mut block_6ch, 6, 0.2, 1.0);
+        chain.process(&mut block_6ch, 6);
         assert!(block_6ch.iter().all(|v| v.is_finite() && v.abs() <= 1.01));
         fft.reset();
         let mut got6 = None;

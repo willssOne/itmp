@@ -3,6 +3,7 @@ mod artist;
 mod cache;
 mod censor;
 mod cinema;
+mod dna;
 mod downloader;
 mod dsp;
 mod effects;
@@ -27,6 +28,7 @@ mod tempo;
 mod theme;
 mod ui;
 mod visualizer;
+mod xfade;
 
 use artist::{
     fetch_album_detail, fetch_artist_profile, find_and_fetch_album_by_name,
@@ -413,6 +415,13 @@ enum ButtonAction {
     EffectPreset(effects::EffectPreset),
     SetupWhisperSync,
     ToggleSurround51,
+    CrossfadeStep(i8),
+    ToggleCrossfadeSmart,
+    ToggleCrossfadeBeatmatch,
+    EqFadeStep(i8),
+    FxFadeStep(i8),
+    UwCutoff(i8),
+    UwWarmth(i8),
     SetupSurround51,
     ArtistImportAll,
     ArtistTab(ArtistTab),
@@ -624,6 +633,7 @@ struct App {
     // QoL state: inline library filter, A-B loop, sleep timer, mute, command palette & help
     library_filter: String,
     ab_loop: qol::AbLoop,
+    xf: xfade::State,
     sleep_timer: qol::SleepTimer,
     muted_volume: Option<i32>,
     show_help: bool,
@@ -800,6 +810,7 @@ impl App {
             eq_band: 0,
             library_filter: String::new(),
             ab_loop: qol::AbLoop::default(),
+            xf: xfade::State::default(),
             sleep_timer: qol::SleepTimer::default(),
             muted_volume: None,
             show_help: false,
@@ -829,6 +840,7 @@ impl App {
         app.player.set_tune(app.lib.tune);
         app.lib.eq = app.lib.eq.sanitized();
         app.player.set_eq_and_dsp(app.lib.eq, app.lib.dsp);
+        app.apply_fade_times();
         app.refresh_effective_theme();
         app.index_saved();
         app.rebuild_track_list();
@@ -1785,6 +1797,7 @@ impl App {
     }
 
     fn play_filename_internal(&mut self, fname: &str, record_history: bool, rebuild_up: bool) {
+        let fade = self.xf.pending.take();
         let full = self.dir.join(fname);
         if !full.is_file() {
             self.set_notice(format!("File missing: {fname}"));
@@ -1800,6 +1813,9 @@ impl App {
                 }
             }
         }
+        if fade.is_some() {
+            self.player.begin_crossfade();
+        }
         // Lyrics first, so the filter is in place before the first sample plays.
         self.refresh_lyrics_for(fname);
         self.refresh_cover_accent(Some(fname));
@@ -1810,7 +1826,11 @@ impl App {
         } else {
             false
         };
-        match self.player.play_file(&play_path, fname) {
+        let started = match &fade {
+            Some(job) => self.player.crossfade_to(&play_path, fname, job).or_else(|_| self.player.play_file(&play_path, fname)),
+            None => self.player.play_file(&play_path, fname),
+        };
+        match started {
             Ok(()) => {
                 // Only run offline ffmpeg spectrum extraction when we don't have a live native FFT
                 // tap or when TUI needs the full-track waveform skyline/BPM.
@@ -2952,6 +2972,21 @@ impl App {
             ButtonAction::ToggleNormalize,
         ));
         all.push(("DSP".into(), "Reset Audio DSP Effects".into(), ButtonAction::DspReset));
+        if xfade::SUPPORTED {
+            let on = |b: bool| if b { "ON" } else { "OFF" };
+            all.push(("DSP".into(), format!("Crossfade: longer (now {})", self.crossfade_label()), ButtonAction::CrossfadeStep(1)));
+            all.push(("DSP".into(), format!("Crossfade: shorter (now {})", self.crossfade_label()), ButtonAction::CrossfadeStep(-1)));
+            all.push((
+                "DSP".into(),
+                format!("Crossfade Smart Mix: toggle (now {})", on(self.crossfade_smart())),
+                ButtonAction::ToggleCrossfadeSmart,
+            ));
+            all.push((
+                "DSP".into(),
+                format!("Crossfade Beatmatch: toggle (now {})", on(self.crossfade_beatmatch())),
+                ButtonAction::ToggleCrossfadeBeatmatch,
+            ));
+        }
 
         // 3. QoL Controls
         all.push((
@@ -3384,6 +3419,8 @@ impl App {
             } else {
                 self.play_next(true);
             }
+        } else {
+            self.maybe_crossfade();
         }
     }
 
@@ -4651,6 +4688,21 @@ impl App {
                 }
             }
             ButtonAction::ToggleSurround51 => self.toggle_surround_51(),
+            ButtonAction::CrossfadeStep(d) => self.crossfade_step(d),
+            ButtonAction::ToggleCrossfadeSmart => self.toggle_crossfade_smart(),
+            ButtonAction::ToggleCrossfadeBeatmatch => self.toggle_crossfade_beatmatch(),
+            ButtonAction::EqFadeStep(d) => self.eq_fade_step(d),
+            ButtonAction::FxFadeStep(d) => self.fx_fade_step(d),
+            ButtonAction::UwCutoff(d) => {
+                let mut to = self.lib.dsp;
+                to.step_uw_cutoff(d);
+                self.change_dsp(|d| *d = to, format!("Underwater cutoff: {} Hz", to.uw_cutoff_hz));
+            }
+            ButtonAction::UwWarmth(d) => {
+                let mut to = self.lib.dsp;
+                to.step_uw_warmth(d);
+                self.change_dsp(|d| *d = to, format!("Underwater warmth: +{} dB", to.uw_warmth_db));
+            }
             ButtonAction::SetupSurround51 => self.start_surround_setup(),
             ButtonAction::ArtistImportAll => self.start_artist_import_all(),
             ButtonAction::ArtistTab(tab) => {

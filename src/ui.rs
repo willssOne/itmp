@@ -2948,7 +2948,7 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(7),
-                Constraint::Length(5),
+                Constraint::Length(if crate::xfade::SUPPORTED { 7 } else { 5 }),
                 Constraint::Length(4),
                 Constraint::Length(3),
                 Constraint::Min(5),
@@ -3050,10 +3050,46 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
                 ),
             ],
         );
+        let mut at = body.y + 2;
+        if crate::xfade::SUPPORTED {
+            let (secs, smart, beat) = (app.crossfade_secs(), app.crossfade_smart(), app.crossfade_beatmatch());
+            let (eq_ms, fx_ms) = (app.eq_fade_ms(), app.fx_fade_ms());
+            let minus = |act| (" − ".to_string(), pill(&t, false, t.accent), Some(act));
+            let plus = |act| (" + ".to_string(), pill(&t, false, t.accent), Some(act));
+            let rows = [
+                vec![
+                    minus(ButtonAction::CrossfadeStep(-1)),
+                    (format!(" Crossfade {} ", app.crossfade_label()), pill(&t, secs > 0, t.accent), None),
+                    plus(ButtonAction::CrossfadeStep(1)),
+                    (
+                        if smart { " Smart: ON " } else { " Smart: OFF " }.into(),
+                        pill(&t, smart, t.gold),
+                        Some(ButtonAction::ToggleCrossfadeSmart),
+                    ),
+                    (
+                        if beat { " Beatmatch: ON " } else { " Beatmatch: OFF " }.into(),
+                        pill(&t, beat && smart, t.gold),
+                        Some(ButtonAction::ToggleCrossfadeBeatmatch),
+                    ),
+                ],
+                vec![
+                    minus(ButtonAction::EqFadeStep(-1)),
+                    (format!(" EQ fade {} ", crate::xfade::fade_label(eq_ms)), pill(&t, eq_ms > 0, t.accent), None),
+                    plus(ButtonAction::EqFadeStep(1)),
+                    minus(ButtonAction::FxFadeStep(-1)),
+                    (format!(" FX fade {} ", crate::xfade::fade_label(fx_ms)), pill(&t, fx_ms > 0, t.gold), None),
+                    plus(ButtonAction::FxFadeStep(1)),
+                ],
+            ];
+            for row in rows {
+                button_row(f, &mut app.hits.buttons, Rect::new(body.x + 1, at, body.width.saturating_sub(2), 1), row);
+                at += 1;
+            }
+        }
         let images = format!(" Images: {}", app.art.describe());
         f.render_widget(
             Paragraph::new(Span::styled(fit(&images, body.width as usize), fg(t.dim))),
-            Rect::new(body.x, body.y + 2, body.width, 1),
+            Rect::new(body.x, at, body.width, 1),
         );
 
         // Scrobbling (Last.fm & ListenBrainz)

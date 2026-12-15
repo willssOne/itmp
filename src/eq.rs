@@ -142,6 +142,21 @@ impl Equalizer {
         self.gains = [0.0; BANDS];
     }
 
+    /// Gains the filter should have right now: the real ones, or all flat when the EQ is off.
+    pub fn target_gains(&self) -> [f64; BANDS] {
+        if self.enabled {
+            self.gains
+        } else {
+            [0.0; BANDS]
+        }
+    }
+
+    /// Headroom attenuation (dB, <= 0) for a set of gains; continuous so it can be morphed.
+    pub fn preamp_db(gains: &[f64; BANDS]) -> f64 {
+        let max_boost = gains.iter().copied().fold(0.0f64, f64::max);
+        0.0 - (max_boost * 0.65).min(9.0)
+    }
+
     /// FFmpeg `lavfi` filter chain implementing the 10-band octave EQ.
     /// Automatically applies gentle headroom attenuation when boosting to avoid clipping.
     pub fn filter_graph(&self) -> Option<String> {
