@@ -21,6 +21,10 @@ use std::{
 
 const SEARCH_TTL_SECS: u64 = 24 * 60 * 60;
 const MAX_CACHED_SEARCHES: usize = 30;
+const MAX_CACHED_ARTISTS: usize = 40;
+const MAX_CACHED_ALBUMS: usize = 60;
+const MAX_CACHED_GENIUS: usize = 40;
+const MAX_CACHED_SPOTIFY: usize = 20;
 /// Bumped whenever the search backend changes so stale video-based entries refresh automatically.
 const SEARCH_CACHE_VERSION: u8 = 2;
 
@@ -121,10 +125,12 @@ pub fn spotify_collection_key(col: &SpotifyCollection) -> String {
 impl MetaCache {
     pub fn load(dir: &Path) -> Self {
         let path = cache_file(dir);
-        fs::read_to_string(path)
+        let mut cache: Self = fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        cache.trim_all();
+        cache
     }
 
     pub fn save(&self, dir: &Path) {
@@ -187,6 +193,7 @@ impl MetaCache {
                 data: profile,
             },
         );
+        self.trim_artists();
         self.save(dir);
     }
 
@@ -229,6 +236,7 @@ impl MetaCache {
                 data: detail,
             },
         );
+        self.trim_albums();
         self.save(dir);
     }
 
@@ -251,6 +259,7 @@ impl MetaCache {
                 data: tracks,
             },
         );
+        self.trim_spotify();
         self.save(dir);
     }
 
@@ -273,6 +282,7 @@ impl MetaCache {
                 data: song,
             },
         );
+        self.trim_genius();
         self.save(dir);
     }
 
@@ -315,6 +325,68 @@ impl MetaCache {
         entry.albums = albums;
         self.trim_searches();
         self.save(dir);
+    }
+
+    fn trim_all(&mut self) {
+        self.trim_artists();
+        self.trim_albums();
+        self.trim_genius();
+        self.trim_spotify();
+        self.trim_searches();
+    }
+
+    fn trim_artists(&mut self) {
+        if self.artists.len() <= MAX_CACHED_ARTISTS {
+            return;
+        }
+        let mut by_age: Vec<(u64, String)> =
+            self.artists.iter().map(|(k, v)| (v.fetched_at, k.clone())).collect();
+        by_age.sort_by_key(|(ts, _)| *ts);
+        let drop_count = self.artists.len().saturating_sub(MAX_CACHED_ARTISTS);
+        for (_, k) in by_age.into_iter().take(drop_count) {
+            self.artists.remove(&k);
+        }
+        self.artist_aliases.retain(|_, canonical| self.artists.contains_key(canonical));
+    }
+
+    fn trim_albums(&mut self) {
+        if self.albums.len() <= MAX_CACHED_ALBUMS {
+            return;
+        }
+        let mut by_age: Vec<(u64, u64)> =
+            self.albums.iter().map(|(&k, v)| (v.fetched_at, k)).collect();
+        by_age.sort_by_key(|(ts, _)| *ts);
+        let drop_count = self.albums.len().saturating_sub(MAX_CACHED_ALBUMS);
+        for (_, k) in by_age.into_iter().take(drop_count) {
+            self.albums.remove(&k);
+        }
+        self.album_aliases.retain(|_, id| self.albums.contains_key(id));
+    }
+
+    fn trim_genius(&mut self) {
+        if self.genius.len() <= MAX_CACHED_GENIUS {
+            return;
+        }
+        let mut by_age: Vec<(u64, String)> =
+            self.genius.iter().map(|(k, v)| (v.fetched_at, k.clone())).collect();
+        by_age.sort_by_key(|(ts, _)| *ts);
+        let drop_count = self.genius.len().saturating_sub(MAX_CACHED_GENIUS);
+        for (_, k) in by_age.into_iter().take(drop_count) {
+            self.genius.remove(&k);
+        }
+    }
+
+    fn trim_spotify(&mut self) {
+        if self.spotify_tracks.len() <= MAX_CACHED_SPOTIFY {
+            return;
+        }
+        let mut by_age: Vec<(u64, String)> =
+            self.spotify_tracks.iter().map(|(k, v)| (v.fetched_at, k.clone())).collect();
+        by_age.sort_by_key(|(ts, _)| *ts);
+        let drop_count = self.spotify_tracks.len().saturating_sub(MAX_CACHED_SPOTIFY);
+        for (_, k) in by_age.into_iter().take(drop_count) {
+            self.spotify_tracks.remove(&k);
+        }
     }
 
     fn trim_searches(&mut self) {

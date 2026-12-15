@@ -271,9 +271,11 @@ pub fn encode_batch(dir: &Path, filenames: &[String]) -> Result<(), String> {
 }
 
 type Queue = Arc<(Mutex<VecDeque<String>>, Condvar)>;
+type DoneFn = Box<dyn Fn(String, Result<EncodeInfo, String>) + Send + 'static>;
 
 pub struct SurroundEncoder {
     queue: Queue,
+    starter: Mutex<Option<(PathBuf, DoneFn)>>,
 }
 
 impl SurroundEncoder {
@@ -281,8 +283,17 @@ impl SurroundEncoder {
         dir: PathBuf,
         done: impl Fn(String, Result<EncodeInfo, String>) + Send + 'static,
     ) -> Self {
-        let queue: Queue = Arc::default();
-        let jobs = queue.clone();
+        Self {
+            queue: Arc::default(),
+            starter: Mutex::new(Some((dir, Box::new(done)))),
+        }
+    }
+
+    fn ensure_worker(&self) {
+        let Some((dir, done)) = self.starter.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let jobs = self.queue.clone();
         thread::spawn(move || loop {
             let next = {
                 let (lock, wake) = &*jobs;
@@ -302,11 +313,11 @@ impl SurroundEncoder {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|f| f != &name);
         });
-        Self { queue }
     }
 
     /// Prioritizes a track right behind the currently running job (if any).
     pub fn request(&self, filename: &str) {
+        self.ensure_worker();
         let (lock, wake) = &*self.queue;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if q.front().map(String::as_str) != Some(filename) {
@@ -319,6 +330,7 @@ impl SurroundEncoder {
 
     /// Queues a track behind everything already waiting.
     pub fn request_later(&self, filename: &str) {
+        self.ensure_worker();
         let (lock, wake) = &*self.queue;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !q.iter().any(|f| f == filename) {

@@ -113,9 +113,13 @@ impl Art {
                 continue;
             }
             let picker = self.picker.as_ref();
+            let key = (path.clone(), cols, rows);
+            if !self.cache.contains_key(&key) && self.cache.len() >= 48 {
+                self.cache.clear();
+            }
             let entry = self
                 .cache
-                .entry((path.clone(), cols, rows))
+                .entry(key)
                 .or_insert_with(|| render(&path, cols, rows, picker));
             let at = Rect::new(area.x + (area.width - cols) / 2, area.y, cols, rows);
             match entry {

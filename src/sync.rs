@@ -114,9 +114,11 @@ pub fn align(dir: &Path, filename: &str) -> Result<(u64, u64), String> {
 }
 
 type Queue = Arc<(Mutex<VecDeque<String>>, Condvar)>;
+type DoneFn = Box<dyn Fn(String, Result<(u64, u64), String>) + Send + 'static>;
 
 pub struct Aligner {
     queue: Queue,
+    starter: Mutex<Option<(PathBuf, DoneFn)>>,
 }
 
 impl Aligner {
@@ -124,8 +126,17 @@ impl Aligner {
         dir: PathBuf,
         done: impl Fn(String, Result<(u64, u64), String>) + Send + 'static,
     ) -> Self {
-        let queue: Queue = Arc::default();
-        let jobs = queue.clone();
+        Self {
+            queue: Arc::default(),
+            starter: Mutex::new(Some((dir, Box::new(done)))),
+        }
+    }
+
+    fn ensure_worker(&self) {
+        let Some((dir, done)) = self.starter.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let jobs = self.queue.clone();
         thread::spawn(move || loop {
             let next = {
                 let (lock, wake) = &*jobs;
@@ -145,11 +156,11 @@ impl Aligner {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|f| f != &name);
         });
-        Self { queue }
     }
 
     /// Queues a song; the one being listened to goes right after the running job.
     pub fn request(&self, filename: &str) {
+        self.ensure_worker();
         let (lock, wake) = &*self.queue;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if q.front().map(String::as_str) != Some(filename) {
@@ -162,6 +173,7 @@ impl Aligner {
 
     /// Queues a song behind everything already waiting.
     pub fn request_later(&self, filename: &str) {
+        self.ensure_worker();
         let (lock, wake) = &*self.queue;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !q.iter().any(|f| f == filename) {

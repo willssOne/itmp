@@ -14,10 +14,11 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::OnceLock,
     time::Instant,
 };
+#[cfg(not(unix))]
+use std::process::Command;
 
 const STATS_VERSION: u32 = 1;
 /// Maximum number of individual play events retained in the rolling event log.
@@ -468,17 +469,49 @@ pub fn album_key(artist: &str, album: &str) -> Option<String> {
 pub fn local_utc_offset_secs() -> i64 {
     static OFFSET: OnceLock<i64> = OnceLock::new();
     *OFFSET.get_or_init(|| {
-        let out = Command::new("date").arg("+%z").output().ok();
-        if let Some(o) = out.filter(|o| o.status.success()) {
-            let s = String::from_utf8_lossy(&o.stdout);
-            if let Some(secs) = parse_tz_offset(s.trim()) {
-                return secs;
+        #[cfg(unix)]
+        {
+            #[repr(C)]
+            struct Tm {
+                tm_sec: i32,
+                tm_min: i32,
+                tm_hour: i32,
+                tm_mday: i32,
+                tm_mon: i32,
+                tm_year: i32,
+                tm_wday: i32,
+                tm_yday: i32,
+                tm_isdst: i32,
+                tm_gmtoff: isize,
+                tm_zone: *const i8,
+            }
+            extern "C" {
+                fn time(tloc: *mut i64) -> i64;
+                fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+            }
+            unsafe {
+                let t = time(std::ptr::null_mut());
+                let mut tm: Tm = std::mem::zeroed();
+                if !localtime_r(&t, &mut tm).is_null() {
+                    return tm.tm_gmtoff as i64;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let out = Command::new("date").arg("+%z").output().ok();
+            if let Some(o) = out.filter(|o| o.status.success()) {
+                let s = String::from_utf8_lossy(&o.stdout);
+                if let Some(secs) = parse_tz_offset(s.trim()) {
+                    return secs;
+                }
             }
         }
         0
     })
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 fn parse_tz_offset(raw: &str) -> Option<i64> {
     let bytes = raw.as_bytes();
     if bytes.len() != 5 {
@@ -694,7 +727,7 @@ fn read_stats_unlocked(dir: &Path) -> Option<ListeningStats> {
 }
 
 fn write_stats_unlocked(dir: &Path, st: &ListeningStats) {
-    if let Ok(json) = serde_json::to_string_pretty(st) {
+    if let Ok(json) = serde_json::to_string(st) {
         let tmp = dir.join(".listening_stats.json.tmp");
         if fs::write(&tmp, json).is_ok() {
             let _ = fs::rename(tmp, stats_path(dir));
@@ -1107,6 +1140,7 @@ impl ListeningStats {
                     }
                 }
                 evs.reverse();
+                evs.truncate(200);
                 let a_rows = build_artist_rows(&artists, tot_s);
                 let t_rows = build_track_rows(&tracks, &artists);
                 let al_rows = build_album_rows(&albums, &artists);
@@ -1115,8 +1149,7 @@ impl ListeningStats {
                 for (i, v) in st.hourly_secs.iter().take(24).enumerate() {
                     hourly[i] = *v;
                 }
-                let mut evs = st.events.clone();
-                evs.reverse();
+                let evs: Vec<ListenEvent> = st.events.iter().rev().take(200).cloned().collect();
                 let a_rows = build_artist_rows(&st.artists, st.total_secs);
                 let t_rows = build_track_rows(&st.tracks, &st.artists);
                 let al_rows = build_album_rows(&st.albums, &st.artists);

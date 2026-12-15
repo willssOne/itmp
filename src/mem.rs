@@ -23,8 +23,18 @@ mod imp {
         // Each call only changes allocator parameters; safe before any threads start.
         unsafe {
             mallopt(M_ARENA_MAX, 2);
-            mallopt(M_MMAP_THRESHOLD, 256 * 1024);
-            mallopt(M_TRIM_THRESHOLD, 4 << 20);
+            mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+            mallopt(M_TRIM_THRESHOLD, 512 * 1024);
+        }
+        // Gaming Vulkan overlays (MangoHud, OBS vkcapture) hook every Vulkan app when
+        // enabled globally in the session, spawning background NVML/hwmon polling threads
+        // (~6-8% idle CPU + ~10-15 MB RSS). Disable unless explicitly opted in.
+        if std::env::var_os("PEAR_MANGOHUD").is_none() {
+            unsafe {
+                std::env::set_var("DISABLE_MANGOHUD", "1");
+                std::env::set_var("DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1");
+                std::env::set_var("DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1");
+            }
         }
     }
 

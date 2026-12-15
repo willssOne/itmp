@@ -228,10 +228,10 @@ pub fn pretty_title_from_filename(name: &str) -> String {
     trimmed.replace('-', " ").replace('_', " ")
 }
 
-fn find_cover_for_stem(dir: &Path, stem: &str) -> Option<String> {
+fn find_cover_in_set(files: &std::collections::HashSet<String>, stem: &str) -> Option<String> {
     for ext in ["jpg", "jpeg", "png", "webp"] {
         let name = format!("{stem}.{ext}");
-        if dir.join(&name).is_file() {
+        if files.contains(&name) {
             return Some(name);
         }
     }
@@ -255,50 +255,74 @@ fn lock_index(dir: &Path) -> Option<fs::File> {
     Some(file)
 }
 
-fn read_and_sync(dir: &Path) -> Library {
+fn read_index_only(dir: &Path) -> Library {
     let idx_path = index_path(dir);
-    let mut lib: Library = match fs::read_to_string(&idx_path) {
+    match fs::read_to_string(&idx_path) {
         Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| {
             // Keep the unreadable index around instead of silently overwriting it.
             let _ = fs::copy(&idx_path, dir.join(".cache_index.broken.json"));
             Library::default()
         }),
         Err(_) => Library::default(),
-    };
+    }
+}
 
-    let mut seen = HashMap::new();
+fn read_and_sync(dir: &Path) -> (Library, bool) {
+    let mut lib = read_index_only(dir);
+    let mut dirty = false;
 
+    // Single directory pass: collect all filenames once so cover lookups do 0 extra stat() calls.
+    let mut all_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut audio_files: Vec<(String, PathBuf, fs::DirEntry)> = Vec::new();
     if let Ok(read) = fs::read_dir(dir) {
         for ent in read.flatten() {
-            let path = ent.path();
-            if !path.is_file() || !is_audio_file(&path) {
+            let Ok(ft) = ent.file_type() else { continue };
+            if !ft.is_file() {
                 continue;
             }
-            let Some(fname) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
+            let Some(fname) = ent.file_name().to_str().map(|s| s.to_string()) else {
                 continue;
             };
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(&fname);
-            let meta = ent.metadata().ok();
-            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let mtime = meta
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or_else(now_ts);
+            let path = ent.path();
+            if is_audio_file(&path) {
+                audio_files.push((fname.clone(), path, ent));
+            }
+            all_files.insert(fname);
+        }
+    }
 
-            let detected_cover = find_cover_for_stem(dir, stem);
+    let prev_count = lib.entries.len();
+    let mut seen = HashMap::with_capacity(audio_files.len());
 
-            let entry = lib
-                .entries
-                .remove(&fname)
-                .map(|mut e| {
+    for (fname, path, ent) in audio_files {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(&fname);
+        let meta = ent.metadata().ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or_else(now_ts);
+
+        let entry = match lib.entries.remove(&fname) {
+            Some(mut e) => {
+                if e.size_bytes != size {
                     e.size_bytes = size;
-                    if e.cover.as_ref().map(|c| !dir.join(c).is_file()).unwrap_or(true) {
-                        e.cover = detected_cover.clone();
+                    dirty = true;
+                }
+                if e.cover.as_ref().map(|c| !all_files.contains(c)).unwrap_or(true) {
+                    let detected_cover = find_cover_in_set(&all_files, stem);
+                    if e.cover != detected_cover {
+                        e.cover = detected_cover;
+                        dirty = true;
                     }
-                    e
-                })
-                .unwrap_or_else(|| TrackEntry {
+                }
+                e
+            }
+            None => {
+                dirty = true;
+                let detected_cover = find_cover_in_set(&all_files, stem);
+                TrackEntry {
                     filename: fname.clone(),
                     title: pretty_title_from_filename(&fname),
                     artist: String::new(),
@@ -311,22 +335,30 @@ fn read_and_sync(dir: &Path) -> Library {
                     lrc_offset_ms: 0,
                     play_count: 0,
                     source_id: None,
-                });
-            seen.insert(fname, entry);
-        }
+                }
+            }
+        };
+        seen.insert(fname, entry);
     }
 
+    if seen.len() != prev_count || !lib.entries.is_empty() {
+        dirty = true;
+    }
     lib.entries = seen;
 
     // Prune deleted tracks out of playlists
     for pl in &mut lib.playlists {
+        let before = pl.tracks.len();
         pl.tracks.retain(|f| lib.entries.contains_key(f));
+        if pl.tracks.len() != before {
+            dirty = true;
+        }
     }
-    lib
+    (lib, dirty)
 }
 
 fn write_index(dir: &Path, lib: &Library) {
-    if let Ok(json) = serde_json::to_string_pretty(lib) {
+    if let Ok(json) = serde_json::to_string(lib) {
         let tmp = dir.join(".cache_index.json.tmp");
         if fs::write(&tmp, json).is_ok() {
             let _ = fs::rename(tmp, index_path(dir));
@@ -335,14 +367,31 @@ fn write_index(dir: &Path, lib: &Library) {
 }
 
 pub fn load_and_sync_library(dir: &Path) -> Library {
-    edit_library(dir, |_| ()).0
+    let _guard = lock_index(dir);
+    let (lib, dirty) = read_and_sync(dir);
+    if dirty || !index_path(dir).is_file() {
+        write_index(dir, &lib);
+    }
+    lib
 }
 
-/// The only way to change the index: re-read, apply, write, all under the lock.
-/// Saving a stale in-memory copy is what used to wipe the names of new downloads.
+/// Full filesystem-synced index edit: re-reads & syncs directory, applies change, writes under lock.
 pub fn edit_library<R>(dir: &Path, change: impl FnOnce(&mut Library) -> R) -> (Library, R) {
     let _guard = lock_index(dir);
-    let mut lib = read_and_sync(dir);
+    let (mut lib, _) = read_and_sync(dir);
+    let out = change(&mut lib);
+    write_index(dir, &lib);
+    (lib, out)
+}
+
+/// Fast metadata/preference edit under the same lock without re-scanning the directory on disk.
+pub fn edit_library_fast<R>(dir: &Path, change: impl FnOnce(&mut Library) -> R) -> (Library, R) {
+    let _guard = lock_index(dir);
+    let mut lib = if index_path(dir).is_file() {
+        read_index_only(dir)
+    } else {
+        read_and_sync(dir).0
+    };
     let out = change(&mut lib);
     write_index(dir, &lib);
     (lib, out)

@@ -7,7 +7,12 @@ use crate::{
     names,
 };
 use serde_json::Value;
-use std::{collections::HashMap, fs, path::Path, process::Command};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+    process::Command,
+};
 
 /// Slug rule of older builds (accented letters were dropped from filenames).
 fn legacy_slug(raw: &str) -> String {
@@ -94,7 +99,14 @@ fn catalogue(artist: &str) -> Vec<SpotifyTrackSpec> {
 
 /// Returns how many names and covers were fixed.
 pub fn repair_library(dir: &Path) -> usize {
-    repair_names(dir) + upgrade_covers(dir)
+    let lib = load_and_sync_library(dir);
+    let names_fixed = repair_names(dir, &lib);
+    let covers_fixed = if names_fixed > 0 {
+        upgrade_covers(dir, &load_and_sync_library(dir))
+    } else {
+        upgrade_covers(dir, &lib)
+    };
+    names_fixed + covers_fixed
 }
 
 fn width_of(path: &Path) -> u32 {
@@ -107,17 +119,26 @@ fn width_of(path: &Path) -> u32 {
 }
 
 /// Replaces small cover files with the 500px album art, once per file.
-fn upgrade_covers(dir: &Path) -> usize {
+fn upgrade_covers(dir: &Path, lib: &crate::cache::Library) -> usize {
     const WANT: u32 = 500;
     let tried_path = dir.join(".covers_checked");
     let mut tried = fs::read_to_string(&tried_path).unwrap_or_default();
-    let lib = load_and_sync_library(dir);
+    let mut tried_set: HashSet<String> = tried.lines().map(str::to_string).collect();
+    let mut tried_dirty = false;
     let mut upgraded = 0;
     for e in lib.entries.values() {
         let Some(cover) = &e.cover else { continue };
+        // Check tried_set BEFORE opening the image file on disk!
+        if e.artist.is_empty() || tried_set.contains(cover) {
+            continue;
+        }
         let path = dir.join(cover);
         let have = width_of(&path);
-        if have >= WANT || e.artist.is_empty() || tried.lines().any(|l| l == cover) {
+        if have >= WANT {
+            tried.push_str(cover);
+            tried.push('\n');
+            tried_set.insert(cover.clone());
+            tried_dirty = true;
             continue;
         }
         let query = format!("{} {}", e.artist, names::clean_title(&e.title, &e.artist));
@@ -149,13 +170,16 @@ fn upgrade_covers(dir: &Path) -> usize {
         }
         tried.push_str(cover);
         tried.push('\n');
+        tried_set.insert(cover.clone());
+        tried_dirty = true;
     }
-    let _ = fs::write(tried_path, tried);
+    if tried_dirty {
+        let _ = fs::write(tried_path, tried);
+    }
     upgraded
 }
 
-fn repair_names(dir: &Path) -> usize {
-    let lib = load_and_sync_library(dir);
+fn repair_names(dir: &Path, lib: &crate::cache::Library) -> usize {
 
     // 1. Clean up raw upload names (no network needed).
     let renames: Vec<(String, String, String)> = lib
