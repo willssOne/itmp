@@ -230,6 +230,14 @@ pub struct MpvPlayer {
     child: Option<Child>,
     #[cfg(windows)]
     job: Option<win_ipc::KillOnCloseJob>,
+    #[cfg(target_os = "linux")]
+    native: crate::native_audio::NativeAudio,
+    #[cfg(target_os = "linux")]
+    use_native: bool,
+    current_path: Option<PathBuf>,
+    cmd_conn: Mutex<Option<IpcCmdConn>>,
+    mpv_filters_dirty: bool,
+    mpv_tune_dirty: bool,
     pub volume: i32,
     pub current_file: Option<String>,
     /// True when the active stream loaded into mpv is a discrete 5.1 AC-3 file.
@@ -261,6 +269,14 @@ impl MpvPlayer {
             child: None,
             #[cfg(windows)]
             job: win_ipc::KillOnCloseJob::new(),
+            #[cfg(target_os = "linux")]
+            native: crate::native_audio::NativeAudio::new(),
+            #[cfg(target_os = "linux")]
+            use_native: false,
+            current_path: None,
+            cmd_conn: Mutex::new(None),
+            mpv_filters_dirty: false,
+            mpv_tune_dirty: false,
             volume: 65,
             current_file: None,
             playing_surround: false,
@@ -273,6 +289,44 @@ impl MpvPlayer {
             poller_running: Arc::new(AtomicBool::new(false)),
             poll_kick: Arc::new((Mutex::new(false), Condvar::new())),
             plain_mpv: false,
+        }
+    }
+
+    pub fn has_live_spectrum(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.use_native && self.native.is_active()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    pub fn live_spectrum(&self) -> Option<([f32; crate::visualizer::SPECTRUM_BANDS], f32)> {
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            return self.native.live_spectrum();
+        }
+        None
+    }
+
+    fn stop_mpv_child(&mut self) {
+        self.poller_running.store(false, Ordering::SeqCst);
+        if let Ok(mut c) = self.cmd_conn.lock() {
+            *c = None;
+        }
+        if self.child.is_some() && self.ipc_ready() {
+            let _ = self.send_cmd_raw(json!(["quit"]), Duration::from_millis(100));
+        }
+        if let Some(mut ch) = self.child.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        #[cfg(unix)]
+        let _ = fs::remove_file(&self.sock_path);
+        if let Ok(mut g) = self.cached_pb.lock() {
+            *g = None;
         }
     }
 
@@ -374,11 +428,17 @@ impl MpvPlayer {
         let parent_pid = std::process::id() as i32;
         let mut cmd = Command::new("mpv");
         cmd.args([
+            "--no-config",
             "--no-video",
+            "--vo=null",
+            "--hwdec=no",
             "--no-terminal",
             "--really-quiet",
             "--audio-display=no",
             "--idle=yes",
+            "--cache=no",
+            "--demuxer-max-bytes=2MiB",
+            "--demuxer-max-back-bytes=512KiB",
             #[cfg(target_os = "linux")]
             "--ao=pipewire",
             "--audio-channels=auto-safe",
@@ -437,6 +497,10 @@ impl MpvPlayer {
                 win_ipc::PipeStream::connect(&self.sock_path, Duration::from_millis(20)).is_ok();
             if ready {
                 self.child = Some(child);
+                self.mpv_filters_dirty =
+                    !self.censored.is_empty() || self.eq.is_active() || self.dsp.is_active();
+                self.mpv_tune_dirty =
+                    !self.tune.linked || (self.tune.speed - 1.0).abs() > 1e-4 || self.tune.semitones.abs() > 1e-4;
                 self.ensure_poller_started();
                 return Ok(());
             }
@@ -469,42 +533,86 @@ impl MpvPlayer {
     }
 
     fn send_cmd_raw(&self, cmd: Value, wait: Duration) -> Option<Value> {
-        let mut stream = self.connect_ipc(wait, Duration::from_millis(120))?;
-        let req = json!({ "command": cmd, "request_id": 1 });
-        let line = format!("{req}\n");
-        stream.write_all(line.as_bytes()).ok()?;
-
-        let mut reader = BufReader::new(stream);
-        let mut buf = String::new();
-        for _ in 0..8 {
-            buf.clear();
-            if reader.read_line(&mut buf).ok()? == 0 {
-                break;
+        let mut guard = self.cmd_conn.lock().ok()?;
+        for attempt in 0..2 {
+            if guard.is_none() {
+                let stream = self.connect_ipc(wait, Duration::from_millis(120))?;
+                *guard = IpcCmdConn::new(stream);
             }
-            if let Ok(v) = serde_json::from_str::<Value>(&buf) {
-                if v.get("request_id").and_then(|r| r.as_i64()) == Some(1) {
-                    return Some(v);
+            if let Some(conn) = guard.as_mut() {
+                if let Some(resp) = conn.send(&cmd, wait) {
+                    return Some(resp);
                 }
+            }
+            *guard = None;
+            if attempt == 1 {
+                break;
             }
         }
         None
     }
 
     pub fn play_file(&mut self, full_path: &Path, filename: &str) -> Result<(), String> {
+        let is_ac3 = full_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ac3"));
+        self.playing_surround = is_ac3;
+        self.current_path = Some(full_path.to_path_buf());
+
+        #[cfg(target_os = "linux")]
+        if crate::native_audio::NativeAudio::is_available()
+            && crate::native_audio::supports_path(full_path)
+            && std::env::var_os("PEAR_FORCE_MPV").is_none()
+        {
+            if self
+                .native
+                .play_file(
+                    full_path,
+                    0.0,
+                    false,
+                    self.volume,
+                    self.eq,
+                    self.dsp,
+                    self.tune,
+                    self.censored.clone(),
+                    self.style,
+                )
+                .is_ok()
+            {
+                if self.child.is_some() {
+                    self.stop_mpv_child();
+                }
+                self.use_native = true;
+                self.current_file = Some(filename.to_string());
+                return Ok(());
+            }
+            self.native.stop();
+            self.use_native = false;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.native.stop();
+            self.use_native = false;
+        }
+
         self.ensure_started()?;
         if let Ok(mut guard) = self.cached_pb.lock() {
             *guard = None;
         }
         let path_str = full_path.to_str().ok_or("invalid path")?;
-        self.playing_surround = full_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ac3"));
-        if !self.apply_audio_filters() && !self.censored.is_empty() {
-            // Never play unfiltered when the censor filter was asked for.
-            return Err("mpv rejected the audio filter".into());
+        if self.mpv_filters_dirty || !self.censored.is_empty() || self.eq.is_active() || self.dsp.is_active() {
+            if !self.apply_audio_filters() && !self.censored.is_empty() {
+                // Never play unfiltered when the censor filter was asked for.
+                return Err("mpv rejected the audio filter".into());
+            }
+            self.mpv_filters_dirty = false;
         }
-        self.apply_tune();
+        if self.mpv_tune_dirty {
+            self.apply_tune();
+            self.mpv_tune_dirty = false;
+        }
         self.send_cmd(json!(["set_property", "start", "none"]));
         self.send_cmd(json!(["loadfile", path_str, "replace"]));
         self.send_cmd(json!(["set_property", "volume", self.volume]));
@@ -521,16 +629,58 @@ impl MpvPlayer {
         pos_sec: f64,
         paused: bool,
     ) -> Result<(), String> {
-        self.ensure_started()?;
-        let path_str = full_path.to_str().ok_or("invalid path")?;
-        self.playing_surround = full_path
+        let is_ac3 = full_path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("ac3"));
+        self.playing_surround = is_ac3;
+        self.current_path = Some(full_path.to_path_buf());
+
+        #[cfg(target_os = "linux")]
+        if crate::native_audio::NativeAudio::is_available()
+            && crate::native_audio::supports_path(full_path)
+            && std::env::var_os("PEAR_FORCE_MPV").is_none()
+        {
+            if self
+                .native
+                .play_file(
+                    full_path,
+                    pos_sec,
+                    paused,
+                    self.volume,
+                    self.eq,
+                    self.dsp,
+                    self.tune,
+                    self.censored.clone(),
+                    self.style,
+                )
+                .is_ok()
+            {
+                if self.child.is_some() {
+                    self.stop_mpv_child();
+                }
+                self.use_native = true;
+                self.current_file = Some(filename.to_string());
+                return Ok(());
+            }
+            self.native.stop();
+            self.use_native = false;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.native.stop();
+            self.use_native = false;
+        }
+
+        self.ensure_started()?;
+        let path_str = full_path.to_str().ok_or("invalid path")?;
         if !self.apply_audio_filters() && !self.censored.is_empty() {
             return Err("mpv rejected the audio filter".into());
         }
+        self.mpv_filters_dirty = false;
         self.apply_tune();
+        self.mpv_tune_dirty = false;
         // `loadfile` is asynchronous: setting the global `start` property and resetting it
         // right after races the load, and the new file used to begin at 0:00. A per-file
         // option travels with the load itself (mpv 0.38+: url, flags, index, options).
@@ -553,7 +703,20 @@ impl MpvPlayer {
         }
         self.censored = ranges;
         self.style = style;
-        !self.ipc_ready() || self.apply_audio_filters()
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            self.native.set_censored(self.censored.clone(), self.style);
+            return true;
+        }
+        self.mpv_filters_dirty = true;
+        if self.child.is_none() || !self.ipc_ready() {
+            return true;
+        }
+        let ok = self.apply_audio_filters();
+        if ok {
+            self.mpv_filters_dirty = false;
+        }
+        ok
     }
 
     /// Updates the 10-band equalizer, live if something is playing.
@@ -562,7 +725,20 @@ impl MpvPlayer {
             return true;
         }
         self.eq = eq;
-        !self.ipc_ready() || self.apply_audio_filters()
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            self.native.set_eq(eq);
+            return true;
+        }
+        self.mpv_filters_dirty = true;
+        if self.child.is_none() || !self.ipc_ready() {
+            return true;
+        }
+        let ok = self.apply_audio_filters();
+        if ok {
+            self.mpv_filters_dirty = false;
+        }
+        ok
     }
 
     /// Updates the real-time DSP audio effects rack, live if something is playing.
@@ -571,17 +747,44 @@ impl MpvPlayer {
             return true;
         }
         self.dsp = dsp;
-        !self.ipc_ready() || self.apply_audio_filters()
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            self.native.set_dsp(dsp);
+            return true;
+        }
+        self.mpv_filters_dirty = true;
+        if self.child.is_none() || !self.ipc_ready() {
+            return true;
+        }
+        let ok = self.apply_audio_filters();
+        if ok {
+            self.mpv_filters_dirty = false;
+        }
+        ok
     }
 
-    /// Updates both EQ and DSP in a single mpv filter-chain reload.
+    /// Updates both EQ and DSP in a single filter-chain reload.
     pub fn set_eq_and_dsp(&mut self, eq: Equalizer, dsp: AudioDsp) -> bool {
         if eq == self.eq && dsp == self.dsp {
             return true;
         }
         self.eq = eq;
         self.dsp = dsp;
-        !self.ipc_ready() || self.apply_audio_filters()
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            self.native.set_eq(eq);
+            self.native.set_dsp(dsp);
+            return true;
+        }
+        self.mpv_filters_dirty = true;
+        if self.child.is_none() || !self.ipc_ready() {
+            return true;
+        }
+        let ok = self.apply_audio_filters();
+        if ok {
+            self.mpv_filters_dirty = false;
+        }
+        ok
     }
 
     /// Applies censor, equalizer, and DSP filters inside mpv without overriding each other.
@@ -610,7 +813,30 @@ impl MpvPlayer {
     /// Changes speed and pitch, live if something is playing.
     pub fn set_tune(&mut self, tune: Tune) -> bool {
         self.tune = tune;
-        !self.ipc_ready() || self.apply_tune()
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            let needs_mpv = !tune.linked
+                && ((tune.speed - 1.0).abs() > 1e-4 || tune.semitones.abs() > 1e-4);
+            if !needs_mpv {
+                self.native.set_tune(tune);
+                return true;
+            }
+            // User asked for unlinked pitch/time-stretch mid-song: hand off seamlessly to mpv!
+            if let (Some(path), Some(fname)) = (self.current_path.clone(), self.current_file.clone()) {
+                let pb = self.native.poll_state();
+                return self.swap_file_preserve_pos(&path, &fname, pb.pos, pb.paused).is_ok();
+            }
+            return true;
+        }
+        self.mpv_tune_dirty = true;
+        if self.child.is_none() || !self.ipc_ready() {
+            return true;
+        }
+        let ok = self.apply_tune();
+        if ok {
+            self.mpv_tune_dirty = false;
+        }
+        ok
     }
 
     fn apply_tune(&self) -> bool {
@@ -635,24 +861,44 @@ impl MpvPlayer {
     }
 
     pub fn toggle_pause(&self) {
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            self.native.toggle_pause();
+            return;
+        }
         if self.ipc_ready() {
             let _ = self.send_cmd(json!(["cycle", "pause"]));
         }
     }
 
     pub fn set_pause(&self, paused: bool) {
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            self.native.set_pause(paused);
+            return;
+        }
         if self.ipc_ready() {
             let _ = self.send_cmd(json!(["set_property", "pause", paused]));
         }
     }
 
     pub fn seek_rel(&self, delta_sec: f64) {
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            self.native.seek_rel(delta_sec);
+            return;
+        }
         if self.ipc_ready() {
             let _ = self.send_cmd(json!(["seek", delta_sec, "relative"]));
         }
     }
 
     pub fn seek_abs(&self, target_sec: f64) {
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            self.native.seek_abs(target_sec);
+            return;
+        }
         if self.ipc_ready() {
             let t = target_sec.max(0.0);
             let _ = self.send_cmd(json!(["seek", t, "absolute"]));
@@ -660,6 +906,11 @@ impl MpvPlayer {
     }
 
     pub fn seek_percent(&self, pct: f64) {
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            self.native.seek_percent(pct);
+            return;
+        }
         if self.ipc_ready() {
             let p = pct.clamp(0.0, 100.0);
             let _ = self.send_cmd(json!(["seek", p, "absolute-percent"]));
@@ -668,6 +919,11 @@ impl MpvPlayer {
 
     pub fn set_volume(&mut self, vol: i32) {
         self.volume = vol.clamp(0, 100);
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            self.native.set_volume(self.volume);
+            return;
+        }
         if self.ipc_ready() {
             let _ = self.send_cmd(json!(["set_property", "volume", self.volume]));
         }
@@ -675,6 +931,10 @@ impl MpvPlayer {
 
     /// Returns the latest playback state in O(1) without blocking the UI thread.
     pub fn poll_state(&self) -> PlaybackState {
+        #[cfg(target_os = "linux")]
+        if self.use_native {
+            return self.native.poll_state();
+        }
         if self.child.is_none() || !self.ipc_ready() {
             return PlaybackState::default();
         }
@@ -695,17 +955,14 @@ impl MpvPlayer {
     }
 
     pub fn stop(&mut self) {
-        self.poller_running.store(false, Ordering::SeqCst);
-        if self.ipc_ready() {
-            let _ = self.send_cmd(json!(["quit"]));
+        #[cfg(target_os = "linux")]
+        {
+            self.native.stop();
+            self.use_native = false;
         }
-        if let Some(mut ch) = self.child.take() {
-            let _ = ch.kill();
-            let _ = ch.wait();
-        }
-        #[cfg(unix)]
-        let _ = fs::remove_file(&self.sock_path);
+        self.stop_mpv_child();
         self.current_file = None;
+        self.current_path = None;
     }
 }
 
@@ -719,6 +976,49 @@ impl Drop for MpvPlayer {
 type IpcStream = UnixStream;
 #[cfg(windows)]
 type IpcStream = win_ipc::PipeStream;
+
+/// Persistent command IPC connection to mpv so we don't spawn a new mpv IPC thread per command.
+struct IpcCmdConn {
+    reader: BufReader<IpcStream>,
+    next_id: i64,
+}
+
+impl IpcCmdConn {
+    fn new(stream: IpcStream) -> Option<Self> {
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .write_all(b"{\"command\":[\"disable_event\",\"all\"]}\n")
+            .ok()?;
+        Some(Self { reader, next_id: 1 })
+    }
+
+    fn send(&mut self, cmd: &Value, wait: Duration) -> Option<Value> {
+        #[cfg(unix)]
+        let _ = self.reader.get_mut().set_read_timeout(Some(wait));
+        #[cfg(windows)]
+        self.reader.get_mut().set_read_timeout(wait);
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({ "command": cmd, "request_id": id });
+        let line = format!("{req}\n");
+        self.reader.get_mut().write_all(line.as_bytes()).ok()?;
+
+        let mut buf = String::new();
+        for _ in 0..16 {
+            buf.clear();
+            if self.reader.read_line(&mut buf).ok()? == 0 {
+                return None;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&buf) {
+                if v.get("request_id").and_then(|r| r.as_i64()) == Some(id) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+}
 
 /// The poller's own long-lived IPC connection.
 struct IpcPoller {

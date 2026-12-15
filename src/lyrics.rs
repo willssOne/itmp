@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::{BufReader, Read},
     path::Path,
     process::{Command, Stdio},
 };
@@ -38,73 +39,79 @@ pub struct AudioEnvelope {
 
 impl AudioEnvelope {
     pub fn extract(audio_path: &Path) -> Option<Self> {
-        // Single fast ffmpeg pass at 16 kHz stereo:
-        // ch0 = Mid (L+R)/2 vocal band (350–3200 Hz)
-        // ch1 = Side (L-R)/2 vocal/adlib band (450–4500 Hz)
-        let out = Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-i",
-                audio_path.to_str()?,
-                "-ar",
-                "16000",
-                "-af",
-                "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0-0.5*c1,highpass=f=350,lowpass=f=4200",
-                "-f",
-                "s16le",
-                "-",
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+        // Fast zero-subprocess in-process extraction on Linux (~200 KB RAM vs 50 MB ffmpeg!).
+        #[cfg(target_os = "linux")]
+        let native = crate::native_audio::extract_vocal_envelope_native(audio_path);
+        #[cfg(not(target_os = "linux"))]
+        let native: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
 
-        if !out.status.success() || out.stdout.len() < 1920 {
-            return None;
-        }
+        let (mid_rms, side_rms, hf_rms) = if let Some(triple) = native {
+            triple
+        } else {
+            // Streaming ffmpeg fallback: reads 15ms (960-byte) chunks without buffering the whole track.
+            let mut child = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-i",
+                    audio_path.to_str()?,
+                    "-ar",
+                    "16000",
+                    "-af",
+                    "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0-0.5*c1,highpass=f=350,lowpass=f=4200",
+                    "-f",
+                    "s16le",
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
 
-        // 240 stereo samples at 16000 Hz = 15ms per frame (4 bytes per stereo sample)
-        const SAMPLES_PER_FRAME: usize = 240;
-        const BYTES_PER_FRAME: usize = SAMPLES_PER_FRAME * 4;
-        let frame_count = out.stdout.len() / BYTES_PER_FRAME;
+            let stdout = child.stdout.take()?;
+            let mut reader = BufReader::with_capacity(16 * 1024, stdout);
+            const SAMPLES_PER_FRAME: usize = 240;
+            const BYTES_PER_FRAME: usize = SAMPLES_PER_FRAME * 4;
+            let mut frame_buf = [0u8; BYTES_PER_FRAME];
+            let mut mid_rms = Vec::with_capacity(16_000);
+            let mut side_rms = Vec::with_capacity(16_000);
+            let mut hf_rms = Vec::with_capacity(16_000);
+
+            while reader.read_exact(&mut frame_buf).is_ok() {
+                let mut m_sq = 0.0f64;
+                let mut s_sq = 0.0f64;
+                let mut diff_sq = 0.0f64;
+                let mut prev_m = 0.0f64;
+                for s in 0..SAMPLES_PER_FRAME {
+                    let idx = s * 4;
+                    let m =
+                        i16::from_le_bytes([frame_buf[idx], frame_buf[idx + 1]]) as f64 / 32768.0;
+                    let si = i16::from_le_bytes([frame_buf[idx + 2], frame_buf[idx + 3]]) as f64
+                        / 32768.0;
+                    m_sq += m * m;
+                    s_sq += si * si;
+                    let dm = m - prev_m;
+                    diff_sq += dm * dm;
+                    prev_m = m;
+                }
+                mid_rms.push((m_sq / SAMPLES_PER_FRAME as f64).sqrt() as f32);
+                side_rms.push((s_sq / SAMPLES_PER_FRAME as f64).sqrt() as f32);
+                hf_rms.push((diff_sq / SAMPLES_PER_FRAME as f64).sqrt() as f32);
+            }
+            let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+            if !ok || mid_rms.len() < 12 {
+                return None;
+            }
+            (mid_rms, side_rms, hf_rms)
+        };
+
+        let frame_count = mid_rms.len();
         if frame_count < 12 {
             return None;
         }
-
-        let mut mid_rms = Vec::with_capacity(frame_count);
-        let mut side_rms = Vec::with_capacity(frame_count);
-        let mut hf_rms = Vec::with_capacity(frame_count);
-        let mut total_side = 0.0f64;
-        let mut total_mid = 0.0f64;
-
-        for f in 0..frame_count {
-            let base = f * BYTES_PER_FRAME;
-            let mut m_sq = 0.0f64;
-            let mut s_sq = 0.0f64;
-            let mut diff_sq = 0.0f64;
-            let mut prev_m = 0.0f64;
-            for s in 0..SAMPLES_PER_FRAME {
-                let idx = base + s * 4;
-                let m = i16::from_le_bytes([out.stdout[idx], out.stdout[idx + 1]]) as f64 / 32768.0;
-                let si =
-                    i16::from_le_bytes([out.stdout[idx + 2], out.stdout[idx + 3]]) as f64 / 32768.0;
-                m_sq += m * m;
-                s_sq += si * si;
-                // First-order difference emphasizes consonant/syllable attacks (2–4 kHz)
-                let dm = m - prev_m;
-                diff_sq += dm * dm;
-                prev_m = m;
-            }
-            let mr = (m_sq / SAMPLES_PER_FRAME as f64).sqrt() as f32;
-            let sr = (s_sq / SAMPLES_PER_FRAME as f64).sqrt() as f32;
-            let hr = (diff_sq / SAMPLES_PER_FRAME as f64).sqrt() as f32;
-            total_mid += mr as f64;
-            total_side += sr as f64;
-            mid_rms.push(mr);
-            side_rms.push(sr);
-            hf_rms.push(hr);
-        }
+        let total_mid: f64 = mid_rms.iter().map(|&v| v as f64).sum();
+        let total_side: f64 = side_rms.iter().map(|&v| v as f64).sum();
 
         // If track is stereo, subtract side bleed from mid to isolate centered lead vocals,
         // and keep side vocal energy + excess vocal pockets for panned/reverbed adlibs.

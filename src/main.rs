@@ -13,6 +13,8 @@ mod lyrics;
 mod mem;
 mod metacache;
 mod names;
+#[cfg(target_os = "linux")]
+mod native_audio;
 mod player;
 mod qol;
 mod repair;
@@ -31,9 +33,9 @@ use artist::{
     parse_spotify_artist_id, search_albums, AlbumDetail, AlbumSummary, ArtistProfile,
 };
 use cache::{
-    add_track_to_playlist, audio_dir, clean_artist_name, edit_library, fmt_mb, fmt_time, has_lrc,
-    load_and_sync_library, now_ts, prune_lru, remove_track_files, total_cache_bytes, Library,
-    LikedArtist, Playlist, TrackEntry, DEFAULT_MAX_MB,
+    add_track_to_playlist, audio_dir, clean_artist_name, edit_library_fast, fmt_mb, fmt_time,
+    has_lrc, load_and_sync_library, now_ts, prune_lru, remove_track_files, total_cache_bytes,
+    Library, LikedArtist, Playlist, TrackEntry, DEFAULT_MAX_MB,
 };
 use art::{cached_remote_image, fetch_remote_image_to_temp, Art};
 use downloader::{
@@ -505,6 +507,7 @@ struct HitAreas {
 struct App {
     dir: PathBuf,
     max_bytes: u64,
+    pub gui_mode: bool,
     lib: Library,
     player: MpvPlayer,
     pb: PlaybackState,
@@ -530,6 +533,7 @@ struct App {
 
     aligner: sync::Aligner,
     surround_encoder: surround::SurroundEncoder,
+    envelope_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Title key -> (artist, seconds) of everything downloaded, for "saved" marks.
     saved: HashMap<String, Vec<(String, u64)>>,
     saved_ids: HashSet<String>,
@@ -701,6 +705,7 @@ impl App {
         let mut app = Self {
             dir,
             max_bytes: max_mb * 1_048_576,
+            gui_mode: false,
             lib,
             player: MpvPlayer::new(),
             pb: PlaybackState::default(),
@@ -722,6 +727,7 @@ impl App {
             play_when_ready: None,
             aligner,
             surround_encoder,
+            envelope_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             saved: HashMap::new(),
             saved_ids: HashSet::new(),
             focus: Focus::Main,
@@ -861,11 +867,16 @@ impl App {
         cache::find_cached_track(&self.lib, &job.title, &job.artist, job.duration_sec, id)
     }
 
-    /// Applies a change to the on-disk library and adopts the result.
+    /// Applies a metadata/preference change to the on-disk library and adopts the result
+    /// without rescanning the entire audio directory.
     fn edit<R>(&mut self, change: impl FnOnce(&mut Library) -> R) -> R {
-        let (lib, out) = edit_library(&self.dir, change);
+        let prev_len = self.lib.entries.len();
+        let (lib, out) = edit_library_fast(&self.dir, change);
+        let len_changed = lib.entries.len() != prev_len;
         self.lib = lib;
-        self.index_saved();
+        if len_changed {
+            self.index_saved();
+        }
         out
     }
 
@@ -1620,7 +1631,6 @@ impl App {
             .get(fname)
             .and_then(|e| e.cover.as_deref())
             .map(|c| self.dir.join(c))
-            .filter(|p| p.is_file())
     }
 
     fn play_filename(&mut self, fname: &str, record_history: bool) {
@@ -1793,17 +1803,6 @@ impl App {
         // Lyrics first, so the filter is in place before the first sample plays.
         self.refresh_lyrics_for(fname);
         self.refresh_cover_accent(Some(fname));
-        if self.viz.spectrum_file.as_deref() != Some(fname) {
-            self.viz.spectrum = None;
-            self.viz.spectrum_file = Some(fname.to_string());
-            let spec_path = full.clone();
-            let spec_name = fname.to_string();
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                let spec = visualizer::AudioSpectrum::extract(&spec_path);
-                let _ = tx.send(WorkerMsg::SpectrumReady(spec_name, spec));
-            });
-        }
         let play_path = self.playback_path(fname);
         let encoding_51 = if self.lib.surround_51 && surround::available() && surround::needs_encode(&self.dir, fname) {
             self.surround_encoder.request(fname);
@@ -1813,6 +1812,21 @@ impl App {
         };
         match self.player.play_file(&play_path, fname) {
             Ok(()) => {
+                // Only run offline ffmpeg spectrum extraction when we don't have a live native FFT
+                // tap or when TUI needs the full-track waveform skyline/BPM.
+                if self.viz.spectrum_file.as_deref() != Some(fname) {
+                    self.viz.spectrum = None;
+                    self.viz.spectrum_file = Some(fname.to_string());
+                    if !self.player.has_live_spectrum() || !self.gui_mode {
+                        let spec_path = full.clone();
+                        let spec_name = fname.to_string();
+                        let tx = self.tx.clone();
+                        thread::spawn(move || {
+                            let spec = visualizer::AudioSpectrum::extract(&spec_path);
+                            let _ = tx.send(WorkerMsg::SpectrumReady(spec_name, spec));
+                        });
+                    }
+                }
                 self.ab_loop.clear();
                 self.was_playing_file = true;
                 self.smooth_pos = 0.0;
@@ -2535,13 +2549,19 @@ impl App {
         if !already_aligned && sync::available() {
             self.aligner.request(fname);
         }
-        // Analyze real audio vocal envelope in background:
-        // - For unaligned tracks: matches word & adlib timing + vocal sustain drags
-        // - For Whisper-aligned tracks: preserves exact Whisper timings + applies vocal sustain drags
+        // Analyze real audio vocal envelope in background (in-process on Linux, zero subprocesses):
+        let gen = self.envelope_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let gen_flag = std::sync::Arc::clone(&self.envelope_gen);
         thread::spawn(move || {
+            if gen_flag.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                return;
+            }
             if let Some(env) = AudioEnvelope::extract(&dir.join(&file)) {
+                if gen_flag.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                    return;
+                }
                 let enriched = load_lrc(&dir, &file, Some(&env));
-                if !enriched.is_empty() {
+                if !enriched.is_empty() && gen_flag.load(std::sync::atomic::Ordering::Relaxed) == gen {
                     let _ = tx.send(WorkerMsg::LyricsAligned(file, enriched));
                 }
             }
@@ -3131,6 +3151,12 @@ impl App {
     }
 
     fn refresh_cover_accent(&mut self, fname: Option<&str>) {
+        if !self.lib.effects.album_tint {
+            self.cover_accent = None;
+            self.cover_accent_file = None;
+            self.refresh_effective_theme();
+            return;
+        }
         let target = fname
             .map(str::to_string)
             .or_else(|| self.player.current_file.clone());
@@ -3301,6 +3327,7 @@ impl App {
                 self.set_notice("Sleep timer finished — playback paused");
             }
         }
+        self.viz.live = self.player.live_spectrum();
         self.viz.tick(
             dt as f32,
             self.smooth_pos,

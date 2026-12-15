@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     f32::consts::PI,
+    io::{BufReader, Read},
     path::Path,
     process::{Command, Stdio},
 };
@@ -88,7 +89,7 @@ pub struct AudioSpectrum {
 
 impl AudioSpectrum {
     pub fn extract(audio_path: &Path) -> Option<Self> {
-        let out = Command::new("ffmpeg")
+        let mut child = Command::new("ffmpeg")
             .args([
                 "-v",
                 "error",
@@ -103,22 +104,70 @@ impl AudioSpectrum {
                 "-",
             ])
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .spawn()
             .ok()?;
 
-        if !out.status.success() || out.stdout.len() < FFT_SIZE * 2 {
+        let stdout = child.stdout.take()?;
+        let mut reader = BufReader::with_capacity(16 * 1024, stdout);
+        // Stream HOP_SIZE (735) s16le samples at a time without buffering the entire track in RAM!
+        let mut raw_frames: Vec<[f32; SPECTRUM_BANDS]> = Vec::with_capacity(8192);
+        let mut raw_bass: Vec<f32> = Vec::with_capacity(8192);
+        let window = hann_window();
+        let edges = log_bin_edges();
+        let mut re = [0.0f32; FFT_SIZE];
+        let mut im = [0.0f32; FFT_SIZE];
+        let mut band_peaks = [1e-4f32; SPECTRUM_BANDS];
+        let mut bass_peak = 1e-4f32;
+
+        // First FFT_SIZE samples, then advance by HOP_SIZE per frame.
+        let mut first_buf = [0u8; FFT_SIZE * 2];
+        let mut hop_buf = [0u8; HOP_SIZE * 2];
+        if reader.read_exact(&mut first_buf).is_ok() {
+            let mut win_samples = [0.0f32; FFT_SIZE];
+            for i in 0..FFT_SIZE {
+                win_samples[i] = i16::from_le_bytes([first_buf[i * 2], first_buf[i * 2 + 1]]) as f32 / 32768.0;
+            }
+            push_fft_frame(
+                &win_samples,
+                &window,
+                &edges,
+                &mut re,
+                &mut im,
+                &mut band_peaks,
+                &mut bass_peak,
+                &mut raw_frames,
+                &mut raw_bass,
+            );
+            while reader.read_exact(&mut hop_buf).is_ok() {
+                // HOP_SIZE (735) > FFT_SIZE (512): the last FFT_SIZE samples of the hop form the next window!
+                let tail = HOP_SIZE - FFT_SIZE;
+                for i in 0..FFT_SIZE {
+                    let b = (tail + i) * 2;
+                    win_samples[i] = i16::from_le_bytes([hop_buf[b], hop_buf[b + 1]]) as f32 / 32768.0;
+                }
+                push_fft_frame(
+                    &win_samples,
+                    &window,
+                    &edges,
+                    &mut re,
+                    &mut im,
+                    &mut band_peaks,
+                    &mut bass_peak,
+                    &mut raw_frames,
+                    &mut raw_bass,
+                );
+            }
+        }
+        let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        if !ok || raw_frames.is_empty() {
             return None;
         }
-
-        let sample_count = out.stdout.len() / 2;
-        let mut samples = Vec::with_capacity(sample_count);
-        for chunk in out.stdout.chunks_exact(2) {
-            samples.push(i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0);
-        }
-        Some(Self::from_pcm(&samples))
+        Some(Self::finalize(raw_frames, raw_bass, band_peaks, bass_peak))
     }
 
+    #[cfg(test)]
     pub fn from_pcm(samples: &[f32]) -> Self {
         if samples.len() < FFT_SIZE {
             return Self {
@@ -130,69 +179,40 @@ impl AudioSpectrum {
             };
         }
 
-        // Hann window
-        let window: Vec<f32> = (0..FFT_SIZE)
-            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos()))
-            .collect();
-
-        // Logarithmic bin edges from 35 Hz to 9.8 kHz
-        let f_min = 35.0f32;
-        let f_max = 9800.0f32;
-        let bin_hz = SAMPLE_RATE as f32 / FFT_SIZE as f32;
-        let mut edges = [0usize; SPECTRUM_BANDS + 1];
-        for i in 0..=SPECTRUM_BANDS {
-            let t = i as f32 / SPECTRUM_BANDS as f32;
-            let hz = f_min * (f_max / f_min).powf(t);
-            let mut bin = (hz / bin_hz).round() as usize;
-            bin = bin.clamp(1, FFT_SIZE / 2 - 1);
-            if i > 0 && bin <= edges[i - 1] {
-                bin = (edges[i - 1] + 1).min(FFT_SIZE / 2 - 1);
-            }
-            edges[i] = bin;
-        }
-
+        let window = hann_window();
+        let edges = log_bin_edges();
         let frame_count = (samples.len() - FFT_SIZE) / HOP_SIZE + 1;
         let mut raw_frames: Vec<[f32; SPECTRUM_BANDS]> = Vec::with_capacity(frame_count);
         let mut raw_bass: Vec<f32> = Vec::with_capacity(frame_count);
         let mut re = [0.0f32; FFT_SIZE];
         let mut im = [0.0f32; FFT_SIZE];
-
         let mut band_peaks = [1e-4f32; SPECTRUM_BANDS];
         let mut bass_peak = 1e-4f32;
 
         for f in 0..frame_count {
             let start = f * HOP_SIZE;
-            for i in 0..FFT_SIZE {
-                re[i] = samples[start + i] * window[i];
-                im[i] = 0.0;
-            }
-            fft_in_place(&mut re, &mut im);
-
-            let mut bands = [0.0f32; SPECTRUM_BANDS];
-            for b in 0..SPECTRUM_BANDS {
-                let lo = edges[b];
-                let hi = edges[b + 1].max(lo + 1).min(FFT_SIZE / 2);
-                let mut sum_sq = 0.0f32;
-                for k in lo..hi {
-                    sum_sq += re[k] * re[k] + im[k] * im[k];
-                }
-                let rms = (sum_sq / (hi - lo) as f32).sqrt() / (FFT_SIZE as f32 * 0.25);
-                // Gentle spectral tilt so treble & hi-hats dance alongside sub-bass.
-                let tilt = 1.0 + (b as f32 / SPECTRUM_BANDS as f32).powf(1.2) * 2.4;
-                let v = (1.0 + rms * tilt * 14.0).ln();
-                bands[b] = v;
-                if v > band_peaks[b] {
-                    band_peaks[b] = v;
-                }
-            }
-            let bass = (bands[0] + bands[1] + bands[2] + bands[3]) * 0.25;
-            if bass > bass_peak {
-                bass_peak = bass;
-            }
-            raw_frames.push(bands);
-            raw_bass.push(bass);
+            push_fft_frame(
+                &samples[start..start + FFT_SIZE],
+                &window,
+                &edges,
+                &mut re,
+                &mut im,
+                &mut band_peaks,
+                &mut bass_peak,
+                &mut raw_frames,
+                &mut raw_bass,
+            );
         }
 
+        Self::finalize(raw_frames, raw_bass, band_peaks, bass_peak)
+    }
+
+    fn finalize(
+        raw_frames: Vec<[f32; SPECTRUM_BANDS]>,
+        raw_bass: Vec<f32>,
+        band_peaks: [f32; SPECTRUM_BANDS],
+        bass_peak: f32,
+    ) -> Self {
         // Normalize per-band using robust 96th-ish ceiling so quiet songs still pop
         // while preserving real dynamics between intros, verses, and drops.
         let mut scales = [1.0f32; SPECTRUM_BANDS];
@@ -263,6 +283,74 @@ impl AudioSpectrum {
         let b1 = self.bass_energy[i1] as f32 / 255.0;
         (out, b0 + (b1 - b0) * frac)
     }
+}
+
+fn hann_window() -> [f32; FFT_SIZE] {
+    let mut window = [0.0f32; FFT_SIZE];
+    for (i, w) in window.iter_mut().enumerate() {
+        *w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos());
+    }
+    window
+}
+
+fn log_bin_edges() -> [usize; SPECTRUM_BANDS + 1] {
+    let f_min = 35.0f32;
+    let f_max = 9800.0f32;
+    let bin_hz = SAMPLE_RATE as f32 / FFT_SIZE as f32;
+    let mut edges = [0usize; SPECTRUM_BANDS + 1];
+    for i in 0..=SPECTRUM_BANDS {
+        let t = i as f32 / SPECTRUM_BANDS as f32;
+        let hz = f_min * (f_max / f_min).powf(t);
+        let mut bin = (hz / bin_hz).round() as usize;
+        bin = bin.clamp(1, FFT_SIZE / 2 - 1);
+        if i > 0 && bin <= edges[i - 1] {
+            bin = (edges[i - 1] + 1).min(FFT_SIZE / 2 - 1);
+        }
+        edges[i] = bin;
+    }
+    edges
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_fft_frame(
+    samples: &[f32],
+    window: &[f32; FFT_SIZE],
+    edges: &[usize; SPECTRUM_BANDS + 1],
+    re: &mut [f32; FFT_SIZE],
+    im: &mut [f32; FFT_SIZE],
+    band_peaks: &mut [f32; SPECTRUM_BANDS],
+    bass_peak: &mut f32,
+    raw_frames: &mut Vec<[f32; SPECTRUM_BANDS]>,
+    raw_bass: &mut Vec<f32>,
+) {
+    for i in 0..FFT_SIZE {
+        re[i] = samples[i] * window[i];
+        im[i] = 0.0;
+    }
+    fft_in_place(re, im);
+
+    let mut bands = [0.0f32; SPECTRUM_BANDS];
+    for b in 0..SPECTRUM_BANDS {
+        let lo = edges[b];
+        let hi = edges[b + 1].max(lo + 1).min(FFT_SIZE / 2);
+        let mut sum_sq = 0.0f32;
+        for k in lo..hi {
+            sum_sq += re[k] * re[k] + im[k] * im[k];
+        }
+        let rms = (sum_sq / (hi - lo) as f32).sqrt() / (FFT_SIZE as f32 * 0.25);
+        let tilt = 1.0 + (b as f32 / SPECTRUM_BANDS as f32).powf(1.2) * 2.4;
+        let v = (1.0 + rms * tilt * 14.0).ln();
+        bands[b] = v;
+        if v > band_peaks[b] {
+            band_peaks[b] = v;
+        }
+    }
+    let bass = (bands[0] + bands[1] + bands[2] + bands[3]) * 0.25;
+    if bass > *bass_peak {
+        *bass_peak = bass;
+    }
+    raw_frames.push(bands);
+    raw_bass.push(bass);
 }
 
 /// Iterative Cooley-Tukey radix-2 FFT (power-of-two length).
@@ -399,6 +487,8 @@ fn estimate_bpm(bass: &[u8], frame_sec: f64) -> Option<u16> {
 pub struct VisualizerState {
     pub spectrum: Option<AudioSpectrum>,
     pub spectrum_file: Option<String>,
+    /// Live 24-band FFT + bass energy pushed directly from the in-process audio engine.
+    pub live: Option<([f32; SPECTRUM_BANDS], f32)>,
     pub levels: [f32; SPECTRUM_BANDS],
     pub peaks: [f32; SPECTRUM_BANDS],
     pub peak_vel: [f32; SPECTRUM_BANDS],
@@ -414,6 +504,7 @@ impl Default for VisualizerState {
         Self {
             spectrum: None,
             spectrum_file: None,
+            live: None,
             levels: [0.0; SPECTRUM_BANDS],
             peaks: [0.0; SPECTRUM_BANDS],
             peak_vel: [0.0; SPECTRUM_BANDS],
@@ -427,12 +518,33 @@ impl Default for VisualizerState {
 }
 
 impl VisualizerState {
+    /// True once paused decay has settled to zero (no need to keep redrawing at VSync).
+    pub fn is_settled(&self) -> bool {
+        self.bass < 0.002
+            && self.levels.iter().all(|&v| v < 0.002)
+            && self.peaks.iter().all(|&v| v < 0.002)
+    }
+
+    /// Unsmoothed bass level at `pos_sec` (0..=1) while playing.
+    pub fn bass_target(&self, pos_sec: f64, eq: &Equalizer) -> f32 {
+        match (self.live, &self.spectrum) {
+            (Some((_, bass)), _) => bass,
+            (None, Some(spec)) => (spec.sample_at(pos_sec).1 * eq.visual_gain(0.08)).clamp(0.0, 1.0),
+            (None, None) => 0.22,
+        }
+    }
+
     pub fn tick(&mut self, dt: f32, pos_sec: f64, playing: bool, eq: &Equalizer) {
+        if !playing && self.is_settled() {
+            return;
+        }
         let dt = dt.clamp(0.001, 0.08);
         self.phase = (self.phase + dt * if playing { 3.6 } else { 0.8 }) % (2.0 * PI * 100.0);
 
         let (targets, target_bass) = if playing {
-            if let Some(spec) = &self.spectrum {
+            if let Some((raw, bass)) = self.live {
+                (raw, bass)
+            } else if let Some(spec) = &self.spectrum {
                 let (mut raw, bass) = spec.sample_at(pos_sec);
                 for (i, v) in raw.iter_mut().enumerate() {
                     let u = i as f64 / (SPECTRUM_BANDS - 1) as f64;
