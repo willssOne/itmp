@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -299,6 +300,7 @@ struct TrackRows: View {
     let urls: [URL]
     var playlist: String? = nil
     @State private var deleting: URL?
+    @State private var editing: URL?
     var body: some View {
         ForEach(urls, id: \.self) { url in
             let item = player.info(url)
@@ -317,6 +319,7 @@ struct TrackRows: View {
                 Menu {
                     Button(player.liked(url) ? "Unlove" : "Love", systemImage: "heart") { player.love(url) }
                     Button("Play next", systemImage: "text.insert") { player.enqueue(url) }
+                    Button("Edit Song", systemImage: "pencil") { editing = url }
                     Menu("Add to playlist") {
                         if player.state.lists.isEmpty { Text("Create a playlist in Library first") }
                         ForEach(player.state.lists.keys.sorted(), id: \.self) { list in
@@ -342,6 +345,9 @@ struct TrackRows: View {
                 } label: { Image(systemName: "ellipsis").frame(width: 38, height: 44) }
             }
         }
+        .sheet(isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
+            if let editing { SongEditor(player: player, url: editing, draft: player.info(editing)) }
+        }
         .alert("Delete \(deleting?.key ?? "") from this iPhone?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
             Button("Delete", role: .destructive) { if let deleting { player.remove(deleting) } }
             Button("Cancel", role: .cancel) {}
@@ -354,5 +360,82 @@ extension EnvironmentValues {
     var openPlayer: () -> Void {
         get { self[OpenKey.self] }
         set { self[OpenKey.self] = newValue }
+    }
+}
+
+private struct SongEditor: View {
+    @ObservedObject var player: Player
+    let url: URL
+    @State var draft: Details
+    @Environment(\.dismiss) private var dismiss
+    @State private var photo: PhotosPickerItem?
+    @State private var loading = false
+    @State private var clearLyrics = false
+    @State private var problem = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    PhotosPicker(selection: $photo, matching: .images) {
+                        HStack(spacing: 16) {
+                            if let data = draft.cover, let image = UIImage(data: data) {
+                                Image(uiImage: image).resizable().scaledToFill()
+                                    .frame(width: 76, height: 76).clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                            if loading { ProgressView() }
+                            Text("Choose Artwork")
+                        }
+                    }
+                    .task(id: photo) {
+                        guard let photo else { return }
+                        loading = true
+                        problem = ""
+                        let data = try? await photo.loadTransferable(type: Data.self)
+                        guard !Task.isCancelled else { return }
+                        if let data, let cover = Artwork.prepare(data) { draft.cover = cover }
+                        else { problem = "Couldn't read that image. Choose another photo." }
+                        loading = false
+                    }
+                }
+                Section("Song Information") {
+                    TextField("Title", text: $draft.title)
+                    TextField("Artist", text: $draft.artist)
+                    TextField("Album", text: $draft.album)
+                }
+                if draft.lyrics != nil {
+                    Section {
+                        Toggle("Clear saved lyrics", isOn: $clearLyrics)
+                    } footer: {
+                        Text("Removes saved lyrics and word timings on this phone. Open Lyrics to look for a new match.")
+                    }
+                }
+                if !problem.isEmpty { Text(problem).foregroundStyle(.red) }
+            }
+            .navigationTitle("Edit Song").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { save() }.disabled(loading || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func save() {
+        guard player.tracks.contains(url) else { problem = "Song is no longer available."; return }
+        var item = player.info(url)
+        item.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        item.artist = draft.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        if item.artist.isEmpty { item.artist = "Unknown artist" }
+        item.album = draft.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        if photo != nil { item.cover = draft.cover }
+        if clearLyrics { item.lyrics = nil; item.lines = nil }
+        do {
+            try JSONEncoder().encode(item).write(to: url.sidecar, options: .atomic)
+            player.details[url] = item
+            player.reload()
+            dismiss()
+        } catch { problem = error.localizedDescription }
     }
 }
