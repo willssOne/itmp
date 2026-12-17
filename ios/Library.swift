@@ -9,7 +9,7 @@ struct Cover: View {
     var size: CGFloat = 50
     var body: some View {
         Group {
-            if let picture = player.art(url) { Image(uiImage: picture).resizable() }
+            if let picture = player.art(url) { Image(uiImage: picture).resizable().interpolation(.high) }
             else { ArtPlaceholder(seed: player.info(url).title + player.info(url).artist) }
         }
         .scaledToFill().frame(width: size, height: size)
@@ -60,7 +60,7 @@ struct Library: View {
         .environmentObject(player)
         .background(DevicePresenter(player: player, devices: player.devices))
         .environment(\.openPlayer, { detail = true })
-        .sheet(isPresented: $detail) { Listening(player: player) }
+        .fullScreenCover(isPresented: $detail) { Listening(player: player) }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
             do {
                 let urls = try result.get()

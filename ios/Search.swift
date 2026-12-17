@@ -9,6 +9,21 @@ private struct Song: Identifiable {
     let cover: URL?
     var url: URL { URL(string: "https://music.youtube.com/watch?v=\(id)")! }
 
+    func artwork() async -> Data? {
+        guard let cover, cover.scheme == "https" else { return nil }
+        var urls = [cover]
+        if cover.host?.hasSuffix(".googleusercontent.com") == true || cover.host?.hasSuffix(".ggpht.com") == true {
+            let large = cover.absoluteString.replacingOccurrences(of: #"=w[0-9]+-h[0-9]+"#, with: "=w1200-h1200", options: .regularExpression)
+            if let url = URL(string: large), url != cover { urls.insert(url, at: 0) }
+        }
+        for url in urls {
+            if let (data, response) = try? await URLSession.shared.data(from: url),
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               let image = Artwork.prepare(data) { return image }
+        }
+        return nil
+    }
+
     var filename: String {
         let label = [artist, title].filter { !$0.isEmpty }.joined(separator: " – ")
         let clean = label.components(separatedBy: CharacterSet(charactersIn: "/:").union(.controlCharacters))
@@ -84,7 +99,7 @@ private struct Song: Identifiable {
             let renderer = thumb?["musicThumbnailRenderer"] as? Object
             let image = renderer?["thumbnail"] as? Object
             let sizes = image?["thumbnails"] as? [Object]
-            let cover = (sizes?.last?["url"] as? String).flatMap { URL(string: $0) }
+            let cover = (sizes?.max(by: { ($0["width"] as? Int ?? 0) < ($1["width"] as? Int ?? 0) })?["url"] as? String).flatMap { URL(string: $0) }
             songs.append(Song(id: id, title: title, artist: labels.dropFirst().first ?? "", cover: cover))
         }
         visit(contents)
@@ -107,9 +122,7 @@ private extension Player {
                     try await song.save(to: target)
                 }
                 var item = Details(title: song.title, artist: song.artist)
-                if let cover = song.cover, cover.scheme == "https",
-                   let (data, _) = try? await URLSession.shared.data(from: cover),
-                   data.count < 2_000_000, UIImage(data: data) != nil { item.cover = data }
+                item.cover = await song.artwork()
                 try? JSONEncoder().encode(item).write(to: target.sidecar, options: .atomic)
                 reload()
                 if playAfter { play(target, in: tracks) }
