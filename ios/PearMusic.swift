@@ -90,6 +90,7 @@ final class Player: NSObject, ObservableObject {
         if let data = UserDefaults.standard.data(forKey: "library"),
            let history = try? JSONDecoder().decode(History.self, from: data) { state = history }
         artCache.countLimit = 64
+        artCache.totalCostLimit = 64 * 1024 * 1024
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             reload()
@@ -133,19 +134,13 @@ final class Player: NSObject, ObservableObject {
     }
 
     func info(_ url: URL) -> Details {
-        if let known = details[url] { return known }
-        var name = url.deletingPathExtension().lastPathComponent
-        if name.hasSuffix("]"), let bracket = name.range(of: " [", options: .backwards) {
-            name = String(name[..<bracket.lowerBound])
-        }
-        let parts = name.components(separatedBy: " – ")
-        return Details(title: parts.last ?? name, artist: parts.count > 1 ? parts[0] : "Unknown artist")
+        details[url] ?? Details.inferred(url)
     }
 
     func art(_ url: URL) -> UIImage? {
         if let cached = artCache.object(forKey: url as NSURL) { return cached }
         guard let data = details[url]?.cover, let image = UIImage(data: data) else { return nil }
-        artCache.setObject(image, forKey: url as NSURL)
+        artCache.setObject(image, forKey: url as NSURL, cost: Int(image.size.width * image.size.height) * 4)
         return image
     }
 
@@ -153,11 +148,13 @@ final class Player: NSObject, ObservableObject {
     func count(_ url: URL) -> Int { (state.counts[url.key] ?? 0) + (details[url]?.plays ?? 0) }
     func love(_ url: URL) { state.likes[url.key] = !liked(url); save() }
 
+    nonisolated static let formats = ["mp3","aac","m4a","wav","aif","aiff","caf","flac","alac"]
+
     func reload() {
         do {
             let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
             let all = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: .skipsHiddenFiles)
-            let files = all.filter { ["mp3","aac","m4a","wav","aif","aiff","caf","flac","alac"].contains($0.pathExtension.lowercased()) }
+            let files = all.filter { Self.formats.contains($0.pathExtension.lowercased()) }
                 .sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
             var seen = [URL:String]()
             for extra in all where extra.key.hasSuffix(".pear.json") {
@@ -165,6 +162,7 @@ final class Player: NSObject, ObservableObject {
                 seen[extra] = "\(values?.fileSize ?? 0)-\(values?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
             }
             if seen != stamps || files != tracks {
+                scanned.formIntersection(files.map(\.key))
                 stamps = seen
                 var next = [URL:Details]()
                 for url in files {
@@ -174,6 +172,8 @@ final class Player: NSObject, ObservableObject {
                     }
                     if let known = details[url], decoded[url] == stamp { next[url] = known; continue }
                     if let data = try? Data(contentsOf: url.sidecar), let item = try? JSONDecoder().decode(Details.self, from: data) {
+                        artCache.removeObject(forKey: url as NSURL)
+                        scanned.remove(url.key)
                         next[url] = item
                         decoded[url] = stamp
                         embeddedKeys.remove(url.key)
@@ -187,7 +187,10 @@ final class Player: NSObject, ObservableObject {
                 if let current, !files.contains(current) { clear() }
                 if file != nil { publish() }
                 rebuildIndex()
-                scanEmbedded(files.filter { next[$0] == nil })
+                scanEmbedded(files.filter { url in
+                    guard !scanned.contains(url.key) else { return false }
+                    return next[url]?.artist == "Unknown artist" || Artwork.width(next[url]?.cover) < 800
+                })
             }
         } catch { self.error = error.localizedDescription }
     }
@@ -200,10 +203,18 @@ final class Player: NSObject, ObservableObject {
         Task { [weak self] in
             for url in pending {
                 guard let found = await Details.embedded(url), let self else { continue }
-                if self.details[url] == nil, !FileManager.default.fileExists(atPath: url.sidecar.path) {
-                    self.details[url] = found
-                    self.embeddedKeys.insert(url.key)
+                guard self.tracks.contains(url) else { continue }
+                var item = self.info(url)
+                if item.artist == "Unknown artist" || item.artist.isEmpty { item.artist = found.artist }
+                if item.title == url.deletingPathExtension().lastPathComponent { item.title = found.title }
+                if item.album.isEmpty { item.album = found.album }
+                if Artwork.width(found.cover) > Artwork.width(item.cover) {
+                    item.cover = found.cover
+                    self.artCache.removeObject(forKey: url as NSURL)
                 }
+                self.details[url] = item
+                if self.stamps[url.sidecar] == nil { self.embeddedKeys.insert(url.key) }
+                if self.current == url { self.publish() }
             }
             self?.rebuildIndex()
         }
@@ -218,11 +229,32 @@ final class Player: NSObject, ObservableObject {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 do {
-                    let target = destination.appendingPathComponent(url.key)
-                    try FileManager.default.copyItem(at: url, to: target)
-                    if let metadata = await Details.embedded(target) {
-                        try? JSONEncoder().encode(metadata).write(to: target.sidecar, options: .atomic)
+                    let ext = url.pathExtension.lowercased()
+                    guard Self.formats.contains(ext) else {
+                        failures.append("\(url.key) — unsupported format")
+                        continue
                     }
+                    let manager = FileManager.default
+                    var target = destination.appendingPathComponent(url.key)
+                    var suffix = 2
+                    while manager.fileExists(atPath: target.path) || manager.fileExists(atPath: target.sidecar.path) {
+                        if manager.contentsEqual(atPath: url.path, andPath: target.path) { break }
+                        target = destination.appendingPathComponent("\(url.deletingPathExtension().lastPathComponent) (\(suffix)).\(ext)")
+                        suffix += 1
+                    }
+                    if manager.fileExists(atPath: target.path) { continue }
+                    let staging = destination.appendingPathComponent(".import-\(UUID().uuidString).\(ext)")
+                    defer { try? manager.removeItem(at: staging) }
+                    try manager.copyItem(at: url, to: staging)
+                    _ = try AVAudioFile(forReading: staging)
+                    let metadata = await Details.embedded(staging) ?? Details.inferred(url)
+                    var item = metadata
+                    let fallback = Details.inferred(url)
+                    if item.title == staging.deletingPathExtension().lastPathComponent { item.title = fallback.title }
+                    if item.artist == "Unknown artist" { item.artist = fallback.artist }
+                    try JSONEncoder().encode(item).write(to: target.sidecar, options: .atomic)
+                    do { try manager.moveItem(at: staging, to: target) }
+                    catch { try? manager.removeItem(at: target.sidecar); throw error }
                 } catch { failures.append("\(url.key) — \(error.localizedDescription)") }
             }
             return failures

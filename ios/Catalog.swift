@@ -307,3 +307,60 @@ enum Cine {
         return size
     }
 }
+
+extension Details {
+    static func inferred(_ url: URL) -> Details {
+        var name = url.deletingPathExtension().lastPathComponent
+        if name.hasSuffix("]"), let bracket = name.range(of: " [", options: .backwards) {
+            name = String(name[..<bracket.lowerBound])
+        }
+        let stripped = name.replacingOccurrences(of: #"^\d{1,3}[._ -]+"#, with: "", options: .regularExpression)
+        var artist = "Unknown artist"
+        for separator in [" – ", " - ", " — "] {
+            if let range = stripped.range(of: separator) {
+                artist = String(stripped[..<range.lowerBound])
+                name = String(stripped[range.upperBound...])
+                break
+            }
+        }
+        if artist == "Unknown artist", stripped != name, !stripped.isEmpty {
+            name = stripped.replacingOccurrences(of: "-", with: " ")
+        }
+        return Details(title: name.replacingOccurrences(of: "_", with: " "), artist: artist)
+    }
+
+    var lookupKey: [String] { [title, artist, album, lyrics ?? ""] }
+}
+
+struct Recording: Decodable {
+    let trackName: String
+    let artistName: String
+    let albumName: String?
+    let duration: Double?
+    let syncedLyrics: String?
+
+    static func match(_ results: [Recording], for item: Details, seconds: Double) -> String? {
+        let norm = PlaylistImport.normalized
+        let artist = norm(item.artist)
+        guard !artist.isEmpty, artist != "unknownartist", !norm(item.title).isEmpty else { return nil }
+        var best: (score: Double, text: String)?
+        var tied = false
+        for row in results {
+            guard norm(row.trackName) == norm(item.title),
+                  norm(row.artistName) == artist,
+                  let text = row.syncedLyrics,
+                  !Lyric.parse(Details(title: "", artist: "", lyrics: text)).isEmpty else { continue }
+            let delta = abs((row.duration ?? 0) - seconds)
+            guard seconds <= 0 || delta <= 4 && row.duration != nil else { continue }
+            let album = !item.album.isEmpty && norm(row.albumName ?? "") == norm(item.album)
+            let score = (album ? 5.0 : 0.0) - (seconds > 0 ? delta : 0)
+            if let prior = best, prior.score >= score {
+                if prior.score == score && prior.text != text { tied = true }
+            } else {
+                best = (score, text)
+                tied = false
+            }
+        }
+        return tied ? nil : best?.text
+    }
+}

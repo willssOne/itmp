@@ -16,8 +16,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: org.pearmusic.localplayer
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "2.2"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "2.3"
+        CURRENT_PROJECT_VERSION: "7"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Pear Music

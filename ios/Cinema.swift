@@ -211,6 +211,7 @@ struct CinemaView: View {
     @State private var lines = [CineLine]()
     @State private var plan = [(lanes: Int, phrase: CinePhrase)]()
     @State private var plate: UIImage?
+    @State private var lookupMessage = ""
     @State private var hud = true
     @State private var hudTask = 0
     @State private var fx = CineFx()
@@ -244,16 +245,24 @@ struct CinemaView: View {
                 .contentShape(Rectangle())
                 .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { hud.toggle() }; hudTask += 1 }
         }.ignoresSafeArea().background(Color.black)
-            .task(id: player.info(url).lyrics) {
+            .task(id: player.info(url).lookupKey) {
                 let item = player.info(url)
                 lines = Cine.lines(item)
                 plan = Cine.schedule(lines)
                 fx.leadKey = -1
                 fx.line = nil
+                if lines.isEmpty {
+                    lookupMessage = ""
+                    let result = await player.fetchLyrics(url)
+                    if !Task.isCancelled { lookupMessage = result }
+                }
             }
-            .task(id: url) {
+            .task(id: player.info(url).cover) {
                 let source = player.art(url) ?? UIImage(named: "PearCover")
-                if let source { plate = await Task.detached(priority: .utility) { Soften.plate(source) }.value }
+                if let source {
+                    let image = await Task.detached(priority: .utility) { Soften.plate(source) }.value
+                    if !Task.isCancelled { plate = image }
+                }
             }
             .task(id: hudTask) {
                 try? await Task.sleep(for: .seconds(4))
@@ -312,8 +321,9 @@ struct CinemaView: View {
                     .scaleEffect(zoom + 0.06).offset(x: drift.x, y: drift.y)
             }
             Group {
-                if let art = player.art(url) { Image(uiImage: art).resizable() } else { Image("PearCover").resizable() }
+                if let art = player.art(url) { Image(uiImage: art).resizable().interpolation(.high) } else { Image("PearCover").resizable() }
             }.scaledToFit().frame(width: f.vw, height: f.vh).opacity(0.82)
+                .scaleEffect(zoom).offset(x: drift.x, y: drift.y)
             LinearGradient(colors: [.black.opacity(0.30), .black.opacity(0.58)], startPoint: .top, endPoint: .bottom)
             LinearGradient(stops: [.init(color: accent.opacity(0.22), location: 0), .init(color: accent.opacity(0), location: 0.7)],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -464,12 +474,12 @@ struct CinemaView: View {
     var empty: some View {
         VStack(spacing: 12) {
             Image(systemName: "film").font(.system(size: 44)).foregroundStyle(.secondary)
-            Text("No synced lyrics for this song").font(.title2.bold())
-            Text("Cinema needs time-synced lyrics. Find them on LRCLIB in Lyrics, or pick another song.")
+            Text(lookupMessage.isEmpty ? "Finding lyrics…" : "No synced lyrics").font(.title2.bold())
+            Text(lookupMessage)
                 .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 32)
             HStack(spacing: 12) {
                 Button("Exit", systemImage: "chevron.down") { exit() }
-                Button("Find lyrics", systemImage: "quote.bubble") { showLyrics() }
+                Button("Lyrics", systemImage: "quote.bubble") { showLyrics() }
             }.glassButtons().padding(.top, 8)
         }.foregroundStyle(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
     }

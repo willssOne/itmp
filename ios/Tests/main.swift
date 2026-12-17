@@ -32,4 +32,17 @@ precondition(Cine.intro(0, first: 0.3) == 0 && Cine.intro(0, first: 4) == 0.9 &&
 precondition(Cine.fit([4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4], preferred: 80, width: 500, height: 160) < 40)
 precondition(Cine.fit([2, 3], preferred: 80, width: 800, height: 400) == 80)
 precondition(restored.following == nil)
+
+precondition(Details.inferred(song).artist == "Artist")
+precondition(Details.inferred(URL(fileURLWithPath: "/02-Morning-mudd.mp3")).title == "Morning mudd")
+let recording = Details(title: "Kant changë", artist: "Yeat", album: "Up 2 Më")
+func candidate(_ artist: String, _ album: String, _ duration: Double, _ text: String) -> Recording {
+    Recording(trackName: "Kant change", artistName: artist, albumName: album, duration: duration, syncedLyrics: text)
+}
+let correct = candidate("Yeat", "Up 2 Me", 130, "[00:01] Yes")
+let wrong = [candidate("Other", "", 129, "[00:01] No"), candidate("Yeat", "", 145, "[00:01] Live"),
+             candidate("Yeat", "", 129, "untimed")]
+precondition(Recording.match(wrong, for: recording, seconds: 129) == nil)
+precondition(Recording.match(wrong + [candidate("Yeat", "Other", 129, "[00:01] Mix"), correct], for: recording, seconds: 129) == correct.syncedLyrics)
+precondition(Recording.match([correct, candidate("Yeat", "Up 2 Me", 130, "[00:01] Other")], for: recording, seconds: 129) == nil)
 print("Pear Music catalog checks passed")
