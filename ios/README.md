@@ -89,7 +89,7 @@ play, or use the arrow to save only. The links below open external sites.
 Keep the app open until the checkmark appears. Download only music you
 have permission to save. YouTubeKit extracts compatible audio on the phone.
 Service changes, regional availability and account restrictions can prevent
-downloads. For missing synced lyrics the optional LRCLIB button sends the
+downloads. Opening Lyrics or Cinema without synced lyrics automatically sends the
 song title and artist to LRCLIB and saves a matched result on the device.
 
 ## Verification
@@ -143,3 +143,10 @@ the desktop build dependencies, mold, Python 3, GTK 4 with PyGObject, iproute2,
 ffmpeg, OpenSSL, qrencode and zenity. The smoke test uses a temporary library,
 two silent tracks and loopback TLS. iOS 26.1+ uses the native tab accessory.
 For local iOS builds use Xcode 26.3 or later.
+
+In Songs, tap **… → Edit Song** to fix the artist, album or title, pick a
+higher-resolution cover from Photos, or clear a previously incorrect lyric
+match. Edits are saved in the phone's metadata file alongside the audio.
+Unknown artists are skipped during online lyric lookup. A matching title
+and artist are required, with album and playback length used to distinguish
+recordings. Tied results with different lyrics are skipped.
