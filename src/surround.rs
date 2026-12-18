@@ -127,6 +127,65 @@ pub fn gpu_upgrade_available() -> bool {
     available() && torch_has_cuda() == Some(false) && nvidia_cuda().and_then(torch_cuda_index).is_some()
 }
 
+/// Channel count of the sound server's default output, checked at most every few seconds
+/// (`None` when it can't be told, e.g. without PulseAudio/PipeWire).
+pub fn output_channels() -> Option<u32> {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<u32>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, ch)) = *guard {
+            if at.elapsed() < Duration::from_secs(5) {
+                return ch;
+            }
+        }
+    }
+    let ch = query_output_channels();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), ch));
+    }
+    ch
+}
+
+#[cfg(target_os = "linux")]
+fn query_output_channels() -> Option<u32> {
+    let run = |args: &[&str]| {
+        Command::new("pactl")
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let default = run(&["get-default-sink"])?.trim().to_string();
+    sink_channels(&run(&["-f", "json", "list", "sinks"])?, &default)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn query_output_channels() -> Option<u32> {
+    None
+}
+
+/// Channels of sink `name` in `pactl -f json list sinks` output ("float32le 6ch 48000Hz").
+fn sink_channels(json: &str, name: &str) -> Option<u32> {
+    let sinks: serde_json::Value = serde_json::from_str(json).ok()?;
+    let sink = sinks.as_array()?.iter().find(|s| s["name"].as_str() == Some(name))?;
+    sink["sample_specification"]
+        .as_str()?
+        .split_whitespace()
+        .find_map(|w| w.strip_suffix("ch")?.parse().ok())
+}
+
+/// Whether the 5.1 version is worth playing: the output takes 6+ channels. A stereo output
+/// would only get it folded back down (with separation artifacts), so the original plays
+/// instead. Unknown outputs keep 5.1.
+pub fn output_is_surround() -> bool {
+    output_channels().map_or(true, |c| c >= 6)
+}
+
 pub fn available() -> bool {
     python().is_file() && ready_marker().is_file()
 }
@@ -467,5 +526,18 @@ mod tests {
             ac3_path(dir, "01-Cmon.m4a"),
             PathBuf::from("/tmp/music/01-Cmon.51.ac3")
         );
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    #[test]
+    fn reads_default_sink_channels() {
+        let json = r#"[{"name":"virtual_ac3","sample_specification":"float32le 6ch 48000Hz"},
+                       {"name":"alsa_output.analog-stereo","sample_specification":"s32le 2ch 48000Hz"}]"#;
+        assert_eq!(super::sink_channels(json, "virtual_ac3"), Some(6));
+        assert_eq!(super::sink_channels(json, "alsa_output.analog-stereo"), Some(2));
+        assert_eq!(super::sink_channels(json, "missing"), None);
+        assert_eq!(super::sink_channels("not json", "x"), None);
     }
 }

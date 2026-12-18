@@ -1918,7 +1918,11 @@ impl App {
         self.refresh_lyrics_for(fname);
         self.refresh_cover_accent(Some(fname));
         let play_path = self.playback_path(fname);
-        let encoding_51 = if self.lib.surround_51 && surround::available() && surround::needs_encode(&self.dir, fname) {
+        let encoding_51 = if self.lib.surround_51
+            && surround::output_is_surround()
+            && surround::available()
+            && surround::needs_encode(&self.dir, fname)
+        {
             self.surround_encoder.request(fname);
             true
         } else {
@@ -2755,7 +2759,7 @@ impl App {
 
     /// Time the next song's words in the background before it starts.
     fn playback_path(&self, fname: &str) -> PathBuf {
-        if self.lib.surround_51 && surround::has_ac3(&self.dir, fname) {
+        if self.lib.surround_51 && surround::output_is_surround() && surround::has_ac3(&self.dir, fname) {
             surround::ac3_path(&self.dir, fname)
         } else {
             self.dir.join(fname)
@@ -2783,6 +2787,10 @@ impl App {
             lib.surround_51 = !lib.surround_51;
             lib.surround_51
         });
+        if on && !surround::output_is_surround() {
+            self.set_notice("AI 5.1 Surround ON — your output is stereo, so songs play in their original stereo until a 5.1 output is selected");
+            return;
+        }
         if let Some(cur) = self.player.current_file.clone() {
             if on {
                 if surround::has_ac3(&self.dir, &cur) {
@@ -2836,7 +2844,11 @@ impl App {
             if sync::available() && sync::needs_alignment(&self.dir, file) {
                 self.aligner.request_later(file);
             }
-            if self.lib.surround_51 && surround::available() && surround::needs_encode(&self.dir, file) {
+            if self.lib.surround_51
+                && surround::output_is_surround()
+                && surround::available()
+                && surround::needs_encode(&self.dir, file)
+            {
                 self.surround_encoder.request_later(file);
             }
         }

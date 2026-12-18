@@ -3398,9 +3398,10 @@ impl AudioDecoder for Ac3Decoder {
         if matches!(got, Ok(true)) {
             out.reserve(scratch.len() / 6 * 2);
             for f in scratch.chunks_exact(6) {
-                // ITU-R BS.775 5.1 -> stereo downmix
-                out.push(f[0] + 0.7071 * f[2] + 0.7071 * f[4]);
-                out.push(f[1] + 0.7071 * f[2] + 0.7071 * f[5]);
+                // ITU-R BS.775 5.1 -> stereo downmix, plus the LFE: our encoder moves the sub-90 Hz
+                // bass and kick into it only, so dropping it would thin out the low end.
+                out.push(f[0] + 0.7071 * f[2] + 0.7071 * f[4] + 1.4142 * f[3]);
+                out.push(f[1] + 0.7071 * f[2] + 0.7071 * f[5] + 1.4142 * f[3]);
             }
         }
         self.scratch_6ch = scratch;
