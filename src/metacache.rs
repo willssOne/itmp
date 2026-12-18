@@ -25,8 +25,9 @@ const MAX_CACHED_ARTISTS: usize = 40;
 const MAX_CACHED_ALBUMS: usize = 60;
 const MAX_CACHED_GENIUS: usize = 40;
 const MAX_CACHED_SPOTIFY: usize = 20;
-/// Bumped whenever the search backend changes so stale video-based entries refresh automatically.
-const SEARCH_CACHE_VERSION: u8 = 2;
+/// Bumped whenever the search backend changes so stale entries refresh automatically
+/// (3: SoundCloud results gained artwork).
+const SEARCH_CACHE_VERSION: u8 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cached<T> {

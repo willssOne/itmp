@@ -773,6 +773,17 @@ impl Player {
             }
             "say" => eprintln!("  {:?} at {:.2}/{:.2}: {}", self.eng.player.current_file, self.eng.smooth_pos, self.eng.pb.dur, self.eng.status),
             "pause" => self.act(ButtonAction::PlayPause, cx),
+            "search" => self.run_search(arg.to_string(), cx),
+            // Which search results have artwork on disk, per source (`thumbs:soundcloud`).
+            "thumbs" => {
+                let rows: Vec<_> = self.eng.search_results.iter().filter(|r| r.url.contains(arg)).collect();
+                let ready = rows.iter().filter(|r| self.eng.thumbs.contains_key(&format!("yt:{}", r.id))).count();
+                eprintln!("  thumbs {arg:?}: {ready}/{} loaded", rows.len());
+                for r in rows {
+                    let path = self.eng.thumbs.get(&format!("yt:{}", r.id));
+                    eprintln!("    {} | {:?} | {:?}", r.title, r.thumbnail, path);
+                }
+            }
             "home" => self.open_page(Page::Home, cx),
             "albums" => self.open_page(Page::Albums, cx),
             "artists" => self.open_page(Page::Artists, cx),

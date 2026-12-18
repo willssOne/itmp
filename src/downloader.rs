@@ -217,6 +217,17 @@ fn upgrade_ytm_thumb(url: &str) -> String {
     url.to_string()
 }
 
+/// SoundCloud's flat search lists artwork only in `thumbnails`, largest ("original") last.
+/// Originals can be multi-megabyte PNGs; the 500px JPEG is plenty for a row or card.
+fn shrink_soundcloud_art(url: &str) -> String {
+    if url.contains(".sndcdn.com/") {
+        if let Some(pos) = url.rfind("-original.") {
+            return format!("{}-t500x500.jpg", &url[..pos]);
+        }
+    }
+    url.to_string()
+}
+
 fn collect_ytm_song_renderers<'a>(val: &'a Value, out: &mut Vec<&'a Value>) {
     match val {
         Value::Object(map) => {
@@ -466,7 +477,7 @@ fn parse_flat_ytdlp_lines(stdout: &str, default_yt_thumb: bool) -> Vec<SearchRes
                 .get(4)
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty() && *s != "NA")
-                .map(str::to_string)
+                .map(shrink_soundcloud_art)
                 .unwrap_or_else(|| {
                     if default_yt_thumb && !raw_url.contains("soundcloud.com") {
                         format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")
@@ -505,7 +516,7 @@ fn search_soundcloud(query: &str, limit: usize) -> Result<Vec<SearchResult>, Str
             "--flat-playlist",
             "--no-warnings",
             "--print",
-            "%(id)s\t%(duration_string)s\t%(uploader)s\t%(title)s\t%(thumbnail)s\t%(webpage_url)s",
+            "%(id)s\t%(duration_string)s\t%(uploader)s\t%(title)s\t%(thumbnail,thumbnails.-1.url)s\t%(webpage_url)s",
             &target,
         ])
         .output()
@@ -527,7 +538,7 @@ fn extract_url_tracks(url: &str) -> Result<Vec<SearchResult>, String> {
             "--flat-playlist",
             "--no-warnings",
             "--print",
-            "%(id)s\t%(duration_string)s\t%(uploader)s\t%(title)s\t%(thumbnail)s\t%(webpage_url)s",
+            "%(id)s\t%(duration_string)s\t%(uploader)s\t%(title)s\t%(thumbnail,thumbnails.-1.url)s\t%(webpage_url)s",
             url,
         ])
         .output()
@@ -1934,6 +1945,43 @@ mod tests {
         ];
         let ranked = rank_and_dedupe_songs("wat u want slowed", items);
         assert_eq!(ranked[0].id, "a2");
+    }
+
+    #[test]
+    fn soundcloud_flat_lines_keep_downsized_artwork() {
+        let out = "2391242112\t3:28\tnoa\tplaying dangerous Lana del rey\thttps://i1.sndcdn.com/artworks-c7m26IbnE3PIC8hp-FEKa7A-original.jpg\thttps://soundcloud.com/dukersnoa/smarty\n\
+                   1905273497\t2:10\tx\ty\thttps://i1.sndcdn.com/artworks-acRBWI6e7vFDfBb3-IkOc3A-original.png\thttps://soundcloud.com/x/y\n\
+                   1947402971\t2:23\tlamb\tno art\tNA\thttps://soundcloud.com/glqcjgak2xdo/playing-dangerous\n";
+        let r = parse_flat_ytdlp_lines(out, false);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].thumbnail, "https://i1.sndcdn.com/artworks-c7m26IbnE3PIC8hp-FEKa7A-t500x500.jpg");
+        assert_eq!(r[1].thumbnail, "https://i1.sndcdn.com/artworks-acRBWI6e7vFDfBb3-IkOc3A-t500x500.jpg");
+        assert_eq!(r[2].thumbnail, "", "SoundCloud tracks never get a YouTube fallback");
+        let yt = parse_flat_ytdlp_lines("abc\t1:00\tu\tt\tNA\tNA\n", true);
+        assert_eq!(yt[0].thumbnail, "https://i.ytimg.com/vi/abc/mqdefault.jpg");
+    }
+
+    /// Hits the network: `cargo test -- --ignored soundcloud_search_live`.
+    #[test]
+    #[ignore]
+    fn soundcloud_search_live_returns_artwork() {
+        let r = search_soundcloud("playing dangerous lana del rey", 8).expect("yt-dlp search");
+        assert!(!r.is_empty());
+        let with_art: Vec<_> = r.iter().filter(|s| !s.thumbnail.is_empty()).collect();
+        assert!(with_art.len() * 2 >= r.len(), "most results should have artwork: {r:?}");
+        for s in &with_art {
+            assert!(s.thumbnail.starts_with("https://"), "{}", s.thumbnail);
+            assert!(!s.thumbnail.contains("-original."), "{}", s.thumbnail);
+            let key = format!("yt-test:{}", s.id);
+            let path = crate::art::fetch_remote_image_to_temp(&s.thumbnail, &key)
+                .unwrap_or_else(|| panic!("artwork did not download: {}", s.thumbnail));
+            image::ImageReader::open(&path)
+                .and_then(|r| r.with_guessed_format())
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.decode().map_err(|e| e.to_string()))
+                .unwrap_or_else(|e| panic!("artwork not decodable {}: {e}", s.thumbnail));
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]
