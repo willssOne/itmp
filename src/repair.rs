@@ -11,7 +11,6 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::Path,
-    process::Command,
 };
 
 /// Slug rule of older builds (accented letters were dropped from filenames).
@@ -156,7 +155,7 @@ fn upgrade_covers(dir: &Path, lib: &crate::cache::Library) -> usize {
         });
         if let Some(url) = url {
             let temp = path.with_extension("cover.tmp");
-            let fetched = Command::new("curl")
+            let fetched = crate::proc::cmd("curl")
                 .args(["-sL", "--max-time", "10", "-o"])
                 .arg(&temp)
                 .arg(url)

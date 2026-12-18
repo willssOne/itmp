@@ -1,7 +1,6 @@
 use crate::cache::clean_artist_name;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeniusAnnotation {
@@ -17,7 +16,7 @@ pub struct GeniusSongAnnotations {
 }
 
 fn curl_json(url: &str) -> Option<Value> {
-    let out = Command::new("curl")
+    let out = crate::proc::cmd("curl")
         .args([
             "-sL",
             "--max-time",

@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const RELEASES_URL: &str = "https://api.github.com/repos/willssOne/itmp/releases/latest";
 /// Anything smaller than this is not a real build (an error page, a truncated download...).
@@ -93,7 +93,7 @@ fn is_valid_binary(path: &Path) -> bool {
 
 /// Latest release JSON from the GitHub API.
 fn fetch_latest_release() -> Option<serde_json::Value> {
-    let out = Command::new("curl")
+    let out = crate::proc::cmd("curl")
         .args([
             "-sfL",
             "--max-time",
@@ -128,7 +128,7 @@ fn asset_url(release: &serde_json::Value, name: &str) -> Option<String> {
 
 /// Downloads `url` to `dest`. The file is removed again unless it looks like a real binary.
 fn download(url: &str, dest: &Path) -> bool {
-    let fetched = Command::new("curl")
+    let fetched = crate::proc::cmd("curl")
         .args(["-sfL", "--max-time", "300", "-o"])
         .arg(dest)
         .arg(url)

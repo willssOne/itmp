@@ -14,7 +14,6 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     path::PathBuf,
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -146,7 +145,7 @@ pub fn open_url_in_browser(url: &str) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open")
+        let _ = crate::proc::cmd("open")
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -155,7 +154,7 @@ pub fn open_url_in_browser(url: &str) {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = Command::new("xdg-open")
+        let _ = crate::proc::cmd("xdg-open")
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -366,7 +365,7 @@ fn parse_query_params(path_and_query: &str) -> Vec<(String, String)> {
 }
 
 fn curl_token_request(form_fields: &[(&str, &str)]) -> Result<Value, String> {
-    let mut cmd = Command::new("curl");
+    let mut cmd = crate::proc::cmd("curl");
     cmd.args([
         "-sS",
         "--max-time",
@@ -399,7 +398,7 @@ fn curl_token_request(form_fields: &[(&str, &str)]) -> Result<Value, String> {
 }
 
 fn spotify_api_get(access_token: &str, url: &str) -> Result<Value, String> {
-    let out = Command::new("curl")
+    let out = crate::proc::cmd("curl")
         .args([
             "-sS",
             "--max-time",

@@ -95,7 +95,7 @@ pub fn align(dir: &Path, filename: &str) -> Result<(u64, u64), String> {
     let lrc = out.with_extension("").with_extension("lrc");
     let script = align_home().join("align.py");
     fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(python());
+    let mut cmd = crate::proc::cmd(python());
     cmd.arg("-I")
         .arg(&script)
         .arg(dir.join(filename))
@@ -120,7 +120,7 @@ pub fn align(dir: &Path, filename: &str) -> Result<(u64, u64), String> {
     #[cfg(windows)]
     {
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | crate::proc::CREATE_NO_WINDOW);
     }
     let run = cmd.output().map_err(|e| e.to_string())?;
     if !run.status.success() {
@@ -249,7 +249,7 @@ pub fn align_batch(dir: &Path, filenames: &[String]) -> Result<(), String> {
     let body = serde_json::to_string(&jobs).map_err(|e| e.to_string())?;
     fs::write(&manifest, body).map_err(|e| e.to_string())?;
 
-    let mut cmd = Command::new(python());
+    let mut cmd = crate::proc::cmd(python());
     cmd.arg("-I")
         .arg(&script)
         .arg("--batch")
@@ -275,7 +275,7 @@ pub fn setup() -> Result<(), String> {
             Err(e) => Err(e.to_string()),
         }
     };
-    let has_nvidia = Command::new("nvidia-smi")
+    let has_nvidia = crate::proc::cmd("nvidia-smi")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -286,25 +286,25 @@ pub fn setup() -> Result<(), String> {
         pkgs.push("nvidia-cublas-cu12");
         pkgs.push("nvidia-cudnn-cu12");
     }
-    let has_uv = Command::new("uv")
+    let has_uv = crate::proc::cmd("uv")
         .arg("--version")
         .stdout(Stdio::null())
         .status()
         .is_ok();
     if has_uv {
         if !available() {
-            run(Command::new("uv").args(["venv", "--python", "3.12"]).arg(&venv))?;
+            run(crate::proc::cmd("uv").args(["venv", "--python", "3.12"]).arg(&venv))?;
         }
-        run(Command::new("uv")
+        run(crate::proc::cmd("uv")
             .args(["pip", "install", "--python"])
             .arg(python())
             .args(&pkgs))
     } else {
         if !available() {
             let py = if cfg!(windows) { "python" } else { "python3" };
-            run(Command::new(py).args(["-m", "venv"]).arg(&venv))?;
+            run(crate::proc::cmd(py).args(["-m", "venv"]).arg(&venv))?;
         }
-        run(Command::new(python())
+        run(crate::proc::cmd(python())
             .args(["-m", "pip", "install"])
             .args(&pkgs))
     }

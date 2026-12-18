@@ -1474,7 +1474,7 @@ fn chrono_local_offset() -> i64 {
     use std::sync::OnceLock;
     static OFF: OnceLock<i64> = OnceLock::new();
     *OFF.get_or_init(|| {
-        std::process::Command::new("date")
+        crate::proc::cmd("date")
             .arg("+%z")
             .output()
             .ok()

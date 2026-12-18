@@ -11,7 +11,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
 };
 
@@ -422,7 +422,7 @@ fn search_ytmusic_songs(query: &str) -> Result<Vec<SearchResult>, String> {
     })
     .to_string();
 
-    let out = Command::new("curl")
+    let out = crate::proc::cmd("curl")
         .args([
             "-sL",
             "--max-time",
@@ -513,7 +513,7 @@ fn parse_flat_ytdlp_lines(stdout: &str, default_yt_thumb: bool) -> Vec<SearchRes
 /// Searches SoundCloud (audio-only platform) for unreleased / underground / indie tracks not on streaming.
 fn search_soundcloud(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
     let target = format!("scsearch{limit}:{}", query.trim());
-    let out = Command::new("yt-dlp")
+    let out = crate::proc::cmd("yt-dlp")
         .args([
             "--flat-playlist",
             "--no-warnings",
@@ -535,7 +535,7 @@ fn search_soundcloud(query: &str, limit: usize) -> Result<Vec<SearchResult>, Str
 
 /// Extracts track(s) from a directly pasted URL (e.g. YouTube Music, SoundCloud, Bandcamp).
 fn extract_url_tracks(url: &str) -> Result<Vec<SearchResult>, String> {
-    let out = Command::new("yt-dlp")
+    let out = crate::proc::cmd("yt-dlp")
         .args([
             "--flat-playlist",
             "--no-warnings",
@@ -875,7 +875,7 @@ pub fn fetch_spotify_metadata(input: &str) -> Result<SpotifyImportBundle, String
         .map(|_| " Your Spotify login can't help: Spotify now blocks the Web API unless the developer app's owner has Premium.")
         .unwrap_or("");
     let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
-    let out = Command::new("curl")
+    let out = crate::proc::cmd("curl")
         .args([
             "-sL",
             "--max-time",
@@ -990,7 +990,7 @@ fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
     if dest.is_file() {
         return Some(fname);
     }
-    let status = Command::new("curl")
+    let status = crate::proc::cmd("curl")
         .args(["-sL", "--max-time", "10", "-o", dest.to_str()?, url])
         .status()
         .ok()?;
@@ -1003,7 +1003,7 @@ fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
 }
 
 fn lrclib(endpoint: &str, params: &[(&str, &str)]) -> Option<Value> {
-    let mut cmd = Command::new("curl");
+    let mut cmd = crate::proc::cmd("curl");
     cmd.args(["-sG", "--max-time", "8", "-A", "pear-music/0.5"]);
     for (key, value) in params {
         cmd.arg("--data-urlencode").arg(format!("{key}={value}"));
@@ -1078,7 +1078,7 @@ fn netease_lyrics(title: &str, artist: &str, dur: u64) -> Option<(u64, u64, Stri
     let first_artist = artist.split(',').next().unwrap_or(artist).trim();
     let mut best: Option<(u64, u64, String)> = None;
     for q in [format!("{first_artist} {}", bare_title(title)), format!("{first_artist} {}", names::fold_str(&bare_title(title)))] {
-        let out = Command::new("curl")
+        let out = crate::proc::cmd("curl")
             .args(["-sG", "--max-time", "8", "-A", "Mozilla/5.0"])
             .arg("--data-urlencode").arg(format!("s={q}"))
             .args(["--data-urlencode", "type=1", "--data-urlencode", "limit=8"])
@@ -1106,7 +1106,7 @@ fn netease_lyrics(title: &str, artist: &str, dur: u64) -> Option<(u64, u64, Stri
             if best.as_ref().is_some_and(|b| b.0 <= score) {
                 continue;
             }
-            let out = Command::new("curl")
+            let out = crate::proc::cmd("curl")
                 .args(["-s", "--max-time", "8", "-A", "Mozilla/5.0"])
                 .arg(format!("https://music.163.com/api/song/lyric?id={id}&lv=1&kv=1&tv=-1"))
                 .output()
@@ -1424,7 +1424,7 @@ fn track_ytdlp_line(job: &jobs::Guard, line: &str) -> bool {
 /// Runs yt-dlp, reporting its progress to `job`. Returns stdout; on failure, the stderr
 /// text (without the progress lines) as the error, same as the old `.output()` call did.
 fn run_yt_dlp(args: &[&str], job: &jobs::Guard) -> Result<String, String> {
-    let mut child = Command::new("yt-dlp")
+    let mut child = crate::proc::cmd("yt-dlp")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -88,9 +88,9 @@ fn decode(path: &Path, sink: &mut dyn FnMut(&[f32])) -> Option<()> {
     }
     use std::{
         io::Read,
-        process::{Command, Stdio},
+        process::Stdio,
     };
-    let mut child = Command::new("ffmpeg")
+    let mut child = crate::proc::cmd("ffmpeg")
         .args(["-v", "error", "-i", path.to_str()?, "-ac", "1", "-ar"])
         .arg(SR.to_string())
         .args(["-f", "f32le", "-"])

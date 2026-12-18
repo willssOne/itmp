@@ -499,7 +499,7 @@ pub fn local_utc_offset_secs() -> i64 {
         }
         #[cfg(not(unix))]
         {
-            let out = Command::new("date").arg("+%z").output().ok();
+            let out = crate::proc::cmd("date").arg("+%z").output().ok();
             if let Some(o) = out.filter(|o| o.status.success()) {
                 let s = String::from_utf8_lossy(&o.stdout);
                 if let Some(secs) = parse_tz_offset(s.trim()) {

@@ -2,7 +2,7 @@ use std::{
     fs,
     io::{BufReader, Read},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 #[derive(Debug, Clone)]
@@ -49,7 +49,7 @@ impl AudioEnvelope {
             triple
         } else {
             // Streaming ffmpeg fallback: reads 15ms (960-byte) chunks without buffering the whole track.
-            let mut child = Command::new("ffmpeg")
+            let mut child = crate::proc::cmd("ffmpeg")
                 .args([
                     "-v",
                     "error",

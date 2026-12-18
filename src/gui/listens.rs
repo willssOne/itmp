@@ -233,7 +233,7 @@ fn worker(rx: Receiver<Req>, tx: Sender<(String, Option<Stat>)>) {
 }
 
 fn get_json(url: &str, params: &[(&str, &str)]) -> Option<Value> {
-    let mut cmd = Command::new("curl");
+    let mut cmd = crate::proc::cmd("curl");
     cmd.args(["-sG", "--max-time", "8", "-A", UA]);
     for (k, v) in params {
         cmd.arg("--data-urlencode").arg(format!("{k}={v}"));
@@ -328,7 +328,7 @@ fn ytdlp_views(site: Site, artist: &str, title: &str) -> Option<u64> {
     let query = format!("{} - {}", first_artist(artist), crate::names::clean_title(title, artist));
     let target = format!("{prefix}:{query}");
     let stdout = run_timed(
-        Command::new("yt-dlp").args(["--flat-playlist", "--dump-json", "--no-warnings", &target]),
+        crate::proc::cmd("yt-dlp").args(["--flat-playlist", "--dump-json", "--no-warnings", &target]),
         YTDLP_TIMEOUT,
     )?;
     best_views(&parse_hits(&stdout), artist, title)

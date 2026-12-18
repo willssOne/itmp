@@ -17,7 +17,6 @@ use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -210,7 +209,7 @@ fn curl_post_form(url: &str, params: &BTreeMap<String, String>) -> Result<Value,
         .collect::<Vec<_>>()
         .join("&");
 
-    let out = Command::new("curl")
+    let out = crate::proc::cmd("curl")
         .args([
             "-sS",
             "--max-time",
@@ -444,7 +443,7 @@ pub fn login_listenbrainz(token: &str) -> Result<ListenBrainzConfig, String> {
     if tok.is_empty() {
         return Err("Paste your ListenBrainz user token from listenbrainz.org/settings".into());
     }
-    let out = Command::new("curl")
+    let out = crate::proc::cmd("curl")
         .args([
             "-sS",
             "--max-time",
@@ -486,7 +485,7 @@ pub fn login_listenbrainz(token: &str) -> Result<ListenBrainzConfig, String> {
 
 fn lb_post_json(token: &str, payload: &Value) -> Result<(), String> {
     let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-    let out = Command::new("curl")
+    let out = crate::proc::cmd("curl")
         .args([
             "-sS",
             "--max-time",

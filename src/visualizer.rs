@@ -22,7 +22,7 @@ use std::{
     f32::consts::PI,
     io::{BufReader, Read},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 pub const SPECTRUM_BANDS: usize = 24;
@@ -89,7 +89,7 @@ pub struct AudioSpectrum {
 
 impl AudioSpectrum {
     pub fn extract(audio_path: &Path) -> Option<Self> {
-        let mut child = Command::new("ffmpeg")
+        let mut child = crate::proc::cmd("ffmpeg")
             .args([
                 "-v",
                 "error",

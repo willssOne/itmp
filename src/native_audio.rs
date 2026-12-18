@@ -5044,7 +5044,7 @@ mod tests {
                 pcm.extend_from_slice(&v.to_le_bytes());
             }
         }
-        let Ok(mut child) = std::process::Command::new("ffmpeg")
+        let Ok(mut child) = crate::proc::cmd("ffmpeg")
             .args([
                 "-v", "error", "-y",
                 "-f", "f32le", "-ar", "48000", "-ac", "6", "-channel_layout", "5.1",
@@ -5153,7 +5153,7 @@ mod tests {
                 let mut native = Vec::with_capacity(want + 8192);
                 while native.len() < want && dec.decode_frames(&mut native).unwrap() {}
                 native.truncate(want);
-                let out = std::process::Command::new("ffmpeg")
+                let out = crate::proc::cmd("ffmpeg")
                     .args(["-v", "error", "-i"])
                     .arg(p)
                     .args(["-t", "8", "-f", "f32le", "-ac", &ch.to_string(), "-ar", &sr.to_string(), "-"])
@@ -5181,7 +5181,7 @@ mod tests {
                         best = (c, lag);
                     }
                 }
-                let dur_ff = std::process::Command::new("ffprobe")
+                let dur_ff = crate::proc::cmd("ffprobe")
                     .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
                     .arg(p)
                     .output()
@@ -5277,7 +5277,7 @@ mod surround_tests {
                 raw.extend_from_slice(&(0.05 * (i + 1) as f32).to_le_bytes());
             }
         }
-        let Ok(mut child) = std::process::Command::new("ffmpeg")
+        let Ok(mut child) = crate::proc::cmd("ffmpeg")
             .args(["-v", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "8", "-i", "pipe:0"])
             .args(["-c:a", "flac", "-sample_fmt", "s32", "-f", "flac"])
             .arg(&p)

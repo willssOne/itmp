@@ -17,7 +17,7 @@ use std::os::unix::process::CommandExt;
 use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex,
@@ -445,7 +445,7 @@ impl MpvPlayer {
         let _ = fs::remove_file(&self.sock_path);
         #[cfg(target_os = "linux")]
         let parent_pid = std::process::id() as i32;
-        let mut cmd = Command::new("mpv");
+        let mut cmd = crate::proc::cmd("mpv");
         cmd.args([
             "--no-config",
             "--no-video",

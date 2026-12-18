@@ -300,7 +300,7 @@ pub fn nvidia_cuda() -> Option<(u32, u32)> {
         if cfg!(target_os = "macos") {
             return None;
         }
-        let mut cmd = Command::new("nvidia-smi");
+        let mut cmd = crate::proc::cmd("nvidia-smi");
         cmd.stdin(Stdio::null()).stderr(Stdio::null());
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -387,7 +387,7 @@ pub fn target_layout() -> Layout {
 #[cfg(target_os = "linux")]
 fn query_output_layout() -> Option<Layout> {
     let run = |args: &[&str]| {
-        Command::new("pactl")
+        crate::proc::cmd("pactl")
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -501,7 +501,7 @@ pub fn encode_file(input: &Path, output: &Path, layout: &Layout) -> Result<Encod
     let title = input.file_stem().and_then(|s| s.to_str()).unwrap_or("Song");
     let guard = crate::jobs::Guard::new(crate::jobs::Kind::Surround, title);
 
-    let mut cmd = Command::new(python());
+    let mut cmd = crate::proc::cmd(python());
     cmd.arg("-I")
         .arg(&script)
         .arg(input)
@@ -528,7 +528,7 @@ pub fn encode_file(input: &Path, output: &Path, layout: &Layout) -> Result<Encod
     #[cfg(windows)]
     {
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | crate::proc::CREATE_NO_WINDOW);
     }
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
@@ -621,7 +621,7 @@ pub fn encode_batch(dir: &Path, filenames: &[String], layout: &Layout) -> Result
     fs::write(&manifest, body).map_err(|e| e.to_string())?;
 
     let guard = crate::jobs::Guard::new(crate::jobs::Kind::Surround, format!("{} songs", filenames.len()));
-    let status = Command::new(python())
+    let status = crate::proc::cmd(python())
         .arg("-I")
         .arg(&script)
         .arg("--batch")
@@ -744,7 +744,7 @@ pub fn setup() -> Result<(), String> {
         }
     };
 
-    let has_uv = Command::new("uv")
+    let has_uv = crate::proc::cmd("uv")
         .arg("--version")
         .stdout(Stdio::null())
         .status()
@@ -754,10 +754,10 @@ pub fn setup() -> Result<(), String> {
 
     if !python().is_file() {
         if has_uv {
-            run(Command::new("uv").args(["venv", "--python", "3.12"]).arg(&venv))?;
+            run(crate::proc::cmd("uv").args(["venv", "--python", "3.12"]).arg(&venv))?;
         } else {
             let py = if cfg!(windows) { "python" } else { "python3" };
-            run(Command::new(py).args(["-m", "venv"]).arg(&venv))?;
+            run(crate::proc::cmd(py).args(["-m", "venv"]).arg(&venv))?;
         }
     }
 
@@ -769,7 +769,7 @@ pub fn setup() -> Result<(), String> {
             let index = format!("https://download.pytorch.org/whl/{tag}");
             eprintln!("Installing GPU PyTorch ({tag}) for AI Surround...");
             let res = if has_uv {
-                let mut cmd = Command::new("uv");
+                let mut cmd = crate::proc::cmd("uv");
                 cmd.args(["pip", "install", "--python"])
                     .arg(python())
                     .args(["--index-url", &index]);
@@ -779,7 +779,7 @@ pub fn setup() -> Result<(), String> {
                 cmd.args(["torch", "torchaudio"]);
                 run(&mut cmd)
             } else {
-                let mut cmd = Command::new(python());
+                let mut cmd = crate::proc::cmd(python());
                 cmd.args(["-m", "pip", "install", "--index-url", &index]);
                 if torch_has_cuda() == Some(false) {
                     cmd.arg("--force-reinstall");
@@ -805,12 +805,12 @@ pub fn setup() -> Result<(), String> {
             &["torch", "torchaudio", "scipy", "numpy", "demucs"]
         };
         if has_uv {
-            run(Command::new("uv")
+            run(crate::proc::cmd("uv")
                 .args(["pip", "install", "--python"])
                 .arg(python())
                 .args(pkgs))?;
         } else {
-            run(Command::new(python())
+            run(crate::proc::cmd(python())
                 .args(["-m", "pip", "install"])
                 .args(pkgs))?;
         }
@@ -818,7 +818,7 @@ pub fn setup() -> Result<(), String> {
 
     let script = home.join("surround51.py");
     fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
-    run(Command::new(python()).arg("-I").arg(&script).arg("--warmup"))?;
+    run(crate::proc::cmd(python()).arg("-I").arg(&script).arg("--warmup"))?;
 
     fs::write(ready_marker(), "htdemucs_6s\n").map_err(|e| e.to_string())?;
     Ok(())

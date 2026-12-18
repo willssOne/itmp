@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod art;
 mod artist;
 mod cache;
@@ -9,6 +11,7 @@ mod dsp;
 mod effects;
 mod eq;
 mod genius;
+mod proc;
 mod jobs;
 mod gui;
 mod lyrics;
@@ -1101,7 +1104,7 @@ impl App {
         if !import { self.set_notice("Searching more lyric matches…"); }
         thread::spawn(move || {
             let result = if import {
-                let picker = std::process::Command::new("zenity")
+                let picker = crate::proc::cmd("zenity")
                     .args(["--file-selection", "--title=Import synced lyrics", "--file-filter=Lyrics | *.lrc *.LRC"])
                     .output();
                 match picker {
@@ -6792,6 +6795,7 @@ fn main() {
         gui::run(env_max_mb);
         return;
     }
+    proc::attach_parent_console();
 
     // The terminal UI stays available until every view has a GPUI version.
     if args[0] == "--tui" {

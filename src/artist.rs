@@ -4,7 +4,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, process::Command};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlbumSummary {
@@ -138,7 +138,7 @@ pub struct ArtistProfile {
 }
 
 pub fn curl_get_text(url: &str, timeout_secs: u32) -> Option<String> {
-    let out = Command::new("curl")
+    let out = crate::proc::cmd("curl")
         .args([
             "-sL",
             "--max-time",
@@ -227,7 +227,7 @@ fn lookup_spotify_artist_id_via_musicbrainz(artist_name: &str) -> Option<String>
 
 fn fetch_spotify_artist_embed(spotify_id: &str) -> Option<ArtistProfile> {
     let url = format!("https://open.spotify.com/embed/artist/{spotify_id}");
-    let out = Command::new("curl")
+    let out = crate::proc::cmd("curl")
         .args([
             "-sL",
             "--max-time",
