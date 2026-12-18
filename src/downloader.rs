@@ -3,14 +3,16 @@ use crate::{
         add_track_to_playlist, edit_library, find_cached_track, home_dir, is_audio_file,
         load_and_sync_library, now_ts, pretty_title_from_filename, prune_lru, sanitize_slug,
     },
-    names,
+    jobs, names,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    thread,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1361,6 +1363,93 @@ fn format_quality_badge(raw: &str) -> String {
     }
 }
 
+/// Progress-panel name for a download: "Title — Artist", or the source when there's no title yet.
+fn job_title(title: &str, artist: &str, source: &str) -> String {
+    let (t, a) = (title.trim(), artist.trim());
+    if t.is_empty() {
+        source.to_string()
+    } else if a.is_empty() {
+        t.to_string()
+    } else {
+        format!("{t} — {a}")
+    }
+}
+
+/// Reads a yt-dlp pipe to the end. Each line (yt-dlp redraws with `\r` too) goes to
+/// `on_line`; the lines it returns true for are handed back joined with `\n`.
+fn drain_ytdlp_pipe(pipe: Option<impl Read>, mut on_line: impl FnMut(&str) -> bool) -> String {
+    let mut kept = String::new();
+    let Some(pipe) = pipe else { return kept };
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        for part in String::from_utf8_lossy(&buf).split(['\r', '\n']) {
+            if !part.trim().is_empty() && on_line(part) {
+                kept.push_str(part);
+                kept.push('\n');
+            }
+        }
+    }
+    kept
+}
+
+/// `[download]  42.3% of 4.50MiB at ...` -> 0.423. Other `[download]` lines give None.
+fn parse_ytdlp_progress(line: &str) -> Option<f32> {
+    let rest = line.trim().strip_prefix("[download]")?.trim_start();
+    if !rest.contains('%') {
+        return None;
+    }
+    let pct: f32 = rest.split('%').next()?.trim().parse().ok()?;
+    Some(pct / 100.0)
+}
+
+/// Feeds one yt-dlp output line to the progress panel. Returns true for progress lines.
+fn track_ytdlp_line(job: &jobs::Guard, line: &str) -> bool {
+    if let Some(frac) = parse_ytdlp_progress(line) {
+        job.update(Some(frac), "Fetching audio");
+        return true;
+    }
+    const POST: [&str; 6] = ["[ExtractAudio]", "[Merger]", "[Metadata]", "[FixupM4a]", "[EmbedThumbnail]", "[ffmpeg]"];
+    if POST.iter().any(|p| line.trim_start().starts_with(p)) {
+        job.update(None, "Converting");
+    }
+    false
+}
+
+/// Runs yt-dlp, reporting its progress to `job`. Returns stdout; on failure, the stderr
+/// text (without the progress lines) as the error, same as the old `.output()` call did.
+fn run_yt_dlp(args: &[&str], job: &jobs::Guard) -> Result<String, String> {
+    let mut child = Command::new("yt-dlp")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run yt-dlp: {e}"))?;
+    let (stdout_pipe, stderr_pipe) = (child.stdout.take(), child.stderr.take());
+    // stderr is drained on its own thread so a full pipe can't stall yt-dlp.
+    let (stdout, stderr) = thread::scope(|s| {
+        let err_reader = s.spawn(move || {
+            drain_ytdlp_pipe(stderr_pipe, |line| !track_ytdlp_line(job, line))
+        });
+        let stdout = drain_ytdlp_pipe(stdout_pipe, |line| {
+            track_ytdlp_line(job, line);
+            true
+        });
+        (stdout, err_reader.join().unwrap_or_default())
+    });
+    let status = child.wait().map_err(|e| format!("failed to run yt-dlp: {e}"))?;
+    if !status.success() {
+        return Err(stderr.trim().to_string());
+    }
+    Ok(stdout)
+}
+
 pub fn download_and_cache_track(
     dir: &Path,
     yt_url_or_search: &str,
@@ -1388,6 +1477,9 @@ pub fn download_and_cache_track(
         return Ok((have, format!("'{title}' is already downloaded")));
     }
 
+    // Shows in the progress panel from here until this function returns.
+    let job = jobs::Guard::new(jobs::Kind::Download, job_title(title, artist, yt_url_or_search));
+    job.update(None, "Finding source");
     let source = if yt_url_or_search.starts_with("ytsearch")
         || yt_url_or_search.starts_with("audiosearch")
     {
@@ -1404,10 +1496,12 @@ pub fn download_and_cache_track(
     let slug = sanitize_slug(&slug_src);
     let template = dir.join(format!("{slug}-%(id)s.%(ext)s"));
 
-    let out = Command::new("yt-dlp")
-        .args([
+    let stdout_str = run_yt_dlp(
+        &[
             "-q",
             "--no-warnings",
+            "--newline",
+            "--progress",
             "--no-playlist",
             "-f",
             BEST_AUDIO_FORMAT,
@@ -1425,16 +1519,12 @@ pub fn download_and_cache_track(
             "QUALITY=%(acodec)s\t%(abr)s\t%(asr)s",
             "-o",
             template.to_str().unwrap_or("track-%(id)s.%(ext)s"),
-            &source,
-        ])
-        .output()
-        .map_err(|e| format!("failed to run yt-dlp: {e}"))?;
+            source.as_str(),
+        ],
+        &job,
+    )?;
+    job.update(None, "Finishing");
 
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-
-    let stdout_str = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout_str
         .lines()
         .map(|s| s.trim())
@@ -1727,7 +1817,13 @@ pub fn import_local_music(dir: &Path, raw_path: &str, max_bytes: u64) -> Result<
     }
 
     let mut copied = Vec::new();
-    for f in &files {
+    let import = jobs::Guard::new(
+        jobs::Kind::Import,
+        pl_name.clone().unwrap_or_else(|| src.display().to_string()),
+    );
+    let count = files.len() as f32;
+    for (i, f) in files.iter().enumerate() {
+        import.update(Some(i as f32 / count), "Copying");
         let ext = f
             .extension()
             .and_then(|e| e.to_str())
@@ -1755,6 +1851,7 @@ pub fn import_local_music(dir: &Path, raw_path: &str, max_bytes: u64) -> Result<
             copied.push(dest_name);
         }
     }
+    drop(import);
     let imported = copied.len();
     let (_, (evicted, freed)) = edit_library(dir, |lib| {
         if let Some(pl) = &pl_name {
@@ -1784,6 +1881,32 @@ pub fn import_local_music(dir: &Path, raw_path: &str, max_bytes: u64) -> Result<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reads_ytdlp_progress_and_keeps_errors_clean() {
+        let frac = parse_ytdlp_progress("[download]  42.3% of 4.50MiB at 1.20MiB/s ETA 00:03").unwrap();
+        assert!((frac - 0.423).abs() < 1e-5);
+        assert_eq!(parse_ytdlp_progress("[download] 100% of 4.50MiB in 00:03"), Some(1.0));
+        assert_eq!(parse_ytdlp_progress("[download] Destination: a%b.m4a"), None);
+        assert_eq!(parse_ytdlp_progress("ERROR: [youtube] x: Video unavailable"), None);
+
+        // yt-dlp redraws with carriage returns; each redraw is its own line, and progress
+        // lines are left out of the text kept for error messages.
+        let mut seen = Vec::new();
+        let kept = drain_ytdlp_pipe(Some(&b"[download]  10.0% of x\r[download]  20.0% of x\nERROR: boom\n"[..]), |line| {
+            seen.push(line.to_string());
+            parse_ytdlp_progress(line).is_none()
+        });
+        assert_eq!(seen.len(), 3);
+        assert_eq!(kept, "ERROR: boom\n");
+    }
+
+    #[test]
+    fn download_titles_read_naturally() {
+        assert_eq!(job_title("Song", "Band", "src"), "Song — Band");
+        assert_eq!(job_title("Song", "", "src"), "Song");
+        assert_eq!(job_title("", "", "ytsearch:x"), "ytsearch:x");
+    }
 
     fn make_song(
         id: &str,

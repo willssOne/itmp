@@ -5,6 +5,7 @@
 //! Engine state is the source of truth: when an engine action opens a view, prompt or
 //! popup (via `view`, `input_mode`, `show_*`), the GUI notices and draws it.
 
+mod activity;
 mod bar;
 mod browse;
 mod edit;
@@ -305,6 +306,8 @@ pub struct Player {
     ui_sig: u64,
     /// Whole seconds shown by the bar's clocks (position, length).
     bar_clock: (u64, u64),
+    /// Last `jobs::sig()` the top bar drew, so its activity indicator follows progress.
+    bar_jobs_sig: u64,
     /// When the root is next due to redraw for a paced timer (playing bars/bass, glow, toast).
     glow_wake: Cell<Option<Instant>>,
     /// When the Stats page last refreshed its live counters.
@@ -504,6 +507,7 @@ impl Player {
             np_slots: Default::default(),
             ui_sig: 0,
             bar_clock: (0, 0),
+            bar_jobs_sig: 0,
             glow_wake: Cell::new(None),
             panes_redrawn: now,
             karaoke_wake: Cell::new(None),
@@ -867,6 +871,18 @@ impl Player {
                 }
             }
             "queue" => self.set_panel(Panel::Queue, cx),
+            "jobs" => {
+                if self.jobs_panel_open() {
+                    self.popover = None;
+                } else {
+                    self.open_popover(overlays::PopKind::Jobs, gpui::point(px(1000.), px(70.)), cx);
+                }
+            }
+            // Headless screenshots only: a download at `arg` percent that never finishes.
+            "fakejob" => {
+                let id = crate::jobs::start(crate::jobs::Kind::Download, "Demo song");
+                crate::jobs::update(id, Some(arg.parse::<f32>().unwrap_or(0.) / 100.), "Fetching audio");
+            }
             "menu" => {
                 if let Some(f) = self.eng.track_list.get(2).cloned() {
                     self.open_ctx_menu(f, gpui::point(px(700.), px(300.)), cx);
@@ -1044,6 +1060,7 @@ impl Player {
         e.lib.entries.len().hash(&mut h);
         e.busy.hash(&mut h);
         e.active_job.is_some().hash(&mut h);
+        crate::jobs::sig().hash(&mut h);
         e.jobs.len().hash(&mut h);
         e.search_results.len().hash(&mut h);
         e.lyric_search_busy.hash(&mut h);
@@ -1158,6 +1175,11 @@ impl Player {
                     && self.np_slots.borrow().iter().any(|s| matches!(s.1, Slot::Bars | Slot::BassLine));
                 take_min(Duration::from_millis(if moving { 50 } else { 250 }));
             }
+        }
+
+        // Progress panel and sliding bars: ~10 fps while they're on screen, idle otherwise.
+        if self.jobs_need_ticks() {
+            take_min(activity::TICK);
         }
 
         // Toast static hold -> wake right when fade-out starts at 3.58s
@@ -1594,6 +1616,10 @@ impl Render for Player {
         };
         let clock_ticked = clock != self.bar_clock;
         self.bar_clock = clock;
+        // Background work: the top bar's indicator follows progress, and slides while open.
+        let jobs_sig = crate::jobs::sig();
+        let jobs_ticked = jobs_sig != self.bar_jobs_sig || self.jobs_need_ticks();
+        self.bar_jobs_sig = jobs_sig;
         // A pane that `tick` just found moving (a lyric line changing, a list scroll starting)
         // redraws from the next frame on; after that it keeps itself going while it's live.
         // Cinema's bar slides and fades for a moment: its pane redraws with it.
@@ -1605,7 +1631,7 @@ impl Render for Player {
             (&bar, panes::PaneKind::Bar),
         ]
         .into_iter()
-        .filter(|(_, k)| self.live.get(*k) || (*k == panes::PaneKind::Bar && (clock_ticked || cine_moving)))
+        .filter(|(_, k)| self.live.get(*k) || (*k == panes::PaneKind::Bar && (clock_ticked || cine_moving || jobs_ticked)))
             .map(|(e, _)| e.entity_id())
             .collect();
         if !wake.is_empty() {

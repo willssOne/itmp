@@ -9,6 +9,7 @@ mod dsp;
 mod effects;
 mod eq;
 mod genius;
+mod jobs;
 mod gui;
 mod lyrics;
 mod mem;
@@ -318,6 +319,16 @@ struct Job {
     keep: bool,
     enqueue: Option<bool>,
     pick_playlist: bool,
+    /// Progress-panel id of the collection import this track belongs to (0 = none).
+    import_group: u64,
+}
+
+/// A collection import (playlist, album, artist top tracks) shown as one progress entry.
+#[derive(Debug, Clone, Copy)]
+struct ImportGroup {
+    /// `jobs::start` id; also stored in each queued `Job::import_group`.
+    id: u64,
+    total: usize,
 }
 
 impl Job {
@@ -553,6 +564,7 @@ struct App {
 
     jobs: VecDeque<Job>,
     active_job: Option<Job>,
+    import_groups: Vec<ImportGroup>,
     next_job_id: u64,
     /// The download that should start playing when it lands (the latest click wins).
     play_when_ready: Option<u64>,
@@ -766,6 +778,7 @@ impl App {
             cover_accent_file: None,
             jobs: VecDeque::new(),
             active_job: None,
+            import_groups: Vec::new(),
             next_job_id: 0,
             play_when_ready: None,
             aligner,
@@ -986,6 +999,46 @@ impl App {
             self.set_notice(format!("Queued download: {label}"));
         }
         self.start_next_job();
+    }
+
+    /// Queues the tracks of a collection import. Two or more tracks share one "Importing"
+    /// progress entry that steps as each queued track lands.
+    fn request_tracks(&mut self, label: &str, mut tracks: Vec<Job>) {
+        if tracks.len() >= 2 {
+            let id = jobs::start(jobs::Kind::Import, label);
+            for t in &mut tracks {
+                t.import_group = id;
+            }
+            self.import_groups.push(ImportGroup { id, total: tracks.len() });
+        }
+        for job in tracks {
+            self.request_track(job);
+        }
+        self.refresh_import_groups();
+    }
+
+    /// A group counts a track as done once it's no longer queued or downloading.
+    fn refresh_import_groups(&mut self) {
+        if self.import_groups.is_empty() {
+            return;
+        }
+        let live: Vec<u64> = self
+            .jobs
+            .iter()
+            .chain(self.active_job.iter())
+            .map(|j| j.import_group)
+            .collect();
+        self.import_groups.retain(|g| {
+            let left = live.iter().filter(|&&id| id == g.id).count();
+            if left == 0 {
+                jobs::finish(g.id);
+                return false;
+            }
+            let done = g.total.saturating_sub(left);
+            let frac = done as f32 / g.total as f32;
+            jobs::update(g.id, Some(frac), &format!("{done} of {} tracks", g.total));
+            true
+        });
     }
 
     fn start_next_job(&mut self) {
@@ -3650,13 +3703,12 @@ impl App {
                         Err(e) => self.set_notice(format!("Download failed: {e}")),
                     }
                     self.start_next_job();
+                    self.refresh_import_groups();
                 }
                 WorkerMsg::Jobs(label, jobs) => {
                     self.busy = false;
                     let n = jobs.len();
-                    for job in jobs {
-                        self.request_track(job);
-                    }
+                    self.request_tracks(&label, jobs);
                     self.set_notice(format!("Importing {n} songs from '{label}'"));
                 }
                 WorkerMsg::Repaired(n) => {
@@ -4432,9 +4484,7 @@ impl App {
         });
         let missing: Vec<Job> = jobs.into_iter().filter(|j| self.find_saved(j).is_none()).collect();
         let n = missing.len();
-        for job in missing {
-            self.request_track(job);
-        }
+        self.request_tracks(&label, missing);
         self.set_notice(format!("'{label}': {n} to download, {} already saved", have.len()));
     }
 
@@ -4593,7 +4643,10 @@ impl App {
         if input.contains("open.spotify.com/") || input.starts_with("spotify:") {
             self.set_notice("Fetching Spotify metadata...");
             thread::spawn(move || {
-                let msg = match fetch_spotify_metadata(&input) {
+                let fetching = jobs::Guard::new(jobs::Kind::Import, input.clone());
+                let fetched = fetch_spotify_metadata(&input);
+                drop(fetching);
+                let msg = match fetched {
                     Ok(b) => {
                         let playlist = (b.kind != "track").then_some(b.collection_name.as_str());
                         let jobs = collection_jobs(&b.tracks, b.cover_url.as_deref(), playlist, false);

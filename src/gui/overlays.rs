@@ -34,6 +34,8 @@ pub enum PopKind {
     Sort,
     /// Toolbar "…": Cinema, Studio, Replay and other full-window experiences.
     More,
+    /// Top-bar activity indicator: one progress row per background job.
+    Jobs,
 }
 
 #[derive(Clone)]
@@ -679,7 +681,7 @@ impl Player {
         div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(separator())
     }
 
-    fn menu_shell() -> Div {
+    pub(super) fn menu_shell() -> Div {
         div()
             .flex()
             .flex_col()
@@ -892,6 +894,7 @@ impl Player {
             PopKind::Playlist(i) => self.playlist_menu(i, cx).into_any_element(),
             PopKind::Sort => self.sort_menu(cx).into_any_element(),
             PopKind::More => self.more_menu(cx).into_any_element(),
+            PopKind::Jobs => self.jobs_panel().into_any_element(),
         };
         self.float_at(pos, "popover", pop_in(div().child(body), ("pop-in", epoch), 180)).into_any_element()
     }

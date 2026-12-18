@@ -65,6 +65,30 @@ pub fn needs_alignment(dir: &Path, filename: &str) -> bool {
     !words.is_file() && words.with_extension("").with_extension("lrc").is_file()
 }
 
+/// Readable song name from a cache filename like `Artist-Title-<video id>.m4a`, for the progress panel.
+fn job_name(filename: &str) -> String {
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    let head = match stem.rsplit_once('-') {
+        Some((head, id)) if !head.is_empty() && id.len() == 11 => head,
+        _ => stem,
+    };
+    head.replace(['-', '_'], " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::job_name;
+
+    #[test]
+    fn job_names_drop_the_video_id() {
+        assert_eq!(job_name("Artist-Some-Title-dQw4w9WgXcQ.m4a"), "Artist Some Title");
+        assert_eq!(job_name("my_track.mp3"), "my track");
+    }
+}
+
 /// Aligns one song. Returns (matched lines, total lines).
 pub fn align(dir: &Path, filename: &str) -> Result<(u64, u64), String> {
     let out = words_path(dir, filename);
@@ -148,7 +172,9 @@ impl Aligner {
             };
             let Some(name) = next else { continue };
             if needs_alignment(&dir, &name) {
+                let progress = crate::jobs::Guard::new(crate::jobs::Kind::Align, job_name(&name));
                 let result = align(&dir, &name);
+                drop(progress);
                 done(name.clone(), result);
             }
             let (lock, _) = &*jobs;
@@ -197,6 +223,10 @@ pub fn align_batch(dir: &Path, filenames: &[String]) -> Result<(), String> {
     if filenames.is_empty() {
         return Ok(());
     }
+    let _progress = crate::jobs::Guard::new(
+        crate::jobs::Kind::Align,
+        format!("{} songs", filenames.len()),
+    );
     let home = align_home();
     fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     let script = home.join("align.py");

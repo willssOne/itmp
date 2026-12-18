@@ -458,6 +458,7 @@ impl Player {
                         }
                     })),
             )
+            .children(self.activity_indicator(cx))
             .child(
                 div()
                     .relative()
