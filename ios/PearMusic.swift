@@ -70,7 +70,9 @@ final class Player: NSObject, ObservableObject {
     @Published var repeatMode = 0
     @Published var rate: Float = 1 { didSet { pitch.rate = rate; publish() } }
     @Published var semitones: Float = 0 { didSet { pitch.pitch = semitones * 100 } }
-    @Published var volume: Float = 1 { didSet { deckMix.outputVolume = volume } }
+    @Published var volume: Float = 1 { didSet { deckMix.outputVolume = volume * fadeGain } }
+    /// Multiplies `volume` while a sleep timer fades out (Timers.swift). Not shown in the Sound sheet.
+    var fadeGain: Float = 1 { didSet { deckMix.outputVolume = volume * fadeGain } }
     // Effects rack, tone, vibe and crossfade. Persisted under FXKey (Effects.swift).
     @Published var reverbMix: Double = storedNumber(FXKey.reverbMix, 0) {
         didSet { UserDefaults.standard.set(reverbMix, forKey: FXKey.reverbMix); applyEffects() }
@@ -100,9 +102,17 @@ final class Player: NSObject, ObservableObject {
     @Published var crossfade: Double = storedNumber(FXKey.crossfade, 0) {
         didSet { UserDefaults.standard.set(crossfade, forKey: FXKey.crossfade) }
     }
+    /// Sleep timer state (Timers.swift). `sleepTask` polls it while a timer is armed.
+    @Published var sleepTimer: SleepState?
+    var sleepTask: Task<Void, Never>?
+    /// A-B loop points in seconds (Timers.swift). The loop plays once both are set.
+    @Published var loopStart: Double?
+    @Published var loopEnd: Double?
     let folder = URL.documentsDirectory.appending(path: "Music")
     let devices = Devices()
     let meter = Meter()
+    /// Last.fm and ListenBrainz (Scrobble.swift). Fed from play, pause, seek and finish.
+    let scrobbler = Scrobbler()
     let frequencies: [Float] = [31,62,125,250,500,1000,2000,4000,8000,16000]
     private static let graph = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2)!
     private let engine = AVAudioEngine()
@@ -127,6 +137,8 @@ final class Player: NSObject, ObservableObject {
     private var base = 0.0
     private var generation = 0
     private var started: Date?
+    /// Where the loop's repeating passes begin, on the deck's clock. Set whenever a loop is scheduled.
+    private var loopPhase = 0.0
     private var stamps = [URL:String]()
     private var decoded = [URL:String]()
     private var embeddedKeys = Set<String>()
@@ -346,7 +358,12 @@ final class Player: NSObject, ObservableObject {
         let deck = decks[live]
         guard let time = deck.lastRenderTime, let value = deck.playerTime(forNodeTime: time),
               value.sampleRate > 0 else { return base }
-        return min(duration, max(0, base + Double(value.sampleTime) / value.sampleRate))
+        let elapsed = Double(value.sampleTime) / value.sampleRate
+        // Inside an A-B loop the deck clock keeps running past B, so wrap it back into [A, B).
+        if let loop = activeLoop, elapsed >= loopPhase {
+            return loop.a + (elapsed - loopPhase).truncatingRemainder(dividingBy: loop.b - loop.a)
+        }
+        return min(duration, max(0, base + elapsed))
     }
 
     /// Starts a track now. Stops whatever is playing, but leaves the engine running, so there is no engine restart gap.
@@ -359,6 +376,10 @@ final class Player: NSObject, ObservableObject {
             try session.setCategory(.playback)
             try session.setActive(true)
             account()
+            // Resuming the same song from a cold engine keeps its loop and its scrobble session.
+            let resuming = url == current && start > 0
+            if !resuming { loopStart = nil; loopEnd = nil }
+            fadeGain = 1
             generation += 1
             cancelFade()
             decks.forEach { $0.stop() }
@@ -371,7 +392,7 @@ final class Player: NSObject, ObservableObject {
             connect(live, format: next.processingFormat)
             if !engine.isRunning { try engine.start() }
             schedule(start, run: true)
-            startedTrack(url)
+            startedTrack(url, scrobble: !resuming)
         } catch { self.error = "\(url.key) — \(error.localizedDescription)" }
     }
 
@@ -384,14 +405,22 @@ final class Player: NSObject, ObservableObject {
         connected[index] = format
     }
 
-    private func startedTrack(_ url: URL) {
+    private func startedTrack(_ url: URL, scrobble: Bool = true) {
         state.counts[url.key, default: 0] += 1
         state.dates[url.key] = Date()
         save()
+        if scrobble {
+            let item = info(url)
+            scrobbler.begin(title: item.title, artist: item.artist, album: item.album, duration: duration, at: Date())
+        }
     }
 
-    private func schedule(_ seconds: Double, run: Bool) {
+    func schedule(_ seconds: Double, run: Bool) {
         guard let file else { return }
+        if let loop = activeLoop {
+            scheduleLoop(loop, from: seconds, run: run)
+            return
+        }
         cancelFade()
         generation += 1
         let token = generation
@@ -412,6 +441,52 @@ final class Player: NSObject, ObservableObject {
         publish()
     }
 
+    // MARK: A-B loop
+
+    /// Plays the A-B loop without a gap. The first pass runs from `seconds` to B (or from A when `seconds` is outside
+    /// the loop). Full passes are queued two deep: each finished pass queues the next, so the deck never runs dry.
+    private func scheduleLoop(_ loop: ABLoop, from seconds: Double, run: Bool) {
+        guard let file else { return }
+        cancelFade()
+        generation += 1
+        let token = generation
+        let deck = decks[live]
+        deck.stop()
+        deck.volume = 1
+        let rate = file.processingFormat.sampleRate
+        let start = seconds >= loop.a && seconds < loop.b - 0.05 ? seconds : loop.a
+        base = start
+        loopPhase = loop.b - start
+        let first = AVAudioFramePosition(start * rate)
+        let count = AVAudioFramePosition(loop.b * rate) - first
+        if count > 0 {
+            deck.scheduleSegment(file, startingFrame: first, frameCount: AVAudioFrameCount(count), at: nil,
+                                 completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                Task { @MainActor in self?.queueLoopPass(loop, token) }
+            }
+        }
+        queueLoopPass(loop, token)
+        playing = run
+        if run { deck.play(); started = Date() }
+        publish()
+    }
+
+    /// Queues one full pass of the loop. Its completion queues the next pass; a newer schedule retires old passes.
+    private func queueLoopPass(_ loop: ABLoop, _ token: Int) {
+        guard let file, generation == token else { return }
+        let rate = file.processingFormat.sampleRate
+        let first = AVAudioFramePosition(loop.a * rate)
+        let count = AVAudioFramePosition(loop.b * rate) - first
+        guard count > 0 else { return }
+        decks[live].scheduleSegment(file, startingFrame: first, frameCount: AVAudioFrameCount(count), at: nil,
+                                    completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.generation == token else { return }
+                self.queueLoopPass(loop, token)
+            }
+        }
+    }
+
     // MARK: Crossfade
 
     /// Ends any fade in progress. The outgoing deck is stopped and the live deck returns to full volume.
@@ -430,14 +505,22 @@ final class Player: NSObject, ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 guard let self else { return }
+                self.scrobbleCheck()
                 self.crossfadeTick()
             }
         }
     }
 
+    /// Scrobbles once the session has played long enough. Time since the last start counts while playing.
+    private func scrobbleCheck() {
+        let live = playing ? (started.map { Date().timeIntervalSince($0) } ?? 0) : 0
+        scrobbler.check(extra: live)
+    }
+
     private func crossfadeTick() {
+        // A-B loops and end-of-song sleep timers both need the current track to stay put, so no overlap.
         guard crossfade > 0, playing, !fading, file != nil, duration > 0, devices.active == nil,
-              let url = upcomingURL(), url != attempted else { return }
+              activeLoop == nil, !sleepAtSongEnd, let url = upcomingURL(), url != attempted else { return }
         guard duration - position <= min(crossfade, duration / 2) else { return }
         if !beginCrossfade(url) { attempted = url }
     }
@@ -492,13 +575,25 @@ final class Player: NSObject, ObservableObject {
         return true
     }
 
-    private func account() {
-        if let started { state.seconds += max(0, Date().timeIntervalSince(started)) }
+    func account() {
+        if let started {
+            let seconds = max(0, Date().timeIntervalSince(started))
+            state.seconds += seconds
+            scrobbler.accrue(seconds)
+        }
         started = nil
     }
 
     private func finish() {
         account()
+        scrobbler.check(extra: 0)
+        if sleepAtSongEnd {
+            // "End of song": this track was the last one to play. Stop at its start rather than moving on.
+            cancelSleep()
+            schedule(0, run: false)
+            save()
+            return
+        }
         if repeatMode == 2, let current { play(current) }
         else if repeatMode == 1 || current != queue.last { skip(1) }
         else { schedule(0, run: false); save() }
@@ -514,6 +609,8 @@ final class Player: NSObject, ObservableObject {
         current = nil
         file = nil
         base = 0
+        loopStart = nil
+        loopEnd = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }

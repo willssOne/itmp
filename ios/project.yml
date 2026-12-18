@@ -8,7 +8,7 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
-    sources: [PearMusic.swift, Search.swift, Library.swift, Listening.swift, Imports.swift, Catalog.swift, Devices.swift, Glass.swift, Browse.swift, Cinema.swift, LyricsSearch.swift, Effects.swift, Assets.xcassets, Fonts]
+    sources: [PearMusic.swift, Search.swift, Library.swift, Listening.swift, Imports.swift, Catalog.swift, Devices.swift, Glass.swift, Browse.swift, Cinema.swift, LyricsSearch.swift, Effects.swift, Scrobble.swift, Timers.swift, Credits.swift, Assets.xcassets, Fonts]
     dependencies:
       - package: YouTubeKit
     settings:
@@ -16,8 +16,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: org.pearmusic.localplayer
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "2.3"
-        CURRENT_PROJECT_VERSION: "7"
+        MARKETING_VERSION: "2.4"
+        CURRENT_PROJECT_VERSION: "8"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Pear Music

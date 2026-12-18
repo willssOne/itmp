@@ -15,25 +15,25 @@ struct OutputBar: View {
     @ObservedObject var player: Player
     let open: () -> Void
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         if devices.active != nil {
-            RemoteBar(devices: devices).padding().background(.regularMaterial)
+            RemoteBar(devices: devices).padding().pearGlass(shape)
         } else if let url = player.current {
+            // The cover and title open Now Playing; the artist names open their own pages, so no button nests another.
             HStack(spacing: 12) {
-                Button(action: open) {
-                    HStack {
-                        Cover(player: player, url: url, size: 44)
-                        VStack(alignment: .leading) {
-                            Text(player.info(url).title).font(.subheadline.bold())
-                            Text(player.info(url).artist).font(.caption).foregroundStyle(.secondary)
-                        }.lineLimit(1)
-                        Spacer()
-                    }.contentShape(Rectangle())
-                }
+                Button(action: open) { Cover(player: player, url: url, size: 44) }
+                VStack(alignment: .leading) {
+                    Button(action: open) {
+                        Text(player.info(url).title).font(.subheadline.bold())
+                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }
+                    CreditLines(player: player, url: url, font: .caption)
+                }.lineLimit(1)
                 Button(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") { player.toggle() }
                     .frame(width: 40, height: 44)
                 Button("Next", systemImage: "forward.fill") { player.skip(1) }.frame(width: 40, height: 44)
             }.font(.title3).buttonStyle(.plain).labelStyle(.iconOnly)
-                .padding(9).background(.regularMaterial)
+                .padding(9).pearGlass(shape)
                 .overlay(alignment: .bottom) {
                     TimelineView(.periodic(from: .now, by: 0.4)) { _ in
                         ProgressView(value: min(1, player.position / max(0.01, player.duration))).allowsHitTesting(false)
@@ -51,6 +51,7 @@ struct Listening: View {
     @State private var tuning = false
     @State private var saving = false
     @State private var playlist = ""
+    @State private var browse: BrowseTarget?
     var body: some View {
         GeometryReader { geo in
             if let url = player.current {
@@ -69,7 +70,9 @@ struct Listening: View {
                 }
             }
         }.preferredColorScheme(.dark).tint(.white)
+            .environment(\.openBrowse, { browse = $0 })
             .sheet(isPresented: $tuning) { Sound(player: player) }
+            .sheet(item: $browse) { BrowseSheet(player: player, target: $0) }
             .onChange(of: player.current) { _, value in if value == nil { dismiss() } }
     }
 
@@ -81,6 +84,7 @@ struct Listening: View {
             content(url, size: max(120, min(size.width - 52, size.height - 375)))
                 .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.vertical, 12)
             VStack(spacing: 20) {
+                if player.sleepTimer != nil || player.activeLoop != nil { PlaybackStatus(player: player) }
                 info(url)
                 Scrubber(player: player)
             }
@@ -107,6 +111,9 @@ struct Listening: View {
                     else if mode == 1 || player.info(url).lyrics != nil { Lyrics(player: player, url: url).id(url) }
                     else { Bars(player: player).frame(height: 40) }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(.vertical, 8)
+                if player.sleepTimer != nil || player.activeLoop != nil {
+                    PlaybackStatus(player: player).padding(.bottom, 8)
+                }
                 info(url).padding(.bottom, 10)
                 Scrubber(player: player)
                 controls(url).padding(.top, 12)
@@ -119,7 +126,12 @@ struct Listening: View {
         HStack {
             Button("Close", systemImage: "chevron.down") { dismiss() }
             Spacer()
-            Button("Sound", systemImage: "slider.horizontal.3") { tuning = true }
+            PearGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    PlaybackMenu(player: player)
+                    Button("Sound", systemImage: "slider.horizontal.3") { tuning = true }
+                }
+            }
         }.labelStyle(.iconOnly).glassButtons().controlSize(.large).frame(height: 44)
         .overlay {
             Text(["NOW PLAYING", "LYRICS", "PLAYING NEXT", "CINEMA"][mode]).font(.caption.bold()).tracking(1.6)
@@ -145,7 +157,7 @@ struct Listening: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(player.info(url).title).font(.title3.weight(.bold))
-                Text(player.info(url).artist).font(.body).foregroundStyle(.secondary)
+                CreditLines(player: player, url: url, font: .body, showAlbum: true, color: .white.opacity(0.7))
             }.lineLimit(1)
             Spacer(minLength: 0)
             Button("Love", systemImage: player.liked(url) ? "heart.fill" : "heart") { player.love(url) }
@@ -153,22 +165,29 @@ struct Listening: View {
         }
     }
 
+    /// Transport row. Previous, play and next are glass discs grouped so they blend on iOS 26.
     func controls(_ url: URL) -> some View {
-        HStack(spacing: 0) {
-            Button("Shuffle", systemImage: "shuffle") {
-                player.shuffle.toggle()
-                player.queue = player.shuffle ? [url] + player.queue.filter { $0 != url && !player.state.hidden.contains($0.key) }.shuffled() : player.tracks
-                player.save()
-            }.opacity(player.shuffle ? 1 : 0.52).font(.title3).frame(maxWidth: .infinity)
-            Button("Previous", systemImage: "backward.fill") { player.skip(-1) }.font(.system(size: 30)).frame(maxWidth: .infinity)
-            Button(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") {
-                player.toggle()
-            }.font(.system(size: 30, weight: .semibold)).frame(width: 60, height: 60)
-                .contentTransition(.symbolEffect(.replace)).pearGlass(Circle(), interactive: true)
-            Button("Next", systemImage: "forward.fill") { player.skip(1) }.font(.system(size: 30)).frame(maxWidth: .infinity)
-            Button("Repeat", systemImage: player.repeatMode == 2 ? "repeat.1" : "repeat") {
-                player.repeatMode = (player.repeatMode + 1) % 3
-            }.opacity(player.repeatMode == 0 ? 0.52 : 1).font(.title3).frame(maxWidth: .infinity)
+        PearGlassGroup(spacing: 14) {
+            HStack(spacing: 0) {
+                Button("Shuffle", systemImage: "shuffle") {
+                    player.shuffle.toggle()
+                    player.queue = player.shuffle ? [url] + player.queue.filter { $0 != url && !player.state.hidden.contains($0.key) }.shuffled() : player.tracks
+                    player.save()
+                }.opacity(player.shuffle ? 1 : 0.52).font(.title3).frame(maxWidth: .infinity)
+                Button("Previous", systemImage: "backward.fill") { player.skip(-1) }
+                    .font(.system(size: 24, weight: .semibold)).frame(width: 56, height: 56)
+                    .pearGlass(Circle(), interactive: true)
+                Button(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") {
+                    player.toggle()
+                }.font(.system(size: 28, weight: .semibold)).frame(width: 68, height: 68)
+                    .contentTransition(.symbolEffect(.replace)).pearGlass(Circle(), interactive: true)
+                Button("Next", systemImage: "forward.fill") { player.skip(1) }
+                    .font(.system(size: 24, weight: .semibold)).frame(width: 56, height: 56)
+                    .pearGlass(Circle(), interactive: true)
+                Button("Repeat", systemImage: player.repeatMode == 2 ? "repeat.1" : "repeat") {
+                    player.repeatMode = (player.repeatMode + 1) % 3
+                }.opacity(player.repeatMode == 0 ? 0.52 : 1).font(.title3).frame(maxWidth: .infinity)
+            }
         }.labelStyle(.iconOnly).buttonStyle(TransportStyle())
     }
 

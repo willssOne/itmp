@@ -14,6 +14,32 @@ extension View {
         if #available(iOS 26.0, *) { buttonStyle(.glass) }
         else { buttonStyle(.bordered) }
     }
+
+    /// The primary action in a group: prominent glass on iOS 26, a prominent bordered button before that.
+    @ViewBuilder func glassPrimary() -> some View {
+        if #available(iOS 26.0, *) { buttonStyle(.glassProminent) }
+        else { buttonStyle(.borderedProminent) }
+    }
+}
+
+/// Clusters neighbouring glass controls in a GlassEffectContainer on iOS 26, so their glass blends and morphs.
+/// Before iOS 26 it is a plain container and each control keeps its own material.
+struct PearGlassGroup<Content: View>: View {
+    let spacing: CGFloat
+    let content: Content
+
+    init(spacing: CGFloat = 12, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    var body: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) { content }
+        } else {
+            content
+        }
+    }
 }
 
 struct Accessory: ViewModifier {
@@ -63,15 +89,16 @@ struct CompactTransport: View {
                     Button("Next", systemImage: "forward.fill") { player.skip(1) }.frame(width: 38, height: 44)
                 }
             } else if let url = player.current {
-                Button(action: open) {
-                    HStack(spacing: 10) {
-                        Cover(player: player, url: url, size: inline ? 30 : 38)
-                        VStack(alignment: .leading, spacing: 1) {
+                // Cover and title open Now Playing; the artist names open their own pages (no nested buttons).
+                HStack(spacing: 10) {
+                    Button(action: open) { Cover(player: player, url: url, size: inline ? 30 : 38) }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Button(action: open) {
                             Text(player.info(url).title).font(.subheadline.weight(.semibold))
-                            if !inline { Text(player.info(url).artist).font(.caption).foregroundStyle(.secondary) }
-                        }.lineLimit(1)
-                        Spacer(minLength: 0)
-                    }.contentShape(Rectangle())
+                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }
+                        if !inline { CreditLines(player: player, url: url, font: .caption) }
+                    }.lineLimit(1)
                 }
                 Button(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") {
                     player.toggle()

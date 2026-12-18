@@ -25,6 +25,7 @@ struct Library: View {
     @State private var tab = 0
     @State private var picker = false
     @State private var detail = false
+    @State private var browse: BrowseTarget?
     @State private var usb = false
     @State private var query = ""
     @State private var listName = ""
@@ -63,7 +64,9 @@ struct Library: View {
         .environmentObject(player)
         .background(DevicePresenter(player: player, devices: player.devices))
         .environment(\.openPlayer, { detail = true })
+        .environment(\.openBrowse, { browse = $0 })
         .fullScreenCover(isPresented: $detail) { Listening(player: player) }
+        .sheet(item: $browse) { BrowseSheet(player: player, target: $0) }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
             do {
                 let urls = try result.get()
@@ -92,7 +95,12 @@ struct Library: View {
             Button("OK", role: .cancel) {}
         } message: { Text(player.error ?? "") }
         .onChange(of: phase) { _, value in
-            if value == .active { player.reload() } else { player.save() }
+            if value == .active {
+                player.reload()
+                Task { await player.scrobbler.flush() }
+            } else {
+                player.save()
+            }
         }
         .task(id: phase) {
             guard phase == .active else { return }
@@ -142,6 +150,7 @@ struct Library: View {
                             player.shuffle = false
                             if let first = player.tracks.first { player.play(first, in: player.tracks) }
                         } label: { Label("Play All", systemImage: "play.fill").frame(maxWidth: .infinity) }
+                            .glassPrimary()
                         Button { player.randomize(player.tracks) } label: {
                             Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity)
                         }
@@ -350,6 +359,9 @@ struct Library: View {
                 LabeledContent("Songs", value: "\(player.tracks.count)")
                 LabeledContent("Loved", value: "\(player.tracks.filter { player.liked($0) }.count)")
             }
+            Section("Accounts") {
+                ScrobbleRow(scrobbler: player.scrobbler)
+            }
             Section("Appearance") {
                 Picker("Mode", selection: $appearance) {
                     Text("System").tag(0); Text("Light").tag(1); Text("Dark").tag(2)
@@ -357,9 +369,17 @@ struct Library: View {
                 Picker("Accent", selection: $accent) {
                     Text("Pear").tag(0); Text("Teal").tag(1); Text("Indigo").tag(2); Text("Orange").tag(3)
                 }
-                LabeledContent("Pear Music", value: "2.2 · Build 6")
+                LabeledContent("Pear Music", value: appVersion)
             }
         }
+    }
+
+    /// Marketing version and build number from the bundle, so the label follows MARKETING_VERSION and CURRENT_PROJECT_VERSION.
+    var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String) ?? "?"
+        let build = (info?["CFBundleVersion"] as? String) ?? "?"
+        return "\(version) · Build \(build)"
     }
 }
 

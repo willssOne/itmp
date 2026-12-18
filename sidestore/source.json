@@ -1,0 +1,39 @@
+{
+  "name": "Pear Music",
+  "identifier": "org.pearmusic.source",
+  "subtitle": "Pear Music for iPhone",
+  "description": "Updates for the Pear Music iPhone player. It plays local audio with lyrics and can pair with the Pear Music desktop app on your local network.",
+  "iconURL": "https://raw.githubusercontent.com/willssOne/itmp/main/sidestore/icon.png",
+  "website": "https://github.com/willssOne/itmp",
+  "tintColor": "#FA2D48",
+  "apps": [
+    {
+      "name": "Pear Music",
+      "bundleIdentifier": "org.pearmusic.localplayer",
+      "developerName": "Pear Music",
+      "subtitle": "Local music player",
+      "localizedDescription": "Standalone player for your local audio, with synced lyrics, EQ and Cinema view. Pairs with the Pear Music desktop app on your local network.",
+      "iconURL": "https://raw.githubusercontent.com/willssOne/itmp/main/sidestore/icon.png",
+      "tintColor": "#FA2D48",
+      "category": "entertainment",
+      "versions": [
+        {
+          "version": "2.4",
+          "buildVersion": "8",
+          "date": "2026-12-18T00:00:00Z",
+          "downloadURL": "https://github.com/willssOne/itmp/releases/download/ios-v2.4/PearMusic.ipa",
+          "size": 0,
+          "minOSVersion": "17.0",
+          "localizedDescription": "Pear Music 2.4 (build 8) for iPhone."
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "Scan your Pear Music PC pairing code.",
+          "NSLocalNetworkUsageDescription": "Control your paired PC and play its current song on this iPhone."
+        }
+      }
+    }
+  ]
+}

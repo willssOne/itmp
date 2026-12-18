@@ -3,6 +3,37 @@
 Requires iOS 17 or later. This standalone SwiftUI player imports local audio.
 It does not sync the desktop database or play protected subscription downloads.
 
+## Install on iPhone with SideStore (free)
+
+You need no App Store listing, Mac or paid developer account. [SideStore](https://sidestore.io)
+installs Pear Music with a free Apple ID and keeps it updated.
+
+1. **One-time setup (needs a PC once).** Install SideStore on the iPhone by
+   following the guide at https://sidestore.io. It asks for a pairing file made
+   on a PC. After that setup, the PC is no longer needed.
+2. **Add the Pear Music source.** Open this link on the iPhone:
+   **[Add Pear Music to SideStore](sidestore://source?url=https://raw.githubusercontent.com/willssOne/itmp/main/sidestore/source.json)**
+   Or paste this address in SideStore under Sources → +:
+   `https://raw.githubusercontent.com/willssOne/itmp/main/sidestore/source.json`
+3. **Install.** In SideStore, open Browse, tap **Pear Music**, then **Install**.
+4. **Keep it up to date.** SideStore refreshes installed apps about every 7 days
+   while the phone is on Wi-Fi. Keep its background refresh on: Settings → General →
+   Background App Refresh → SideStore. New versions appear in SideStore under
+   Sources, where you tap **Update**. If an app stops opening, open SideStore
+   and tap **Refresh All**.
+
+Free Apple IDs can keep only three sideloaded apps signed at once, and each
+signature lasts seven days. The refresh is what keeps Pear Music working.
+
+## Publish a release (maintainers)
+
+Bump `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `ios/project.yml`, then
+push a tag such as `ios-v2.4`. You can also run **Pear Music iPhone** from the
+Actions tab with *release* set to true. The workflow builds `PearMusic.ipa`,
+attaches it to a GitHub release that is not marked latest, and commits the
+updated `sidestore/source.json` to `main`. The desktop updater reads only the
+latest release, so these releases do not affect it.
+
 ## Get the unsigned IPA
 
 A push containing the iOS files or workflow triggers **Pear Music iPhone**

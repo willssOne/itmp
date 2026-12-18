@@ -1,7 +1,16 @@
 name: Pear Music iPhone
 on:
   workflow_dispatch:
+    inputs:
+      release:
+        description: 'Publish GitHub release ios-v<version> and update sidestore/source.json'
+        type: boolean
+        default: false
   push:
+    branches:
+      - '**'
+    tags:
+      - 'ios-v*'
     paths:
       - 'ios/**'
       - '.github/workflows/pear-ios.yml'
@@ -31,3 +40,78 @@ jobs:
           name: PearMusic-unsigned
           path: ios/PearMusic.ipa
           if-no-files-found: error
+  release:
+    # Runs for ios-v* tags and for a manual run with release set to true.
+    # Publishes the IPA as a non-latest GitHub release, then commits the
+    # SideStore feed sidestore/source.json to main.
+    needs: ipa
+    if: >-
+      needs.ipa.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/ios-v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.release))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: pear-ios-release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: PearMusic-unsigned
+          path: release
+      - name: Read version from ios/project.yml
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ *MARKETING_VERSION: *"\([^"]*\)".*/\1/p' ios/project.yml)
+          build=$(sed -n 's/^ *CURRENT_PROJECT_VERSION: *"\([^"]*\)".*/\1/p' ios/project.yml)
+          test -n "$version"
+          test -n "$build"
+          tag="ios-v$version"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Pushed tag $GITHUB_REF_NAME does not match ios/project.yml version $version (expected $tag)." >&2
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "build=$build"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+      - name: Create or update the GitHub release
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD: ${{ steps.version.outputs.build }}
+        run: |
+          set -euo pipefail
+          title="Pear Music for iPhone $VERSION ($BUILD)"
+          notes="Unsigned Pear Music IPA for SideStore. Install and update steps: https://github.com/$GH_REPO/blob/main/ios/README.md"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/PearMusic.ipa --clobber
+            gh release edit "$TAG" --title "$title" --notes "$notes" --latest=false --prerelease=false
+          else
+            gh release create "$TAG" release/PearMusic.ipa --target "$GITHUB_SHA" --title "$title" --notes "$notes" --latest=false --prerelease=false
+          fi
+          curl -fsSL --retry 3 -r 0-0 -o /dev/null "https://github.com/$GH_REPO/releases/download/$TAG/PearMusic.ipa"
+      - name: Update sidestore/source.json on main
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/contents/sidestore/source.json?ref=main" > "$RUNNER_TEMP/source-api.json"
+          python3 -I sidestore/update_source.py \
+            --ipa release/PearMusic.ipa \
+            --expect-version "$VERSION" \
+            --api-file "$RUNNER_TEMP/source-api.json" \
+            --download-url "https://github.com/$GH_REPO/releases/download/$TAG/PearMusic.ipa" \
+            --payload "$RUNNER_TEMP/payload.json"
+          gh api -X PUT "repos/$GH_REPO/contents/sidestore/source.json" --input "$RUNNER_TEMP/payload.json" > /dev/null
