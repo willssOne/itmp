@@ -1,12 +1,60 @@
 # Pear Music
 
-A fast music player written in Rust, with word-by-word synced lyrics, album art, Spotify import, an EQ and visualizer, and a lyric-video "Cinema" mode.
+Pear Music is a free music player for Windows and Linux (iPhone coming soon) that looks like Apple Music, finds and downloads songs from YouTube Music and SoundCloud, and shows synced, karaoke-style lyrics.
+
+What sets it apart: Cinema lyric videos, an EQ and effects, crossfade, listening stats, and it plays your own files too.
+
+![Pear Music home screen with synced lyrics](docs/screenshot-home.jpg)
+
+![Cinema: full-screen lyric video](docs/screenshot-cinema.jpg)
+
+<sub>Screenshots use a made-up demo library.</sub>
+
+## Download
+
+### Windows 10/11
+
+1. Download `pear-music-windows-x86_64.exe` from the [latest release](https://github.com/willssOne/itmp/releases/latest).
+2. Install the helpers with one command: `winget install shinchiro.mpv yt-dlp.yt-dlp Gyan.FFmpeg`
+3. Double-click the exe.
+
+### Linux
+
+1. Download `pear-music-linux-x86_64` from the [latest release](https://github.com/willssOne/itmp/releases/latest).
+2. Install `yt-dlp ffmpeg curl` (and optionally `mpv`) from your package manager.
+3. Run `chmod +x pear-music-linux-x86_64`, then start it. Needs glibc 2.35+ (Ubuntu 22.04 or newer).
+
+### iPhone
+
+iPhone support is coming via [SideStore](https://sidestore.io). It's a one-time setup, then the app installs and updates itself.
+
+Pear Music updates itself when a new version is out.
+
+## What you can do
+
+- **Search & download**: find and download songs from YouTube Music and SoundCloud, open Spotify artist pages, and import Spotify playlists, CSV/JSON exports or local folders.
+- **Synced lyrics**: big, bold lines that fill in as the song plays, and a click on any line jumps there. Lyrics a little early or late? Nudge them with `[` and `]`. Wrong match? Search for lyrics and pick the right one.
+- **Cinema**: a lyric video for whatever's playing, with the cover art as moving footage and words that pop in on time.
+- **Sound**: a 10-band EQ, effects and one-click vibes, speed and pitch control, and crossfade. On Linux, a smart mix starts each song on the beat.
+- **Library**: playlists, Loved Songs, and every artist and album, with back and forward history.
+- **Stats**: listening minutes, top artists, tracks and albums, and your listening streaks.
+- **Terminal mode**: prefer the terminal? Run `pear-music --tui` for the same player, with the same library and settings.
+
+## FAQ
+
+- **Is it free?** Yes. It's open source under the MIT license.
+- **Where are my songs stored?** In a cache folder (`~/.local/share/itmp` by default), capped at 500 MB. Loved songs are never removed automatically.
+- **Why do I need mpv and yt-dlp?** yt-dlp finds and downloads songs. mpv handles playback on Windows and macOS; on Linux it's only needed for unlinked speed/pitch and some formats.
+- **Does AI 5.1 surround help on headphones?** Not on stereo. It only plays the 5.1 version on 5.1 outputs; on stereo the original plays.
+
+## Details
 
 `pear-music` opens a GPU-rendered desktop window built with [GPUI](https://gpui.rs) (Zed's UI framework). If you'd rather stay in the terminal, the same player also runs as a full terminal UI with `pear-music --tui`.
 
 > Pear Music used to be called **itmp** (In-Terminal Music Player). It keeps the old data folders (`~/.local/share/itmp`, `~/.config/itmp`) and `ITMP_*` variables, so nothing moves when you upgrade.
 
-## Features
+<details>
+<summary>Features</summary>
 
 - **Apple Music-style layout**: Home (quick mixes, Recently Played, your top songs and artists, and "pick up where you left off" with your queue), Recently Added, Artists, Albums, Songs, Loved Songs and playlists in the sidebar, with back / forward history (Alt+←/→, mouse side buttons). Every artist and album name is a link. Cinema, EQ & Visualizer and Replay live in the toolbar's film and "…" buttons. Smooth scrolling everywhere, and only the rows on screen are drawn, so long libraries stay fluid.
 - **Worldwide listens**: real play counts from Last.fm on songs and albums once Last.fm is connected; until then a Deezer popularity meter (labelled as popularity, never as plays).
@@ -18,7 +66,8 @@ A fast music player written in Rust, with word-by-word synced lyrics, album art,
   - Parenthesized adlibs `( ... )` animate on their own timeline alongside the main vocals.
   - Per-track sync nudge (`[` / `]` / `\`), saved automatically.
   - Genius annotations: ask what a lyric means with `?`.
-- **Cinema mode**: a lyric edit for whatever's playing: the song's cover as footage (blurred plate, slow Ken Burns, graded with its colour), words popping in on time and beat-driven zoom punches.
+  - Lyrics search & pick: when the match is wrong, search for synced lyrics and pick the right one.
+- **Cinema mode**: a lyric video for whatever's playing: the song's cover as footage (blurred plate, slow Ken Burns, graded with its colour), words popping in on time and beat-driven zoom punches.
 - **Spotify, YouTube Music & SoundCloud**: search and download songs, open Spotify artist profiles and top tracks, like artists, and import Spotify playlists/albums, CSV/JSON exports or local folders. Optional OAuth PKCE login.
 - **10-band EQ & visualizer**: 10 octave bands (`31 Hz` to `16 kHz`, `-12` to `+12 dB`) gliding live to new settings, 9 presets, and a 60 fps audio-reactive visualizer (Bars, Mirror, Wave, Pulse).
 - **Crossfade** (Linux): up to 12 s, adjustable in Settings → Transitions. Smart mix reads each song's tempo, key, intro and outro, starts the next song on the beat and shortens the fade when songs clash. Beatmatch syncs the two tempos (pitch untouched) and swaps the bass like a DJ.
@@ -32,16 +81,22 @@ A fast music player written in Rust, with word-by-word synced lyrics, album art,
 - **Themes**: follows the active Omarchy theme live, or pick a built-in preset in Settings.
 - **Cross-platform**: Linux, macOS and Windows.
 
-## Requirements
+</details>
 
-- Rust toolchain (`cargo`) to build, or grab the prebuilt Linux binary from [Releases](https://github.com/willssOne/itmp/releases)
+<details>
+<summary>Requirements</summary>
+
+- Rust toolchain (`cargo`) to build, or grab a prebuilt Linux or Windows binary from [Releases](https://github.com/willssOne/itmp/releases)
 - Runtime tools:
   - [`mpv`](https://mpv.io/) 0.40+ (playback on macOS and Windows; on Linux only for unlinked speed / pitch and formats the built-in engine can't play)
   - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (song search & download)
   - [`ffmpeg`](https://ffmpeg.org/) (lyric envelope extraction & visualizer)
   - `curl` (lyrics, cover art, Spotify API; built into Windows 10/11)
 
-## Install
+</details>
+
+<details>
+<summary>Install</summary>
 
 ### Linux (prebuilt)
 
@@ -53,7 +108,7 @@ install -Dm755 pear-music-linux-x86_64 ~/.local/bin/pear-music
 
 ### Windows
 
-Build from source (below), and install the runtime tools with Chocolatey or WinGet:
+Download `pear-music-windows-x86_64.exe` from the [latest release](https://github.com/willssOne/itmp/releases/latest) and double-click it, or build from source (below). Install the runtime tools with Chocolatey or WinGet:
 
 ```powershell
 choco install mpv yt-dlp ffmpeg -y
@@ -75,7 +130,10 @@ Or install directly with Cargo:
 cargo install --path .
 ```
 
-## Usage
+</details>
+
+<details>
+<summary>Usage</summary>
 
 ```bash
 pear-music    # open the desktop app
@@ -141,8 +199,12 @@ pear-music repair           # restore lost or mangled song names (also runs at s
 - Cache directory: `$ITMP_CACHE_DIR` or `$XDG_DATA_HOME/itmp` (default `~/.local/share/itmp`)
 - Cache size limit: `ITMP_CACHE_MB` (default `500`)
 - Spotify session & saved links: `$XDG_CONFIG_HOME/itmp/spotify.json` (default `~/.config/itmp/spotify.json`, `0600`)
+- Auto-update: set `PEAR_NO_UPDATE=1` to turn off the automatic check for new releases.
 
-## Terminal UI (optional)
+</details>
+
+<details>
+<summary>Terminal UI (optional)</summary>
 
 `pear-music --tui` runs the same player in your terminal, sharing the same library, cache and settings as the app.
 
@@ -184,6 +246,8 @@ pear-music repair           # restore lost or mangled song names (also runs at s
 | `c` | Manually prune LRU cache |
 | `Tab` | Switch focus between Library sidebar and main pane |
 | `q` | Quit |
+
+</details>
 
 </details>
 
