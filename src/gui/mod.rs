@@ -1959,8 +1959,12 @@ pub(crate) fn pop_in<E: IntoElement + Styled + 'static>(el: E, id: impl Into<gpu
     let dist = slide(8.);
     el.with_animation(
         id,
-        Animation::new(Duration::from_millis(anim_ms(ms))).with_easing(ease_out_back),
-        move |el, d| el.opacity(d.min(1.)).mt(px((1. - d) * dist)),
+        // gpui requires easing output in 0..=1, so the overshoot is applied in the closure.
+        Animation::new(Duration::from_millis(anim_ms(ms))),
+        move |el, t| {
+            let d = ease_out_back(t);
+            el.opacity(d.min(1.)).mt(px((1. - d) * dist))
+        },
     )
 }
 
