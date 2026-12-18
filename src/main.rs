@@ -4523,8 +4523,11 @@ impl App {
             self.queue.push_front(t.to.clone());
         }
         let start = (t.out_at - 6.0).max(0.0);
-        if self.player.current_file.as_deref() == Some(t.from.as_str()) {
+        if self.pb.active && self.player.current_file.as_deref() == Some(t.from.as_str()) {
+            // Seeking preserves pause. Preview must play even when the editor
+            // was opened on the paused outgoing track.
             self.player.seek_abs(start);
+            self.player.set_pause(false);
         } else {
             self.play_filename_internal(&t.from, true, true);
             self.player.seek_abs(start);
