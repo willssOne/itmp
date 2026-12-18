@@ -254,8 +254,13 @@ struct Lyrics: View {
     @State private var looking = false
     @State private var retry = 0
     @State private var message = "Looking for synced lyrics…"
+    @State private var searching = false
+    @State private var following = true
+    @AppStorage("lyricsGlobalOffset") private var globalOffset: Double = 0
     @Environment(\.accessibilityReduceMotion) private var reduce
     var offset: Double { player.state.offsets[url.key] ?? player.info(url).offset ?? 0 }
+    /// Per-track nudge plus the phone-wide output delay; every timing decision uses this.
+    var timing: Double { offset + globalOffset }
     var body: some View {
         VStack {
             if lines.isEmpty {
@@ -263,34 +268,67 @@ struct Lyrics: View {
                     Text(looking ? "Finding lyrics" : "No timed lyrics").font(.headline)
                     Text(message).multilineTextAlignment(.center).foregroundStyle(.secondary)
                     if looking { ProgressView() }
-                    else { Button("Try again") { retry += 1 }.buttonStyle(.bordered) }
+                    else {
+                        HStack {
+                            Button("Try again") { retry += 1 }.buttonStyle(.bordered)
+                            Button("Search lyrics", systemImage: "magnifyingglass") { searching = true }
+                                .buttonStyle(.bordered)
+                        }
+                    }
                 }
             } else {
                 TimelineView(.periodic(from: .now, by: 0.12)) { _ in
-                    let time = player.position + offset
+                    let time = player.position + timing
                     let index = lines.lastIndex { $0.time <= time } ?? 0
                     ScrollViewReader { reader in
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 20) {
                                 ForEach(lines) { line in
-                                    Button { player.seek(line.time - offset) } label: {
-                                        colored(line, line.id == index ? time : -1)
-                                            .font(.title.bold()).multilineTextAlignment(.leading)
-                                            .opacity(line.id == index ? 1 : 0.43)
+                                    Button { player.seek(line.time - timing) } label: {
+                                        lineLabel(line, index: index, time: time)
                                     }.buttonStyle(.plain).id(line.id)
                                 }
                             }.padding(.vertical, 50)
-                        }.onChange(of: index, initial: true) { _, value in
+                        }
+                        .modifier(DetachOnScroll(following: $following))
+                        .onChange(of: index, initial: true) { _, value in
+                            guard following else { return }
                             withAnimation(reduce ? nil : .easeInOut) { reader.scrollTo(value, anchor: .center) }
                         }
+                        .overlay(alignment: .bottom) {
+                            if !following {
+                                Button {
+                                    following = true
+                                    withAnimation(reduce ? nil : .easeInOut) { reader.scrollTo(index, anchor: .center) }
+                                } label: {
+                                    Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                                        .font(.subheadline.bold())
+                                        .padding(.horizontal, 18).padding(.vertical, 10)
+                                        .pearGlass(Capsule(), interactive: true)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.bottom, 12)
+                                .transition(.opacity)
+                            }
+                        }
+                        .animation(reduce ? nil : .easeInOut(duration: 0.2), value: following)
                     }
                 }
-                HStack {
-                    Button("−0.1s") { adjust(-0.1) }
-                    Spacer()
-                    Text(String(format: "Sync %+.1fs", offset)).monospacedDigit()
-                    Spacer()
-                    Button("+0.1s") { adjust(0.1) }
+                VStack(spacing: 8) {
+                    HStack {
+                        Button("−0.1s") { adjust(-0.1) }
+                        Spacer()
+                        Text(String(format: "Sync %+.1fs", offset)).monospacedDigit()
+                        Spacer()
+                        Button("+0.1s") { adjust(0.1) }
+                    }
+                    HStack {
+                        Button("Search lyrics", systemImage: "magnifyingglass") { searching = true }
+                        Spacer()
+                        Stepper(value: $globalOffset, in: -2...2, step: 0.1) {
+                            Text(String(format: "Output delay %+.1fs", globalOffset)).monospacedDigit()
+                        }.fixedSize()
+                    }
                 }.font(.caption.bold())
             }
         }.task(id: player.info(url).lookupKey + [String(retry)]) {
@@ -302,6 +340,23 @@ struct Lyrics: View {
             message = result
             looking = false
         }
+        .sheet(isPresented: $searching) {
+            LyricsSearch(player: player, url: url)
+        }
+    }
+
+    @ViewBuilder func lineLabel(_ line: Lyric, index: Int, time: Double) -> some View {
+        if line.id == index && !reduce {
+            ActiveLyricLine(player: player, line: line, end: nextTime(after: line), offset: timing, time: time)
+        } else {
+            colored(line, line.id == index ? time : -1)
+                .font(.title.bold()).multilineTextAlignment(.leading)
+                .opacity(line.id == index ? 1 : 0.43)
+        }
+    }
+
+    func nextTime(after line: Lyric) -> Double {
+        lines.first { $0.time > line.time }?.time ?? line.time + 3.5
     }
 
     func colored(_ line: Lyric, _ time: Double) -> Text {
@@ -313,6 +368,98 @@ struct Lyrics: View {
     }
 
     func adjust(_ amount: Double) { player.state.offsets[url.key] = offset + amount; player.save() }
+}
+
+/// The line being sung. Each word's letters rise in (Cinema's RisingWord) as its start time passes.
+struct ActiveLyricLine: View {
+    let player: Player
+    let line: Lyric
+    let end: Double
+    let offset: Double
+    let time: Double
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !player.playing)) { _ in
+            // While paused the parent's clock is used, so a seek still redraws the line.
+            let now = player.playing ? player.position + offset : time
+            let words = line.text.split(separator: " ").map(String.init)
+            let starts = wordStarts(words.count)
+            WrapFlow(spacing: 8, lineSpacing: 6) {
+                ForEach(words.indices, id: \.self) { i in
+                    let started = now >= starts[i]
+                    RisingWord(text: words[i], font: .title.bold(), size: 28,
+                               color: started ? .white : .white.opacity(0.45),
+                               progress: started ? (now - starts[i]) / 0.6 : 1)
+                }
+            }
+        }
+    }
+
+    /// Word start times from the timing data when the counts match, otherwise spread across the line.
+    func wordStarts(_ count: Int) -> [Double] {
+        guard count > 0 else { return [] }
+        if line.starts.count == count { return line.starts }
+        let span = min(6, max(0.6, end - line.time)) * 0.82
+        return (0..<count).map { line.time + span * Double($0) / Double(count) }
+    }
+}
+
+/// Wraps words onto as many leading-aligned rows as the proposed width needs.
+struct WrapFlow: Layout {
+    var spacing: CGFloat = 0
+    var lineSpacing: CGFloat = 0
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let limit = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var widest: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > limit {
+                y += rowHeight + lineSpacing
+                x = 0
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            widest = max(widest, x - spacing)
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: widest, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                y += rowHeight + lineSpacing
+                x = bounds.minX
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), anchor: .topLeading, proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+/// Stops auto-follow once the reader drags the lyrics; the Sync button turns it back on.
+/// iOS 18+ uses the scroll phase; iOS 17 watches a simultaneous drag.
+struct DetachOnScroll: ViewModifier {
+    @Binding var following: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollPhaseChange { _, phase in
+                if phase == .interacting { following = false }
+            }
+        } else {
+            content.simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in following = false })
+        }
+    }
 }
 
 struct Sound: View {
@@ -334,12 +481,16 @@ struct Sound: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("Vibe") { VibePicker(player: player) }
+                Section("Visualizer") { VisualizerView(player: player) }
                 Section("Playback") {
                     control("Speed", "speedometer", String(format: "%.2f×", player.rate), $player.rate, 0.5...2, 0.05)
                     control("Pitch", "tuningfork", String(format: "%+.0f semitones", player.semitones), $player.semitones, -12...12, 1)
                     control("Volume", "speaker.wave.2.fill", "\(Int((player.volume * 100).rounded()))%", $player.volume, 0...1, 0.01)
                     Button("Reset Playback") { player.rate = 1; player.semitones = 0; player.volume = 1 }
                 }
+                Section("Crossfade") { CrossfadeRow(player: player) }
+                EffectsSection(player: player)
                 Section("Equalizer") {
                     Menu {
                         ForEach(presets.keys.sorted(), id: \.self) { key in

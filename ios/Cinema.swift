@@ -147,24 +147,25 @@ struct CineFlow: Layout {
 }
 
 /// A word whose letters rise in one at a time while its full width stays reserved.
+/// `size` only sets how far each letter travels; pass the font's point size.
 struct RisingWord: View {
     let text: String
-    let font: String
+    let font: Font
     let size: Double
     let color: Color
     let progress: Double
     var body: some View {
         if progress >= 1 {
-            Text(text).font(.custom(font, fixedSize: size)).foregroundStyle(color).lineLimit(1).fixedSize()
+            Text(text).font(font).foregroundStyle(color).lineLimit(1).fixedSize()
         } else {
             let letters = Array(text)
             ZStack(alignment: .leading) {
-                Text(text).font(.custom(font, fixedSize: size)).opacity(0)
+                Text(text).font(font).opacity(0)
                 HStack(spacing: 0) {
                     ForEach(letters.indices, id: \.self) { i in
                         let delay = 0.42 * Double(i) / Double(max(1, letters.count - 1))
                         let t = Cine.smooth((progress - delay) / 0.58)
-                        Text(String(letters[i])).font(.custom(font, fixedSize: size)).foregroundStyle(color)
+                        Text(String(letters[i])).font(font).foregroundStyle(color)
                             .opacity(t).offset(y: size * 0.29 * (1 - t))
                     }
                 }
@@ -207,6 +208,7 @@ struct CinemaView: View {
     let showLyrics: () -> Void
     @AppStorage("accent") private var accentIndex = 0
     @AppStorage("letterRise") private var letterRise = true
+    @AppStorage("lyricsGlobalOffset") private var globalOffset: Double = 0
     @Environment(\.accessibilityReduceMotion) private var still
     @State private var lines = [CineLine]()
     @State private var plan = [(lanes: Int, phrase: CinePhrase)]()
@@ -285,7 +287,7 @@ struct CinemaView: View {
         }
         fx.punch *= exp(-dt * 11)
         fx.flash *= exp(-dt * 16)
-        let pos = player.position + offset
+        let pos = player.position + offset + globalOffset
         if player.playing { fx.pausedT = player.position }
         let current = Cine.lead(lines, pos)?.index
         if current != fx.line {
@@ -392,7 +394,8 @@ struct CinemaView: View {
         let color = accented ? tint : Color.white
         let progress = (f.pos - word.start + 0.09) / 0.27
         if accented && letters && progress < 1 {
-            RisingWord(text: text, font: name, size: size, color: color, progress: progress).frame(height: size * 1.18)
+            RisingWord(text: text, font: .custom(name, fixedSize: size), size: size, color: color, progress: progress)
+                .frame(height: size * 1.18)
         } else {
             let lag = 1 - shown
             let bloom = (accented ? accent : tint).opacity((accented ? 0.5 : 0.28) * glow * 0.9)
@@ -426,7 +429,8 @@ struct CinemaView: View {
                 let lift = still ? 0 : (1 - enter) * size * 0.18
                 Group {
                     if letters {
-                        RisingWord(text: words[i].text.lowercased(), font: Fonts.serif, size: size, color: tint, progress: progress)
+                        RisingWord(text: words[i].text.lowercased(), font: .custom(Fonts.serif, fixedSize: size), size: size,
+                                   color: tint, progress: progress)
                     } else {
                         Text(words[i].text.lowercased()).font(.custom(Fonts.serif, fixedSize: size)).foregroundStyle(tint)
                             .lineLimit(1).fixedSize()

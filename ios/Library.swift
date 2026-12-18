@@ -1,3 +1,4 @@
+import Charts
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -29,6 +30,7 @@ struct Library: View {
     @State private var listName = ""
     @State private var importingList = false
     @State private var creating = false
+    @State private var range = StatsRange.week
     @AppStorage("appearance") private var appearance = 0
     @AppStorage("accent") private var accent = 0
 
@@ -223,19 +225,130 @@ struct Library: View {
         }.refreshable { player.reload() }
     }
 
+    /// Replay stats, ported from the desktop Stats view: range picker, tiles, minutes chart and top lists.
+    @ViewBuilder var replaySections: some View {
+        let now = Date()
+        let lookup = Dictionary(player.tracks.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        let totals = player.state.totals(range, now: now)
+        let streak = player.state.streaks(now: now)
+        let series = player.state.series(range, now: now)
+        let songs = player.state.ranked(range, now: now) { (key: String) -> [String] in
+            lookup[key] == nil ? [] : [key]
+        }
+        let artists = player.state.ranked(range, now: now) { (key: String) -> [String] in
+            guard let url = lookup[key] else { return [] }
+            let names = splitArtists(player.info(url).artist).filter { $0 != "Unknown artist" }
+            return Array(Set(names.map(PlaylistImport.normalized).filter { !$0.isEmpty }))
+        }
+        // Album keys match LibIndex (rebuildIndex), so rows can open AlbumPage.
+        let albums = player.state.ranked(range, now: now) { (key: String) -> [String] in
+            guard let url = lookup[key] else { return [] }
+            let item = player.info(url)
+            let album = item.album.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !album.isEmpty else { return [] }
+            let lead = splitArtists(item.artist).first { $0 != "Unknown artist" } ?? ""
+            return [PlaylistImport.normalized(lead) + "\u{1f}" + PlaylistImport.normalized(album)]
+        }
+        let queue = songs.compactMap { lookup[$0.key] }
+
+        Section("Listening") {
+            Picker("Range", selection: $range) {
+                ForEach(StatsRange.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    statTile(Int(totals.seconds / 60).formatted(), "Minutes")
+                    statTile(totals.plays.formatted(), "Songs", "\(songs.count) unique")
+                }
+                HStack(spacing: 10) {
+                    statTile(totals.days.formatted(), "Days")
+                    statTile(streak.current.formatted(), "Streak", "Best \(streak.longest)")
+                }
+            }
+            if series.contains(where: { $0.seconds > 0 }) {
+                Chart(series) { point in
+                    BarMark(x: .value("Day", point.date, unit: range.bucket), y: .value("Minutes", point.minutes))
+                        .foregroundStyle(.tint)
+                }
+                .frame(height: 180)
+                .padding(.top, 6)
+                .accessibilityLabel("Minutes listened, \(range.rawValue)")
+            } else {
+                Text("No listening in this range yet.").foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 80)
+            }
+        }
+        Section("Top Songs") {
+            if songs.isEmpty { Text("Nothing played in this range yet.").foregroundStyle(.secondary) }
+            ForEach(Array(songs.prefix(10))) { row in
+                if let url = lookup[row.key] {
+                    Button {
+                        player.shuffle = false
+                        player.play(url, in: queue)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Cover(player: player, url: url, size: 44)
+                            VStack(alignment: .leading) {
+                                Text(player.info(url).title).foregroundStyle(player.current == url ? pear : Color.primary)
+                                Text(player.info(url).artist).font(.subheadline).foregroundStyle(.secondary)
+                            }.lineLimit(1)
+                            Spacer()
+                            Text(row.plays.formatted()).font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }
+        }
+        Section("Top Artists") {
+            if artists.isEmpty { Text("Nothing played in this range yet.").foregroundStyle(.secondary) }
+            ForEach(Array(artists.prefix(10))) { row in
+                if let artist = player.index.artistByID[row.key] {
+                    NavigationLink { ArtistPage(player: player, artistID: artist.id) } label: {
+                        LabeledContent(artist.name, value: row.plays.formatted())
+                    }
+                }
+            }
+        }
+        Section("Top Albums") {
+            if albums.isEmpty { Text("Nothing played in this range yet.").foregroundStyle(.secondary) }
+            ForEach(Array(albums.prefix(10))) { row in
+                if let album = player.index.albumByID[row.key] {
+                    NavigationLink { AlbumPage(player: player, albumID: album.id) } label: {
+                        HStack(spacing: 12) {
+                            if let first = album.tracks.first { Cover(player: player, url: first, size: 44) }
+                            VStack(alignment: .leading) {
+                                Text(album.title).lineLimit(1)
+                                Text(album.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                            Text(row.plays.formatted()).font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func statTile(_ value: String, _ label: String, _ detail: String = "") -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(value).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.6)
+            Text(label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            if !detail.isEmpty { Text(detail).font(.caption2).foregroundStyle(.secondary) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .pearGlass(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
     var settings: some View {
         List {
-            Section("Listening") {
+            replaySections
+            Section("Lifetime") {
                 LabeledContent("Minutes on this iPhone", value: "\(Int(player.state.seconds / 60))")
                 LabeledContent("Songs", value: "\(player.tracks.count)")
                 LabeledContent("Loved", value: "\(player.tracks.filter { player.liked($0) }.count)")
-            }
-            Section("Most played · including PC") {
-                ForEach(Array(top.prefix(10)), id: \.self) { url in
-                    Button { player.play(url, in: top) } label: {
-                        LabeledContent(player.info(url).title, value: "\(player.count(url))")
-                    }
-                }
             }
             Section("Appearance") {
                 Picker("Mode", selection: $appearance) {

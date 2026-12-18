@@ -13,15 +13,19 @@ final class Meter: @unchecked Sendable {
     private var levels = [CGFloat]()
     private var bassLevel: CGFloat = 0
     private var lowpass: Float = 0
+    /// vDSP spectrum (24 log bands) for the visualizer; see Effects.swift.
+    let spectrum = Spectrum()
     func bass() -> CGFloat {
         lock.lock()
         defer { lock.unlock() }
         return bassLevel
     }
+    func bands() -> [Float] { spectrum.bands() }
     func sample(_ buffer: AVAudioPCMBuffer) {
         guard let data = buffer.floatChannelData?[0] else { return }
         let count = Int(buffer.frameLength)
         guard count >= 32 else { return }
+        spectrum.push(data, count: count, sampleRate: buffer.format.sampleRate)
         let alpha = Float(1 - exp(-2 * Double.pi * 150 / max(8000, buffer.format.sampleRate)))
         var low = lowpass
         var energy: Float = 0
@@ -66,14 +70,58 @@ final class Player: NSObject, ObservableObject {
     @Published var repeatMode = 0
     @Published var rate: Float = 1 { didSet { pitch.rate = rate; publish() } }
     @Published var semitones: Float = 0 { didSet { pitch.pitch = semitones * 100 } }
-    @Published var volume: Float = 1 { didSet { node.volume = volume } }
+    @Published var volume: Float = 1 { didSet { deckMix.outputVolume = volume } }
+    // Effects rack, tone, vibe and crossfade. Persisted under FXKey (Effects.swift).
+    @Published var reverbMix: Double = storedNumber(FXKey.reverbMix, 0) {
+        didSet { UserDefaults.standard.set(reverbMix, forKey: FXKey.reverbMix); applyEffects() }
+    }
+    @Published var room: Room = Room(rawValue: Int(storedNumber(FXKey.room, Double(Room.mediumHall.rawValue)))) ?? .mediumHall {
+        didSet { UserDefaults.standard.set(room.rawValue, forKey: FXKey.room); reverb.loadFactoryPreset(room.preset); applyEffects() }
+    }
+    @Published var delayMix: Double = storedNumber(FXKey.delayMix, 0) {
+        didSet { UserDefaults.standard.set(delayMix, forKey: FXKey.delayMix); applyEffects() }
+    }
+    @Published var delayFeedback: Double = storedNumber(FXKey.delayFeedback, 30) {
+        didSet { UserDefaults.standard.set(delayFeedback, forKey: FXKey.delayFeedback); applyEffects() }
+    }
+    @Published var delayTime: Double = storedNumber(FXKey.delayTime, 0.35) {
+        didSet { UserDefaults.standard.set(delayTime, forKey: FXKey.delayTime); applyEffects() }
+    }
+    @Published var bassGain: Double = storedNumber(FXKey.bassGain, 0) {
+        didSet { UserDefaults.standard.set(bassGain, forKey: FXKey.bassGain); applyEffects() }
+    }
+    @Published var trebleGain: Double = storedNumber(FXKey.trebleGain, 0) {
+        didSet { UserDefaults.standard.set(trebleGain, forKey: FXKey.trebleGain); applyEffects() }
+    }
+    @Published var vibe: Vibe = Vibe(rawValue: UserDefaults.standard.string(forKey: FXKey.vibe) ?? "") ?? .off {
+        didSet { UserDefaults.standard.set(vibe.rawValue, forKey: FXKey.vibe) }
+    }
+    /// Seconds of overlap between tracks at the end of each song (0 = off).
+    @Published var crossfade: Double = storedNumber(FXKey.crossfade, 0) {
+        didSet { UserDefaults.standard.set(crossfade, forKey: FXKey.crossfade) }
+    }
     let folder = URL.documentsDirectory.appending(path: "Music")
     let devices = Devices()
     let meter = Meter()
     let frequencies: [Float] = [31,62,125,250,500,1000,2000,4000,8000,16000]
+    private static let graph = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2)!
     private let engine = AVAudioEngine()
-    private let node = AVAudioPlayerNode()
+    /// Two player nodes feed `deckMix` so the next track can start under the current one.
+    /// `live` is the deck carrying the current track; `connected` remembers each deck's input format.
+    private let decks = [AVAudioPlayerNode(), AVAudioPlayerNode()]
+    private let deckMix = AVAudioMixerNode()
+    private var live = 0
+    private var connected = [AVAudioFormat?](repeating: nil, count: 2)
+    private var fading = false
+    private var attempted: URL?
+    private var watchdog: Task<Void, Never>?
+    private let eqRamp = Ramp()
+    let fxRamp = Ramp()
+    private let fader = Ramp()
     private let eq = AVAudioUnitEQ(numberOfBands: 10)
+    let tone = AVAudioUnitEQ(numberOfBands: 2)
+    let reverb = AVAudioUnitReverb()
+    let delay = AVAudioUnitDelay()
     private let pitch = AVAudioUnitTimePitch()
     private var file: AVAudioFile?
     private var base = 0.0
@@ -95,9 +143,21 @@ final class Player: NSObject, ObservableObject {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             reload()
         } catch { self.error = error.localizedDescription }
-        engine.attach(node)
+        for deck in decks { engine.attach(deck) }
+        engine.attach(deckMix)
         engine.attach(eq)
+        engine.attach(tone)
+        engine.attach(reverb)
+        engine.attach(delay)
         engine.attach(pitch)
+        let graph = Player.graph
+        engine.connect(deckMix, to: eq, format: graph)
+        engine.connect(eq, to: tone, format: graph)
+        engine.connect(tone, to: reverb, format: graph)
+        engine.connect(reverb, to: delay, format: graph)
+        engine.connect(delay, to: pitch, format: graph)
+        engine.connect(pitch, to: engine.mainMixerNode, format: graph)
+        configureEffects()
         for (i, band) in eq.bands.enumerated() {
             band.filterType = .parametric
             band.frequency = frequencies[i]
@@ -119,6 +179,7 @@ final class Player: NSObject, ObservableObject {
             current = last
             base = state.position
         }
+        watchCrossfade()
     }
 
     func resolve(_ names: [String]) -> [URL] {
@@ -282,11 +343,13 @@ final class Player: NSObject, ObservableObject {
     }
 
     var position: Double {
-        guard let time = node.lastRenderTime, let value = node.playerTime(forNodeTime: time),
+        let deck = decks[live]
+        guard let time = deck.lastRenderTime, let value = deck.playerTime(forNodeTime: time),
               value.sampleRate > 0 else { return base }
         return min(duration, max(0, base + Double(value.sampleTime) / value.sampleRate))
     }
 
+    /// Starts a track now. Stops whatever is playing, but leaves the engine running, so there is no engine restart gap.
     func play(_ url: URL, in selection: [URL]? = nil, from start: Double = 0) {
         do {
             let next = try AVAudioFile(forReading: url)
@@ -297,33 +360,47 @@ final class Player: NSObject, ObservableObject {
             try session.setActive(true)
             account()
             generation += 1
-            node.stop()
-            engine.stop()
+            cancelFade()
+            decks.forEach { $0.stop() }
             playing = false
+            attempted = nil
             file = next
             current = url
             if let selection { queue = selection }
             if !queue.contains(url) { queue = tracks }
-            let format = next.processingFormat
-            engine.connect(node, to: eq, format: format)
-            engine.connect(eq, to: pitch, format: format)
-            engine.connect(pitch, to: engine.mainMixerNode, format: format)
-            try engine.start()
+            connect(live, format: next.processingFormat)
+            if !engine.isRunning { try engine.start() }
             schedule(start, run: true)
-            state.counts[url.key, default: 0] += 1
-            state.dates[url.key] = Date()
-            save()
+            startedTrack(url)
         } catch { self.error = "\(url.key) — \(error.localizedDescription)" }
+    }
+
+    /// Wires a deck into the mixer using the file's format. The graph is only touched when that format changes.
+    private func connect(_ index: Int, format: AVAudioFormat) {
+        if let known = connected[index], known.sampleRate == format.sampleRate,
+           known.channelCount == format.channelCount { return }
+        engine.disconnectNodeOutput(decks[index])
+        engine.connect(decks[index], to: deckMix, format: format)
+        connected[index] = format
+    }
+
+    private func startedTrack(_ url: URL) {
+        state.counts[url.key, default: 0] += 1
+        state.dates[url.key] = Date()
+        save()
     }
 
     private func schedule(_ seconds: Double, run: Bool) {
         guard let file else { return }
+        cancelFade()
         generation += 1
         let token = generation
-        node.stop()
+        let deck = decks[live]
+        deck.stop()
+        deck.volume = 1
         base = max(0, min(seconds, duration - 0.01))
         let frame = AVAudioFramePosition(base * file.processingFormat.sampleRate)
-        node.scheduleSegment(file, startingFrame: frame, frameCount: AVAudioFrameCount(file.length - frame),
+        deck.scheduleSegment(file, startingFrame: frame, frameCount: AVAudioFrameCount(file.length - frame),
                              at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.generation == token, self.playing else { return }
@@ -331,8 +408,88 @@ final class Player: NSObject, ObservableObject {
             }
         }
         playing = run
-        if run { node.play(); started = Date() }
+        if run { deck.play(); started = Date() }
         publish()
+    }
+
+    // MARK: Crossfade
+
+    /// Ends any fade in progress. The outgoing deck is stopped and the live deck returns to full volume.
+    private func cancelFade() {
+        fader.cancel()
+        if fading {
+            fading = false
+            decks[1 - live].stop()
+        }
+        decks[live].volume = 1
+    }
+
+    /// Polls ten times a second. Starts the next track once the current one is within `crossfade` seconds of its end.
+    private func watchCrossfade() {
+        watchdog = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard let self else { return }
+                self.crossfadeTick()
+            }
+        }
+    }
+
+    private func crossfadeTick() {
+        guard crossfade > 0, playing, !fading, file != nil, duration > 0, devices.active == nil,
+              let url = upcomingURL(), url != attempted else { return }
+        guard duration - position <= min(crossfade, duration / 2) else { return }
+        if !beginCrossfade(url) { attempted = url }
+    }
+
+    /// The track that follows the current one, or nil when playback would stop or repeat the same song.
+    private func upcomingURL() -> URL? {
+        guard repeatMode != 2, let current, let index = queue.firstIndex(of: current), !queue.isEmpty else { return nil }
+        if repeatMode == 0 && index == queue.count - 1 { return nil }
+        return queue[(index + 1) % queue.count]
+    }
+
+    /// Starts `url` on the idle deck and ramps the two decks' volumes over the overlap.
+    private func beginCrossfade(_ url: URL) -> Bool {
+        guard let next = try? AVAudioFile(forReading: url), next.length > 0,
+              next.length <= Int64(UInt32.max) else { return false }
+        let overlap = min(crossfade, duration / 2)
+        let seconds = overlap / Double(max(rate, 0.25))
+        let outgoing = live
+        let incoming = 1 - live
+        account()
+        generation += 1
+        let token = generation
+        live = incoming
+        let deck = decks[incoming]
+        deck.stop()
+        connect(incoming, format: next.processingFormat)
+        deck.volume = 0
+        deck.scheduleSegment(next, startingFrame: 0, frameCount: AVAudioFrameCount(next.length),
+                             at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.generation == token, self.playing else { return }
+                self.finish()
+            }
+        }
+        deck.play()
+        file = next
+        current = url
+        base = 0
+        started = Date()
+        fading = true
+        startedTrack(url)
+        fader.run(from: [decks[outgoing].volume, 0], to: [0, 1], seconds: seconds,
+                  apply: { [weak self] levels in
+                      self?.decks[outgoing].volume = levels[0]
+                      self?.decks[incoming].volume = levels[1]
+                  },
+                  done: { [weak self] in
+                      self?.fading = false
+                      self?.decks[outgoing].stop()
+                  })
+        publish()
+        return true
     }
 
     private func account() {
@@ -350,7 +507,8 @@ final class Player: NSObject, ObservableObject {
     func clear() {
         generation += 1
         account()
-        node.stop()
+        cancelFade()
+        decks.forEach { $0.stop() }
         engine.stop()
         playing = false
         current = nil
@@ -375,7 +533,8 @@ final class Player: NSObject, ObservableObject {
         guard let current else { return }
         if playing {
             account()
-            node.pause()
+            cancelFade()
+            decks[live].pause()
             playing = false
         } else if file == nil || !engine.isRunning {
             play(current, from: position)
@@ -383,7 +542,7 @@ final class Player: NSObject, ObservableObject {
         } else {
             do {
                 try AVAudioSession.sharedInstance().setActive(true)
-                node.play()
+                decks[live].play()
                 playing = true
                 started = Date()
             } catch { self.error = error.localizedDescription }
@@ -414,11 +573,23 @@ final class Player: NSObject, ObservableObject {
         save()
     }
 
+    /// Ramps the EQ to `gains` over ~150 ms. The global headroom is ramped with it.
     func setEQ(_ gains: [Float]) {
         state.gains = gains
-        for (i, band) in eq.bands.enumerated() { band.gain = gains[i] }
-        eq.globalGain = -max(0, gains.max() ?? 0)
+        let target = gains + [-max(0, gains.max() ?? 0)]
+        eqRamp.run(from: eqValues(), to: target, apply: { [weak self] values in self?.applyEQ(values) })
         save()
+    }
+
+    /// Ten band gains followed by the global gain.
+    private func eqValues() -> [Float] {
+        eq.bands.map { $0.gain } + [eq.globalGain]
+    }
+
+    private func applyEQ(_ values: [Float]) {
+        guard values.count == 11 else { return }
+        for (i, band) in eq.bands.enumerated() { band.gain = values[i] }
+        eq.globalGain = values[10]
     }
 
     func publish() {

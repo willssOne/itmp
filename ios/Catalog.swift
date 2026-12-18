@@ -24,7 +24,15 @@ extension URL {
 
 struct History: Codable {
     var likes = [String:Bool]()
-    var counts = [String:Int]()
+    /// Lifetime plays per track key. Player.play() bumps these; every increase is also filed under today in `days`.
+    var counts = [String:Int]() {
+        didSet {
+            for (track, total) in counts where total > (oldValue[track] ?? 0) {
+                let added = total - (oldValue[track] ?? 0)
+                History.update(&days) { $0.plays[track, default: 0] += added }
+            }
+        }
+    }
     var dates = [String:Date]()
     var lists = [String:[String]]()
     var offsets = [String:Double]()
@@ -32,9 +40,218 @@ struct History: Codable {
     var queue = [String]()
     var last: String?
     var position = 0.0
-    var seconds = 0.0
+    /// Lifetime listening seconds. Player.account() adds to it; the growth is also filed under today in `days`.
+    var seconds = 0.0 {
+        didSet {
+            let added = seconds - oldValue
+            if added > 0 { History.update(&days) { $0.seconds += added } }
+        }
+    }
     var gains = Array(repeating: Float(0), count: 10)
     var following: Set<String>? = nil
+    /// Per-day buckets keyed "yyyy-MM-dd" (see ListeningDay). Optional so libraries saved before stats still decode.
+    var days: [String:DayStat]? = nil
+
+    /// Applies `change` to today's bucket, creating it on first use.
+    private static func update(_ days: inout [String:DayStat]?, _ change: (inout DayStat) -> Void) {
+        let key = ListeningDay.key(Date())
+        var day = days?[key] ?? DayStat()
+        change(&day)
+        if days == nil { days = [:] }
+        days?[key] = day
+    }
+}
+
+/// Listening for one local day.
+struct DayStat: Codable {
+    var seconds = 0.0
+    /// Plays per track key on this day.
+    var plays = [String:Int]()
+    var playCount: Int { plays.values.reduce(0, +) }
+    /// Desktop rule for "days listened" and streaks: 30+ seconds listened, or any play.
+    var isActive: Bool { seconds >= 30 || playCount > 0 }
+}
+
+/// Local calendar days keyed "yyyy-MM-dd", the same shape as the desktop day keys.
+enum ListeningDay {
+    static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        return calendar
+    }()
+
+    static func key(_ date: Date) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        func pad(_ value: Int?) -> String {
+            let number = value ?? 0
+            return number < 10 ? "0\(number)" : "\(number)"
+        }
+        return "\(parts.year ?? 0)-\(pad(parts.month))-\(pad(parts.day))"
+    }
+
+    /// Start of the local day for a key, or nil when the key is malformed.
+    static func date(_ key: String) -> Date? {
+        let parts = key.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+    }
+
+    /// Days since 1970-01-01 (Howard Hinnant's days_from_civil), so consecutive days differ by exactly 1.
+    static func index(_ key: String) -> Int? {
+        let parts = key.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        let year = parts[0], month = parts[1], day = parts[2]
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yearOfEra = y - era * 400
+        let monthIndex = (month + 9) % 12
+        let dayOfYear = (153 * monthIndex + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        return era * 146097 + dayOfEra - 719468
+    }
+}
+
+/// Rolling windows ending today, mirroring the desktop stats ranges.
+enum StatsRange: String, CaseIterable, Identifiable {
+    case today = "Today"
+    case week = "Week"
+    case month = "Month"
+    case year = "Year"
+    case all = "All"
+
+    var id: String { rawValue }
+
+    /// Number of local days in the window, or nil for everything recorded.
+    var span: Int? {
+        switch self {
+        case .today: return 1
+        case .week: return 7
+        case .month: return 30
+        case .year: return 365
+        case .all: return nil
+        }
+    }
+
+    /// Chart bucket: days for short windows, weeks for a year, months for all time.
+    var bucket: Calendar.Component {
+        switch self {
+        case .today, .week, .month: return .day
+        case .year: return .weekOfYear
+        case .all: return .month
+        }
+    }
+}
+
+/// Listening seconds for one chart bucket (a day, week or month, depending on the range).
+struct DayPoint: Identifiable {
+    let date: Date
+    let seconds: Double
+    var id: Date { date }
+    var minutes: Double { seconds / 60 }
+}
+
+/// One row of a ranking: a track, artist or album key with its plays in the range.
+struct Ranked<Key: Hashable>: Identifiable {
+    let key: Key
+    let plays: Int
+    var id: Key { key }
+}
+
+struct ListeningTotals {
+    var seconds = 0.0
+    var plays = 0
+    var days = 0
+}
+
+extension History {
+    /// Local day starts inside `range`, oldest first. "All" runs from the first recorded day to today.
+    func window(_ range: StatsRange, now: Date = Date()) -> [Date] {
+        let calendar = ListeningDay.calendar
+        let today = calendar.startOfDay(for: now)
+        let first: Date
+        if let span = range.span {
+            first = calendar.date(byAdding: .day, value: 1 - span, to: today) ?? today
+        } else if let earliest = (days ?? [:]).keys.min(), let date = ListeningDay.date(earliest) {
+            first = date
+        } else {
+            return []
+        }
+        var dates = [Date]()
+        var day = first
+        while day <= today {
+            dates.append(day)
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
+        }
+        return dates
+    }
+
+    /// Plays per track key inside `range`.
+    func playCounts(_ range: StatsRange, now: Date = Date()) -> [String:Int] {
+        var counts = [String:Int]()
+        for date in window(range, now: now) {
+            guard let day = days?[ListeningDay.key(date)] else { continue }
+            for (track, plays) in day.plays { counts[track, default: 0] += plays }
+        }
+        return counts
+    }
+
+    /// Listening per chart bucket across `range`, zero-filled so the chart has no gaps.
+    func series(_ range: StatsRange, now: Date = Date()) -> [DayPoint] {
+        let calendar = ListeningDay.calendar
+        var buckets = [Date:Double]()
+        for date in window(range, now: now) {
+            let start = calendar.dateInterval(of: range.bucket, for: date)?.start ?? date
+            buckets[start, default: 0] += days?[ListeningDay.key(date)]?.seconds ?? 0
+        }
+        return buckets.keys.sorted().map { DayPoint(date: $0, seconds: buckets[$0] ?? 0) }
+    }
+
+    /// Seconds listened, plays and active days inside `range`.
+    func totals(_ range: StatsRange, now: Date = Date()) -> ListeningTotals {
+        var totals = ListeningTotals()
+        for date in window(range, now: now) {
+            guard let day = days?[ListeningDay.key(date)] else { continue }
+            totals.seconds += day.seconds
+            totals.plays += day.playCount
+            if day.isActive { totals.days += 1 }
+        }
+        return totals
+    }
+
+    /// Plays inside `range` grouped by `groups(trackKey)`, most played first. A track can belong to several groups,
+    /// such as the credited artists on a collab.
+    func ranked<Key: Hashable>(_ range: StatsRange, now: Date = Date(), groups: (String) -> [Key]) -> [Ranked<Key>] {
+        var plays = [Key:Int]()
+        for (track, count) in playCounts(range, now: now) {
+            for group in groups(track) { plays[group, default: 0] += count }
+        }
+        return plays.map { Ranked<Key>(key: $0.key, plays: $0.value) }.sorted {
+            $0.plays != $1.plays ? $0.plays > $1.plays : String(describing: $0.key) < String(describing: $1.key)
+        }
+    }
+
+    /// Current streak (ending today or yesterday) and the longest run of consecutive active days.
+    func streaks(now: Date = Date()) -> (current: Int, longest: Int) {
+        let active = (days ?? [:]).compactMap { $0.value.isActive ? ListeningDay.index($0.key) : nil }.sorted()
+        guard let last = active.last else { return (0, 0) }
+        var longest = 1, run = 1
+        for (previous, next) in zip(active, active.dropFirst()) {
+            if next == previous + 1 { run += 1; longest = max(longest, run) } else { run = 1 }
+        }
+        let today = ListeningDay.index(ListeningDay.key(now)) ?? last
+        var current = 0
+        if last == today || last == today - 1 {
+            current = 1
+            var day = last
+            for past in active.dropLast().reversed() {
+                guard past == day - 1 else { break }
+                current += 1
+                day = past
+            }
+        }
+        return (current, longest)
+    }
 }
 
 struct Lyric: Identifiable {
