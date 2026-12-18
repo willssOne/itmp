@@ -16,6 +16,39 @@ enum SpecSource {
 }
 
 impl Player {
+    fn selected_download(&self, job: &Job) -> Option<usize> {
+        self.download_selection.iter().position(|j| j.source == job.source &&
+            j.title == job.title && j.artist == job.artist && j.album == job.album)
+    }
+
+    fn toggle_download(&mut self, job: Job, cx: &mut Context<Self>) {
+        if let Some(i) = self.selected_download(&job) {
+            self.download_selection.remove(i);
+        } else {
+            self.download_selection.push(job);
+        }
+        cx.notify();
+    }
+
+    fn selection_bar(&self, cx: &mut Context<Self>) -> Div {
+        let n = self.download_selection.len();
+        if n == 0 {
+            return div().text_size(px(12.)).text_color(text3()).child("Ctrl-click songs to select multiple downloads");
+        }
+        div().flex().gap(px(8.)).items_center()
+            .child(pill_button("save-selected", "download", format!("Download selected ({n})"), true)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    for job in std::mem::take(&mut this.download_selection) {
+                        this.eng.request_track(job);
+                    }
+                    cx.notify();
+                })))
+            .child(soft_button("clear-selected", Some("x"), "Clear").on_click(cx.listener(|this, _, _, cx| {
+                this.download_selection.clear();
+                cx.notify();
+            })))
+    }
+
     /// Wraps a page in the shared smooth scroller. The content measures its own height.
     pub(super) fn scroll_page(&mut self, id: &'static str, content: Div, cx: &mut Context<Self>) -> impl IntoElement {
         self.list.content = self.page_h.get() + 40.;
@@ -93,8 +126,10 @@ impl Player {
             .map(|s| if s == "ep" { "EP".into() } else { capitalize(&s) })
             .collect::<Vec<_>>()
             .join(" · ");
-        div()
-            .id(key)
+        let highlight = self.link_hover.as_ref() == Some(&group);
+        self.linked(div().id(key), group.clone(), cx)
+            .rounded(px(8.))
+            .when(highlight, |d| d.bg(hover()))
             .group(group.clone())
             .flex()
             .flex_col()
@@ -102,6 +137,9 @@ impl Player {
             .w(px(168.))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
+                if this.eng.view == View::Album {
+                    this.open_page(super::browse::Page::Engine, cx);
+                }
                 this.eng.open_album_by_id(id, &title);
                 cx.notify();
             }))
@@ -138,7 +176,7 @@ impl Player {
                                     .items_center()
                                     .justify_center()
                                     .shadow_md()
-                                    .child(icon("play").size(px(15.)).text_color(hsla(0., 0., 1., 1.))),
+                                    .child(icon("album").size(px(15.)).text_color(hsla(0., 0., 1., 1.))),
                             ),
                     ),
             )
@@ -146,12 +184,12 @@ impl Player {
                 div()
                     .flex()
                     .flex_col()
-                    .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(a.title.clone())))
+                    .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).when(highlight, |s| s.underline()).child(SharedString::from(a.title.clone())))
                     .child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(sub))),
             )
     }
 
-    fn album_grid(&self, prefix: &'static str, albums: &[AlbumSummary], cx: &mut Context<Self>) -> Div {
+    pub(super) fn album_grid(&self, prefix: &'static str, albums: &[AlbumSummary], cx: &mut Context<Self>) -> Div {
         if albums.is_empty() {
             return div().py(px(30.)).text_color(text3()).child("Nothing here");
         }
@@ -164,6 +202,12 @@ impl Player {
 
     /// One row of a remote (not yet downloaded) track list: artist top tracks / album tracks.
     fn spec_row(&self, src: SpecSource, ix: usize, tr: &SpotifyTrackSpec, show_art: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let performers = match src {
+            SpecSource::Album => self.eng.album_detail.as_ref()
+                .and_then(|a| a.credits.tracks.get(ix))
+                .map(|(_, names)| names).filter(|s| !s.is_empty()).unwrap_or(&tr.artist),
+            SpecSource::Artist => &tr.artist,
+        };
         let saved = self.eng.is_saved(&tr.title, &tr.artist, tr.duration_sec);
         let downloading = self
             .eng
@@ -224,19 +268,26 @@ impl Player {
             Some(p) => img(p).size(px(40.)).rounded(px(5.)).object_fit(ObjectFit::Cover).into_any_element(),
             None => art_placeholder(40., 5.).into_any_element(),
         });
+        let job = Job::from_spec(tr, None);
         div()
             .id(("spec", ix))
+            .when(self.selected_download(&job).is_some(), |d| d.bg(selected_bg()))
+            .on_mouse_down(gpui::MouseButton::Right, self.remote_click(Job::from_spec(tr, None), cx))
             .group(group)
             .flex()
             .items_center()
             .gap(px(12.))
-            .h(px(if show_art { 54. } else { 44. }))
+            .h(px(54.))
             .px(px(12.))
             .rounded(px(8.))
             .cursor_pointer()
             .when(ix % 2 == 1, |d| d.bg(hsla(0., 0., 1., 0.022)))
             .hover(|s| s.bg(hover()))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if ev.modifiers().control {
+                    this.toggle_download(job.clone(), cx);
+                    return;
+                }
                 match src {
                     SpecSource::Artist => this.eng.start_artist_download_track(ix, true),
                     SpecSource::Album => this.eng.start_album_download_track(ix, true),
@@ -252,9 +303,9 @@ impl Player {
                     .flex_1()
                     .min_w_0()
                     .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).text_color(if playing_now { accent_h() } else { text() }).child(SharedString::from(tr.title.clone())))
-                    .when(show_art, |d| d.child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(tr.artist.clone())))),
+                    .child(self.artist_links(format!("spec-artist-{ix}"), performers, 12., text2(), cx)),
             )
-            .when(show_art, |d| d.child(div().w(gpui::relative(0.28)).flex_none().truncate().text_size(px(12.5)).text_color(text2()).child(SharedString::from(tr.album.clone()))))
+            .when(show_art, |d| d.child(self.album_link(format!("spec-album-{ix}"), &tr.artist, &tr.album, 12.5, text2(), cx).w(gpui::relative(0.28)).flex_none()))
             .child(div().w(px(56.)).flex_none().flex().justify_center().child(status))
             .child(div().w(px(44.)).flex_none().flex().justify_end().text_size(px(12.)).text_color(text2()).child(if tr.duration_sec > 0 { fmt_time(tr.duration_sec as f64) } else { String::new() }))
     }
@@ -332,6 +383,8 @@ impl Player {
                 list = list.child(
                     div()
                         .id(("sr", ix))
+                        .when(self.selected_download(&Job::from_upload(r)).is_some(), |d| d.bg(selected_bg()))
+                        .on_mouse_down(gpui::MouseButton::Right, self.remote_click(Job::from_upload(r), cx))
                         .flex()
                         .items_center()
                         .gap(px(12.))
@@ -342,7 +395,13 @@ impl Player {
                         .when(ix % 2 == 1, |d| d.bg(hsla(0., 0., 1., 0.022)))
                         .when(self.row_picked && self.eng.search_state.selected() == Some(ix), |d| d.bg(selected_bg()))
                         .hover(|s| s.bg(hover()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            if ev.modifiers().control {
+                                if let Some(item) = this.eng.search_results.get(ix) {
+                                    this.toggle_download(Job::from_upload(item), cx);
+                                }
+                                return;
+                            }
                             this.row_picked = true;
                             this.eng.search_state.select(Some(ix));
                             if let Some(item) = this.eng.search_results.get(ix) {
@@ -363,9 +422,9 @@ impl Player {
                                 .flex_1()
                                 .min_w_0()
                                 .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(title)))
-                                .child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(artist))),
+                                .child(self.artist_links(format!("search-artist-{ix}"), &artist, 12., text2(), cx)),
                         )
-                        .child(div().w(gpui::relative(0.26)).flex_none().truncate().text_size(px(12.5)).text_color(text2()).child(SharedString::from(r.album.clone())))
+                        .child(self.album_link(format!("search-album-{ix}"), &artist, &r.album, 12.5, text2(), cx).w(gpui::relative(0.26)).flex_none())
                         .child(div().w(px(84.)).flex_none().truncate().text_size(px(11.)).text_color(text3()).child(SharedString::from(source.to_string())))
                         .child(div().w(px(70.)).flex_none().flex().justify_center().child(status))
                         .child(div().w(px(44.)).flex_none().flex().justify_end().text_size(px(12.)).text_color(text2()).child(SharedString::from(r.duration.clone()))),
@@ -374,7 +433,7 @@ impl Player {
             if n_songs == 0 && !busy {
                 list = list.child(div().px(px(12.)).py(px(24.)).text_color(text3()).child("No songs found"));
             }
-            page = page.child(list);
+            page = page.child(self.selection_bar(cx)).child(list);
         } else {
             let albums = self.eng.filtered_search_albums();
             page = page.child(self.album_grid("salb", &albums, cx));
@@ -388,10 +447,19 @@ impl Player {
     // ----- artist ---------------------------------------------------------------
 
     pub(super) fn render_artist(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(prof) = self.eng.artist_profile.clone() else {
+        let Some(mut prof) = self.eng.artist_profile.clone() else {
             let name = self.eng.artist_loading_name.clone().unwrap_or_default();
             return self.loading_page(format!("Loading {name}…")).into_any_element();
         };
+        // Old cached profiles may contain only the first page of releases.
+        self.load_catalog(&prof.name, cx);
+        if let Some(Some(records)) = self.catalogs.get(&prof.name) {
+            if !records.is_empty() && prof.albums.iter().map(|a| a.id).ne(records.iter().map(|a| a.id)) {
+                prof.albums.clone_from(records);
+                self.eng.prime_thumbs(crate::App::artist_thumb_jobs(&prof));
+                self.eng.artist_profile = Some(prof.clone());
+            }
+        }
         let liked = self.eng.is_artist_liked(&prof.name);
         let (secs, plays) = self.eng.stats.artist_totals(&prof.name, self.eng.active_session.as_ref());
         let avatar = self.eng.artist_avatar_path.clone();
@@ -486,6 +554,7 @@ impl Player {
             .pb(px(40.))
             .child(hero)
             .child(div().flex().items_center().gap(px(12.)).child(seg).when(loading_more, |d| d.child(self.dots(text2()))))
+            .when(tab == ArtistTab::TopTracks, |d| d.child(self.selection_bar(cx)))
             .child(body);
         self.scroll_page("artist", page, cx).into_any_element()
     }
@@ -494,6 +563,16 @@ impl Player {
 
     pub(super) fn render_album(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(det) = self.eng.album_detail.clone() else {
+            if self.eng.album_loading_name.is_none() {
+                if let Some((artist, title)) = &self.eng.album_fallback {
+                    let key = super::browse::album_key(artist, title);
+                    self.index.refresh(&self.eng);
+                    if self.index.album(&key).is_some() {
+                        return self.render_local_album(&key, cx);
+                    }
+                }
+                return self.loading_page("Album unavailable. Go back and try again.".to_string()).into_any_element();
+            }
             let name = self.eng.album_loading_name.clone().unwrap_or_default();
             return self.loading_page(format!("Loading {name}…")).into_any_element();
         };
@@ -532,16 +611,9 @@ impl Player {
                     .pb(px(6.))
                     .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(text3()).child(det.type_badge()))
                     .child(div().font_family(font_display()).text_size(px(34.)).line_height(px(40.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(det.title.clone())))
-                    .child(
-                        div()
-                            .id("al-artist")
-                            .text_size(px(18.))
-                            .text_color(accent_h())
-                            .cursor_pointer()
-                            .hover(|s| s.underline())
-                            .child(SharedString::from(det.artist.clone()))
-                            .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::OpenAlbumArtist, cx))),
-                    )
+                    .child(self.artist_links("al-artist", if det.credits.artists.is_empty() {
+                        &det.artist
+                    } else { &det.credits.artists }, 18., accent_h(), cx))
                     .child(div().text_size(px(12.5)).text_color(text2()).child(SharedString::from(meta.join("  ·  "))))
                     .child(
                         div()
@@ -579,7 +651,7 @@ impl Player {
         for (i, tr) in det.tracks.iter().enumerate() {
             list = list.child(self.spec_row(SpecSource::Album, i, tr, false, cx));
         }
-        let page = div().flex().flex_col().gap(px(26.)).px(px(32.)).pt(px(34.)).pb(px(40.)).child(hero).child(list);
+        let page = div().flex().flex_col().gap(px(26.)).px(px(32.)).pt(px(34.)).pb(px(40.)).child(hero).child(self.selection_bar(cx)).child(list);
         self.scroll_page("album", page, cx).into_any_element()
     }
 }

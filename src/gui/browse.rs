@@ -103,7 +103,7 @@ pub fn split_artists(s: &str) -> Vec<(String, bool)> {
     out
 }
 
-fn first_artist(s: &str) -> String {
+pub(super) fn first_artist(s: &str) -> String {
     split_artists(s).into_iter().find(|(_, l)| *l).map(|(t, _)| t.trim().to_string()).unwrap_or_default()
 }
 
@@ -274,6 +274,9 @@ impl Player {
     }
 
     pub(super) fn page_changed(&mut self) {
+        self.download_selection.clear();
+        self.link_hover = None;
+        self.hover_anim.clear();
         self.view_epoch += 1;
         self.view_epoch_at = Instant::now();
         self.row_picked = false;
@@ -329,21 +332,18 @@ impl Player {
         cx.notify();
     }
 
-    /// A library album page when we have songs from it, else the full album online.
+    /// Look up the full release even when just one song is saved.
     pub(super) fn goto_album(&mut self, artist: &str, album: &str, cx: &mut Context<Self>) {
         if album.trim().is_empty() {
             return;
         }
-        self.index.refresh(&self.eng);
-        let key = album_key(artist, album);
-        if self.index.album(&key).is_some() {
-            self.open_page(Page::Album(key), cx);
-        } else {
-            self.full_player = false;
+        self.full_player = false;
+        self.eng.open_album_by_name(artist, album);
+        if self.last_view == View::Album {
             self.page = Page::Engine;
-            self.eng.open_album_by_name(artist, album);
-            cx.notify();
+            self.page_changed();
         }
+        cx.notify();
     }
 
     /// Jumps to a song in Songs and highlights it.
@@ -361,6 +361,17 @@ impl Player {
 
     // ----- links -----------------------------------------------------------
 
+    // GPUI shapes text before applying paint-time hover styles. Rebuild the link
+    // with an explicit underline when the pointer enters or leaves.
+    pub(super) fn linked(&self, el: Stateful<Div>, key: SharedString, cx: &mut Context<Self>) -> Stateful<Div> {
+        el.when(self.link_hover.as_ref() == Some(&key), |d| d.underline().text_color(text()))
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                if *on { this.link_hover = Some(key.clone()); }
+                else if this.link_hover.as_ref() == Some(&key) { this.link_hover = None; }
+                cx.notify();
+            }))
+    }
+
     /// Artist names as separate underlined-on-hover links.
     pub(super) fn artist_links(&self, id: impl Into<SharedString>, artists: &str, size: f32, color: Hsla, cx: &mut Context<Self>) -> Div {
         let id: SharedString = id.into();
@@ -368,12 +379,12 @@ impl Player {
         for (k, (part, link)) in split_artists(artists).into_iter().enumerate() {
             if link {
                 let name = part.trim().to_string();
+                let key = SharedString::from(format!("{id}-a{k}"));
                 row = row.child(
-                    div()
-                        .id(SharedString::from(format!("{id}-a{k}")))
+                    self.linked(div().id(key.clone()), key, cx)
                         .flex_none()
                         .cursor_pointer()
-                        .hover(|s| s.underline().text_color(text()))
+                        .hover(|s| s.text_color(text()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
@@ -390,14 +401,14 @@ impl Player {
 
     pub(super) fn album_link(&self, id: impl Into<SharedString>, artist: &str, album: &str, size: f32, color: Hsla, cx: &mut Context<Self>) -> Stateful<Div> {
         let (a, al) = (artist.to_string(), album.to_string());
-        div()
-            .id(id.into())
+        let key = id.into();
+        self.linked(div().id(key.clone()), key, cx)
             .min_w_0()
             .truncate()
             .cursor_pointer()
             .text_size(px(size))
             .text_color(color)
-            .hover(|s| s.underline().text_color(text()))
+            .hover(|s| s.text_color(text()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
@@ -434,7 +445,7 @@ impl Player {
         let h = self.hover_t(&hkey);
         let group = SharedString::from(format!("alb{}{ix}", self.view_epoch));
         let src = PlayContextSource::Album { id: None, title: title.clone(), artist: artist.clone() };
-        let k2 = key.clone();
+        let (album_artist, album_title) = (artist.clone(), title.clone());
         let zoom = size * 0.045 * h;
         div()
             .id(SharedString::from(format!("albt-{key}")))
@@ -445,12 +456,13 @@ impl Player {
             .w(px(size))
             .relative()
             .top(px(-4. * h))
+            .rounded(px(9.)).bg(hsla(0., 0., 1., 0.12 * h))
             .cursor_pointer()
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                 this.set_hover(hkey.clone(), *on);
-                this.notify_pane(super::panes::PaneKind::Main, cx);
+                cx.notify();
             }))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_page(Page::Album(k2.clone()), cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.goto_album(&album_artist, &album_title, cx)))
             .child(
                 div()
                     .relative()
@@ -508,7 +520,7 @@ impl Player {
                 div()
                     .flex()
                     .flex_col()
-                    .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(title)))
+                    .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).when(h > 0.1, |s| s.underline()).child(SharedString::from(title)))
                     .child(self.artist_links(format!("albt-ar-{ix}"), &artist, 12., text2(), cx)),
             )
             .into_any_element()
@@ -534,10 +546,11 @@ impl Player {
             .w(px(size))
             .relative()
             .top(px(-4. * h))
+            .rounded(px(9.)).bg(hsla(0., 0., 1., 0.12 * h))
             .cursor_pointer()
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                 this.set_hover(hkey.clone(), *on);
-                this.notify_pane(super::panes::PaneKind::Main, cx);
+                cx.notify();
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.open_page(Page::Artist(n2.clone()), cx)))
             .child(
@@ -556,7 +569,7 @@ impl Player {
                         None => art_placeholder_icon(size, size / 2., "mic-artist").into_any_element(),
                     }),
             )
-            .child(div().max_w_full().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(name)))
+            .child(div().max_w_full().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).when(h > 0.1, |s| s.underline()).child(SharedString::from(name)))
             .child(div().text_size(px(11.5)).text_color(text3()).child(if n == 1 { "1 song".to_string() } else { format!("{n} songs") }))
             .into_any_element()
     }
@@ -826,10 +839,11 @@ impl Player {
                 .id(("mix", i))
                 .relative()
                 .top(px(-4. * h))
+            .rounded(px(9.)).bg(hsla(0., 0., 1., 0.12 * h))
                 .shadow(vec![gpui::BoxShadow { color: c.opacity(0.18 + 0.4 * h), offset: gpui::point(px(0.), px(6. + 6. * h)), blur_radius: px(18. + 18. * h), spread_radius: px(-4.) }])
                 .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                     this.set_hover(hk.clone(), *on);
-                    this.notify_pane(super::panes::PaneKind::Main, cx);
+                    cx.notify();
                 }))
                 .flex()
                 .flex_col()
@@ -1077,7 +1091,7 @@ impl Player {
         self.scroll_page("artists", page, cx).into_any_element()
     }
 
-    fn render_local_album(&mut self, key: &str, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_local_album(&mut self, key: &str, cx: &mut Context<Self>) -> AnyElement {
         let Some(al) = self.index.album(key) else {
             return self.missing_page("This album is no longer in your library.", cx);
         };
@@ -1160,7 +1174,27 @@ impl Player {
         self.scroll_page("lalbum", page, cx).into_any_element()
     }
 
+    pub(super) fn load_catalog(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.catalogs.contains_key(name) { return; }
+        self.catalogs.insert(name.to_owned(), None);
+        let artist = name.to_owned();
+        let query = artist.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = bg.spawn(async move { crate::artist::artist_releases(&query) }).await;
+            let _ = this.update(cx, |p, cx| {
+                let releases = result.or_else(|| p.eng.meta_cache.get_artist(&artist, None).map(|p| p.albums.clone())).unwrap_or_default();
+                let covers = releases.iter().filter(|a| a.record_type != "single")
+                    .filter_map(|a| a.cover_url.as_ref().map(|u| (format!("url:{u}"), u.clone()))).collect();
+                p.eng.prime_thumbs(covers);
+                p.catalogs.insert(artist, Some(releases));
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn render_local_artist(&mut self, name: &str, cx: &mut Context<Self>) -> AnyElement {
+        self.load_catalog(name, cx);
         let Some(ar) = self.index.artist(name) else {
             return self.missing_page("No songs by this artist in your library.", cx);
         };
@@ -1254,8 +1288,12 @@ impl Player {
             }
             page = page.child(list);
         }
-        if !albums.is_empty() {
-            page = page.child(Self::section("Albums"));
+        let releases = self.catalogs.get(&name).and_then(Option::as_ref);
+        let records: Vec<_> = releases.into_iter().flatten().filter(|a| a.record_type != "single").cloned().collect();
+        if !records.is_empty() {
+            page = page.child(Self::section("Albums & EPs")).child(self.album_grid("library-release", &records, cx));
+        } else if !albums.is_empty() {
+            page = page.child(Self::section(if releases.is_none() { "Loading albums…" } else { "Albums in your library" }));
             let mut g = self.grid();
             for i in albums {
                 g = g.child(self.album_tile(i, 160., cx));

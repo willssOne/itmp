@@ -27,6 +27,7 @@ pub struct Popover {
 pub enum PopKind {
     /// Speed, pitch, A-B loop, sleep timer, lyric timing...
     Playback,
+    Remote(Box<crate::Job>),
     /// Right-click on a playlist in the sidebar.
     Playlist(usize),
     /// Library sort order.
@@ -705,6 +706,53 @@ impl Player {
         .with_priority(2)
     }
 
+    pub(super) fn remote_click(&self, job: crate::Job, cx: &mut Context<Self>)
+        -> Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App)> {
+        Box::new(cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            if let Some(file) = this.eng.find_saved(&job) {
+                this.open_ctx_menu(file, ev.position, cx);
+            } else {
+                this.open_popover(PopKind::Remote(Box::new(job.clone())), ev.position, cx);
+            }
+        }))
+    }
+
+    fn remote_menu(&self, job: &crate::Job, cx: &mut Context<Self>) -> Div {
+        let mut menu = Self::menu_shell()
+            .child(div().px(px(10.)).truncate().text_size(px(13.)).child(SharedString::from(job.title.clone())))
+            .child(div().px(px(10.)).truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(job.artist.clone())))
+            .child(Self::menu_sep());
+        for (id, glyph, label) in [
+            ("play", "play", "Play"), ("next", "play-next", "Play Next"),
+            ("queue", "queue", "Add to Queue"), ("save", "download", "Download to Songs"),
+            ("playlist", "playlist", "Add to Playlist…"), ("love", "heart", "Love"),
+            ("artist", "mic-artist", "Go to Artist"), ("album", "album", "Go to Album"),
+            ("copy", "copy", "Copy Song & Artist"),
+        ] {
+            if (id == "album" && job.album.is_empty()) || (id == "artist" && job.artist.is_empty()) { continue; }
+            let job = job.clone();
+            menu = menu.child(Self::menu_item(id, glyph, label, false).on_click(cx.listener(move |this, _, _, cx| {
+                this.popover = None;
+                let mut job = job.clone();
+                match id {
+                    "artist" => this.goto_artist(&job.artist, cx),
+                    "album" => this.goto_album(&job.artist, &job.album, cx),
+                    "copy" => cx.write_to_clipboard(gpui::ClipboardItem::new_string(job.label())),
+                    _ => {
+                        job.play = id == "play";
+                        job.liked = id == "love";
+                        job.pick_playlist = id == "playlist";
+                        job.enqueue = match id { "next" => Some(true), "queue" => Some(false), _ => None };
+                        this.eng.request_track(job);
+                    }
+                }
+                cx.notify();
+            })));
+        }
+        menu
+    }
+
     fn render_ctx_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(menu) = self.ctx_menu.as_ref() else { return div().into_any_element() };
         let file = menu.file.clone();
@@ -794,7 +842,14 @@ impl Player {
             this.eng.set_notice(if now_hidden { "Won't play in shuffle or autoplay" } else { "Back in shuffle" }.to_string());
         }));
         m = m.child(item!("m-lyr", "refresh", "Refresh Lyrics", false, |this, f, cx| {
-            this.eng.refresh_lyrics_for(&f);
+            if this.eng.player.current_file.as_deref() == Some(&f) {
+                this.eng.resync_lyrics();
+            } else {
+                this.eng.manual_lyrics(&f, false);
+            }
+        }));
+        m = m.child(item!("m-import-lrc", "plus", "Import Lyrics…", false, |this, f, cx| {
+            this.eng.manual_lyrics(&f, true);
         }));
         m = m.child(Self::menu_sep());
         if let Some(pl) = in_playlist {
@@ -815,6 +870,7 @@ impl Player {
         let pos = pop.pos;
         let epoch = pop.epoch;
         let body: AnyElement = match pop.kind {
+            PopKind::Remote(ref job) => self.remote_menu(job, cx).into_any_element(),
             PopKind::Playback => self.playback_options(cx).into_any_element(),
             PopKind::Playlist(i) => self.playlist_menu(i, cx).into_any_element(),
             PopKind::Sort => self.sort_menu(cx).into_any_element(),
@@ -900,6 +956,10 @@ impl Player {
         Self::menu_shell()
             .child(div().px(px(10.)).pt(px(4.)).pb(px(6.)).truncate().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(name)))
             .child(Self::menu_sep())
+            .child(Self::menu_item("plm-saved", "playlist", "Show Saved Tracks", false).on_click(cx.listener(move |this, _, _, cx| {
+                this.popover = None;
+                this.go(View::Playlist(idx), cx);
+            })))
             .child(Self::menu_item("plm-play", "play", "Play", false).on_click(cx.listener(move |this, _, _, cx| {
                 this.popover = None;
                 this.go(View::Playlist(idx), cx);

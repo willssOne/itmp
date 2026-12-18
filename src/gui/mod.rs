@@ -217,6 +217,7 @@ pub struct Player {
     last_mode: u8,
     /// Row highlight only after the user picks a row (the engine always has one selected).
     row_picked: bool,
+    download_selection: Vec<crate::Job>,
     list: SmoothScroll,
     /// Measured height and width of free-form pages (artist, stats, settings, grids...) for `list`.
     page_h: Rc<Cell<f32>>,
@@ -268,6 +269,8 @@ pub struct Player {
     pending_seek: Option<(String, f64)>,
     session_saved: Instant,
     /// Animated hover state per element key: (hovered, since).
+    link_hover: Option<SharedString>,
+    catalogs: std::collections::HashMap<String, Option<Vec<crate::artist::AlbumSummary>>>,
     hover_anim: std::collections::HashMap<SharedString, (bool, Instant)>,
     /// Bumps on every track change (now-playing text / art transitions).
     track_epoch: usize,
@@ -419,6 +422,7 @@ impl Player {
             last_panel: Panel::Lyrics,
             last_mode: 0,
             row_picked: false,
+            download_selection: Vec::new(),
             list: SmoothScroll::new(),
             page_h: Rc::new(Cell::new(0.)),
             page_w: Rc::new(Cell::new(0.)),
@@ -453,6 +457,8 @@ impl Player {
             art_changed: (None, now),
             view_epoch_at: now,
             art_scale: 400.,
+            link_hover: None,
+            catalogs: Default::default(),
             hover_anim: Default::default(),
             track_epoch: 0,
             pending_seek: None,
@@ -530,7 +536,9 @@ impl Player {
     /// Runs an engine button action, closing transient menus first.
     fn act(&mut self, a: ButtonAction, cx: &mut Context<Self>) {
         self.ctx_menu = None;
-        self.popover = None;
+        if !matches!(self.popover.as_ref().map(|p| &p.kind), Some(overlays::PopKind::Playback)) {
+            self.popover = None;
+        }
         self.eng.trigger_button(a);
         cx.notify();
     }
@@ -541,6 +549,7 @@ impl Player {
             return;
         }
         self.eng.input_buf = q;
+        self.download_selection.clear();
         self.eng.start_search();
         self.row_picked = false;
         if matches!(self.eng.view, View::Search) {
@@ -997,6 +1006,13 @@ impl Player {
         e.search_results.len().hash(&mut h);
         e.artist_loading_name.hash(&mut h);
         e.album_loading_name.hash(&mut h);
+        if e.view == View::Album {
+            e.album_cover_path.hash(&mut h);
+            if let Some(a) = &e.album_detail {
+                a.credits.artists.hash(&mut h);
+                a.credits.tracks.iter().filter(|(_, s)| !s.is_empty()).count().hash(&mut h);
+            }
+        }
         e.status.hash(&mut h);
         e.cover_accent.is_some().hash(&mut h);
         match e.theme.accent {
@@ -1322,6 +1338,9 @@ impl Player {
     /// Reacts to engine-side changes of view, panel and prompt mode.
     fn sync_with_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.eng.view != self.last_view {
+            self.link_hover = None;
+            self.hover_anim.clear();
+            self.download_selection.clear();
             let prev = browse::NavState { page: self.page.clone(), view: self.last_view.clone() };
             if self.back.last() != Some(&prev) {
                 self.back.push(prev);

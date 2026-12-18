@@ -432,6 +432,7 @@ mod tests {
 
         let det = AlbumDetail {
             id: 4242,
+            credits: Default::default(),
             title: "2093".into(),
             artist: "Yeat".into(),
             record_type: "album".into(),

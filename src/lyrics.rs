@@ -963,9 +963,13 @@ pub fn load_lrc(dir: &Path, filename: &str, env: Option<&AudioEnvelope>) -> Vec<
     let Ok(raw) = fs::read_to_string(dir.join(format!("{stem}.lrc"))) else {
         return Vec::new();
     };
+    parse_lrc(dir, filename, env, &raw)
+}
+
+fn parse_lrc(dir: &Path, filename: &str, env: Option<&AudioEnvelope>, raw: &str) -> Vec<LrcLine> {
     // Keep empty-text timestamp markers (e.g. `[00:09.94] `) as end-boundaries for the previous line!
     let mut raw_events: Vec<(f64, String)> = Vec::new();
-    for line in raw.lines() {
+    for line in raw.trim_start_matches('\u{feff}').lines() {
         let s = line.trim();
         if !s.starts_with('[') {
             continue;
@@ -979,7 +983,7 @@ pub fn load_lrc(dir: &Path, filename: &str, env: Option<&AudioEnvelope>) -> Vec<
             let ts = &cursor[1..end_br];
             if let Some((mm, ss)) = ts.split_once(':') {
                 if let (Ok(m), Ok(sec)) = (mm.parse::<u64>(), ss.parse::<f64>()) {
-                    timestamps.push((m as f64) * 60.0 + sec);
+                    if sec.is_finite() && sec >= 0. { timestamps.push((m as f64) * 60.0 + sec); }
                 }
             }
             cursor = &cursor[end_br + 1..];
@@ -1621,4 +1625,30 @@ mod tests {
             lines[0].words[0].start
         );
     }
+}
+
+/// Validate before replacing the sidecar. A bad import must leave existing lyrics intact.
+pub fn install_lrc(dir: &Path, filename: &str, raw: &str) -> Result<(), String> {
+    if raw.len() > 1024 * 1024 || !parse_lrc(dir, filename, None, raw).iter().any(|l| !l.text.trim().is_empty()) {
+        return Err("Choose a timed .lrc file under 1 MB".into());
+    }
+    let path = dir.join(filename).with_extension("lrc");
+    let temp = path.with_extension("lrc.import");
+    fs::write(&temp, raw).and_then(|_| fs::rename(&temp, path)).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(crate::sync::words_path(dir, filename));
+    Ok(())
+}
+
+#[test]
+fn import_validates_before_replacing() {
+    let dir = std::env::temp_dir().join(format!("pear-lyrics-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let song = "a.b.opus";
+    install_lrc(&dir, song, "\u{feff}[00:01.00]First line\n[00:04.00]Second line").unwrap();
+    assert!(install_lrc(&dir, song, "No timestamps").is_err());
+    let lines = load_lrc(&dir, song, None);
+    assert_eq!(lines[0].text, "First line");
+    assert_eq!(lines.len(), 2);
+    fs::remove_file(dir.join("a.b.lrc")).unwrap();
+    fs::remove_dir(dir).unwrap();
 }

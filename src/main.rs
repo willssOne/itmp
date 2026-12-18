@@ -270,6 +270,7 @@ enum WorkerMsg {
     Repaired(usize),
     Synced(String, Result<(u64, u64), String>),
     LyricsFetched(String, bool),
+    ManualLyrics(String, Result<String, String>, bool),
     LyricsAligned(String, Vec<LrcLine>),
     SyncSetupDone(Result<(), String>),
     SurroundDone(String, Result<surround::EncodeInfo, String>),
@@ -285,6 +286,8 @@ enum WorkerMsg {
         Option<String>,
         Result<(ArtistProfile, Option<PathBuf>), String>,
     ),
+    AlbumCredits(u64, artist::AlbumCredits, bool),
+    AlbumCover(u64, PathBuf),
     AlbumLoaded(
         u64,
         Option<(String, String)>,
@@ -310,9 +313,20 @@ struct Job {
     playlist: Option<String>,
     liked: bool,
     play: bool,
+    keep: bool,
+    enqueue: Option<bool>,
+    pick_playlist: bool,
 }
 
 impl Job {
+    fn merge_actions(&mut self, other: &Self) {
+        self.keep |= other.keep;
+        self.liked |= other.liked;
+        self.pick_playlist |= other.pick_playlist;
+        self.enqueue = self.enqueue.or(other.enqueue);
+        if self.playlist.is_none() { self.playlist.clone_from(&other.playlist); }
+    }
+
     fn from_spec(tr: &SpotifyTrackSpec, cover: Option<&str>) -> Self {
         Job {
             source: "audiosearch:".into(),
@@ -358,6 +372,7 @@ impl Job {
             self.cover.as_deref(),
             self.duration_sec,
             self.playlist.as_deref(),
+            self.keep,
             max_bytes,
         )
     }
@@ -609,6 +624,7 @@ struct App {
     // Album / EP / Single Page
     album_detail: Option<AlbumDetail>,
     album_loading_name: Option<String>,
+    album_fallback: Option<(String, String)>,
     album_cover_path: Option<PathBuf>,
     album_track_state: ListState,
     album_return_view: View,
@@ -792,6 +808,7 @@ impl App {
             artist_req_id: 0,
             album_detail: None,
             album_loading_name: None,
+            album_fallback: None,
             album_cover_path: None,
             album_track_state: ListState::default(),
             album_return_view: View::AllTracks,
@@ -894,19 +911,25 @@ impl App {
 
     /// Plays a song if we have it, otherwise queues its download.
     fn request_track(&mut self, mut job: Job) {
+        job.keep |= !job.play;
         if let Some(file) = self.find_saved(&job) {
-            if job.playlist.is_some() || job.liked {
+            if job.playlist.is_some() || job.liked || job.keep {
                 self.edit(|lib| {
                     if let Some(name) = &job.playlist {
                         add_track_to_playlist(lib, name, &file);
                     }
                     if let Some(e) = lib.entries.get_mut(&file) {
                         e.liked |= job.liked;
+                        e.downloaded |= job.keep;
                     }
                 });
                 self.rebuild_track_list();
             }
-            if job.play {
+            if job.pick_playlist {
+                self.input_mode = InputMode::AddToPlaylist(file);
+            } else if let Some(next) = job.enqueue {
+                self.enqueue(&file, next);
+            } else if job.play {
                 self.play_filename(&file, true);
             } else {
                 self.set_notice(format!("'{}' is already downloaded", job.title));
@@ -918,8 +941,9 @@ impl App {
         if job.play {
             self.play_when_ready = Some(job.id);
         }
-        if let Some(active) = self.active_job.as_ref() {
+        if let Some(active) = self.active_job.as_mut() {
             if active.source == job.source && active.label() == job.label() {
+                active.merge_actions(&job);
                 if job.play {
                     self.play_when_ready = Some(active.id);
                 }
@@ -928,8 +952,7 @@ impl App {
         }
         let same = |j: &Job| j.source == job.source && j.label() == job.label();
         if let Some(old) = self.jobs.iter().position(same).and_then(|i| self.jobs.remove(i)) {
-            job.playlist = job.playlist.or(old.playlist);
-            job.liked |= old.liked;
+            job.merge_actions(&old);
         }
         let waiting = self.active_job.is_some();
         let label = job.label();
@@ -998,6 +1021,31 @@ impl App {
     }
 
     /// Throws away this song's lyrics and timing and fetches them again.
+    fn manual_lyrics(&mut self, file: &str, import: bool) {
+        let Some(e) = self.lib.entries.get(file).cloned() else { return };
+        let tx = self.tx.clone();
+        if !import { self.set_notice("Searching more lyric matches…"); }
+        thread::spawn(move || {
+            let result = if import {
+                let picker = std::process::Command::new("zenity")
+                    .args(["--file-selection", "--title=Import synced lyrics", "--file-filter=Lyrics | *.lrc *.LRC"])
+                    .output();
+                match picker {
+                    Ok(out) if out.status.success() => {
+                        let path = String::from_utf8_lossy(&out.stdout);
+                        fs::read_to_string(path.trim_end()).map_err(|err| err.to_string())
+                    }
+                    Ok(_) => return,
+                    Err(err) => Err(format!("Could not open Zenity: {err}")),
+                }
+            } else {
+                downloader::wider_lyrics(&e.title, &e.artist, &e.album, e.duration_sec)
+                    .ok_or_else(|| "No further synced matches. Try importing an LRC file.".to_string())
+            };
+            let _ = tx.send(WorkerMsg::ManualLyrics(e.filename, result, import));
+        });
+    }
+
     fn resync_lyrics(&mut self) {
         let Some(e) = self.current_track_entry().cloned() else {
             return;
@@ -2080,7 +2128,7 @@ impl App {
         self.view = View::Artist;
         self.focus = Focus::Main;
         self.input_mode = InputMode::Normal;
-        self.artist_tab = ArtistTab::TopTracks;
+        self.artist_tab = ArtistTab::All;
 
         if !force_refresh {
             if let Some(cached) = self.meta_cache.get_artist(&lookup, saved_id.as_deref()).cloned() {
@@ -2364,17 +2412,22 @@ impl App {
                 let key = format!("album-{}", det.id);
                 let tx = self.tx.clone();
                 let req_id = self.album_req_id;
-                let det_clone = det.clone();
+
                 thread::spawn(move || {
                     if let Some(path) = fetch_remote_image_to_temp(&url, &key) {
-                        let _ = tx.send(WorkerMsg::AlbumLoaded(
-                            req_id,
-                            None,
-                            Ok((det_clone, Some(path))),
-                        ));
+                        let _ = tx.send(WorkerMsg::AlbumCover(req_id, path));
                     }
                 });
             }
+        }
+        if det.needs_credits() {
+            let mut album = det.clone();
+            let tx = self.tx.clone();
+            let req = self.album_req_id;
+            thread::spawn(move || {
+                album.load_credits(|a| tx.send(WorkerMsg::AlbumCredits(req, a.credits.clone(), false)).is_ok());
+                let _ = tx.send(WorkerMsg::AlbumCredits(req, album.credits, true));
+            });
         }
         self.album_detail = Some(det);
         self.prime_thumbs(thumb_jobs);
@@ -3507,18 +3560,25 @@ impl App {
                 }
                 WorkerMsg::SearchAlbumsDone(_, _, Err(_)) => {}
                 WorkerMsg::DownloadDone(job, res) => {
-                    self.active_job = None;
+                    let active = self.active_job.take().unwrap_or_else(|| (*job).clone());
                     match res {
                         Ok((fname, info)) => {
-                            if job.liked {
+                            if active.liked || active.keep != job.keep || active.playlist != job.playlist {
                                 self.edit(|lib| {
+                                    if let Some(name) = &active.playlist { add_track_to_playlist(lib, name, &fname); }
                                     if let Some(e) = lib.entries.get_mut(&fname) {
-                                        e.liked = true;
+                                        e.downloaded |= active.keep;
+                                        e.liked |= active.liked;
                                     }
                                 });
                             }
                             self.reload_library();
                             self.set_notice(info);
+                            if let Some(next) = active.enqueue { self.enqueue(&fname, next); }
+                            if active.pick_playlist {
+                                self.playlist_pick_state.select(Some(0));
+                                self.input_mode = InputMode::AddToPlaylist(fname.clone());
+                            }
                             if self.play_when_ready == Some(job.id) {
                                 self.play_filename(&fname, true);
                             } else if sync::available() && sync::needs_alignment(&self.dir, &fname) {
@@ -3557,6 +3617,20 @@ impl App {
                             }
                             Err(e) => self.set_notice(format!("Lyric sync failed: {e}")),
                         }
+                    }
+                }
+                WorkerMsg::ManualLyrics(file, result, import) => {
+                    if !self.lib.entries.contains_key(&file) { continue; }
+                    if !import && !load_lrc(&self.dir, &file, None).is_empty() { continue; }
+                    match result.and_then(|raw| lyrics::install_lrc(&self.dir, &file, &raw)) {
+                        Ok(()) => {
+                            if self.player.current_file.as_deref() == Some(&file) {
+                                self.lrc_file = None;
+                                self.refresh_lyrics_for(&file);
+                            }
+                            self.set_notice("Synced lyrics saved");
+                        }
+                        Err(err) => self.set_notice(err),
                     }
                 }
                 WorkerMsg::LyricsFetched(file, found) => {
@@ -3739,6 +3813,16 @@ impl App {
                     self.artist_loading_name = None;
                     self.set_notice(format!("Artist lookup failed: {e}"));
                 }
+                WorkerMsg::AlbumCover(req, path) => {
+                    if req == self.album_req_id { self.album_cover_path = Some(path); }
+                }
+                WorkerMsg::AlbumCredits(req, credits, done) => {
+                    if req != self.album_req_id { continue; }
+                    if let Some(album) = &mut self.album_detail {
+                        album.credits = credits;
+                        if done { self.meta_cache.put_album(&self.dir, None, album.clone()); }
+                    }
+                }
                 WorkerMsg::AlbumLoaded(req_id, alias, Ok((det, cover_path))) => {
                     let alias_ref = alias.as_ref().map(|(ar, al)| (ar.as_str(), al.as_str()));
                     self.meta_cache.put_album(&self.dir, alias_ref, det.clone());
@@ -3748,12 +3832,13 @@ impl App {
                     self.busy = false;
                     self.show_album_detail(det, cover_path);
                 }
-                WorkerMsg::AlbumLoaded(req_id, _, Err(e)) => {
+                WorkerMsg::AlbumLoaded(req_id, alias, Err(e)) => {
                     if req_id != self.album_req_id {
                         continue;
                     }
                     self.busy = false;
                     self.album_loading_name = None;
+                    self.album_fallback = alias;
                     self.set_notice(format!("Album lookup failed: {e}"));
                 }
                 WorkerMsg::GeniusLoaded(song_key, lyric_line, Ok(song)) => {
@@ -4262,10 +4347,9 @@ impl App {
                 if let Some(name) = &playlist {
                     add_track_to_playlist(lib, name, file);
                 }
-                if liked {
-                    if let Some(e) = lib.entries.get_mut(file) {
-                        e.liked = true;
-                    }
+                if let Some(e) = lib.entries.get_mut(file) {
+                    e.downloaded = true;
+                    e.liked |= liked;
                 }
             }
         });
@@ -6710,6 +6794,7 @@ fn main() {
                             None,
                             tr.duration_sec,
                             Some(&bundle.collection_name),
+                            true,
                             max_bytes,
                         ) {
                             Ok((_, msg)) => println!("{msg}"),
@@ -6756,6 +6841,7 @@ fn main() {
                                 tr.cover_url.as_deref().or(bundle.cover_url.as_deref()),
                                 tr.duration_sec,
                                 pl,
+                                true,
                                 max_bytes,
                             ) {
                                 Ok((_, msg)) => println!("{msg}"),
@@ -6786,6 +6872,7 @@ fn main() {
                                 cover,
                                 item.seconds(),
                                 None,
+                                true,
                                 max_bytes,
                             ) {
                                 Ok((_, m)) => println!("{m}"),
@@ -6826,6 +6913,7 @@ fn main() {
                         cover,
                         first.seconds(),
                         None,
+                        true,
                         max_bytes,
                     ) {
                         Ok((_, m)) => println!("{m}"),

@@ -1169,7 +1169,9 @@ pub fn fetch_synced_lrc_with_album(dir: &Path, stem: &str, title: &str, artist: 
         } else {
             lrc
         };
-        fs::write(&lrc_path, lrc).is_ok()
+        // An import may have completed while automatic lookup was in flight.
+        use std::io::Write;
+        fs::File::create_new(&lrc_path).and_then(|mut f| f.write_all(lrc.as_bytes())).is_ok()
     };
 
     // 1. Exact signature lookup (track + artist + album + duration).
@@ -1368,6 +1370,7 @@ pub fn download_and_cache_track(
     cover_url: Option<&str>,
     duration_sec: u64,
     playlist_name: Option<&str>,
+    keep: bool,
     max_bytes: u64,
 ) -> Result<(String, String), String> {
     let video_id = yt_url_or_search
@@ -1376,8 +1379,11 @@ pub fn download_and_cache_track(
         .filter(|s| !s.is_empty());
     let lib = load_and_sync_library(dir);
     if let Some(have) = find_cached_track(&lib, title, artist, duration_sec, video_id.as_deref()) {
-        if let Some(pl) = playlist_name {
-            edit_library(dir, |lib| add_track_to_playlist(lib, pl, &have));
+        if keep || playlist_name.is_some() {
+            edit_library(dir, |lib| {
+                if let Some(e) = lib.entries.get_mut(&have) { e.downloaded |= keep; }
+                if let Some(pl) = playlist_name { add_track_to_playlist(lib, pl, &have); }
+            });
         }
         return Ok((have, format!("'{title}' is already downloaded")));
     }
@@ -1488,6 +1494,7 @@ pub fn download_and_cache_track(
             if yt_dur > 0 {
                 e.duration_sec = yt_dur;
             }
+            e.downloaded |= keep;
             e.source_id = source_id;
             e.last_used = now_ts();
         }
@@ -2031,4 +2038,29 @@ mod tests {
         assert_eq!(parse_play_count("898K plays"), 898_000);
         assert_eq!(parse_play_count("674 plays"), 674);
     }
+}
+
+/// Manual fallback: search without artist filters, including alternate album metadata.
+/// Keep the normal artist/title checks even when the catalog credits differ.
+pub fn wider_lyrics(title: &str, artist: &str, album: &str, duration: u64) -> Option<String> {
+    let bare = bare_title(title);
+    let mut queries = vec![bare.clone(), names::fold_str(&bare), format!("{bare} {album}"), title.to_string()];
+    queries.sort();
+    queries.dedup();
+    let mut best = None;
+    for q in queries.iter().filter(|s| !s.trim().is_empty()) {
+        let Some(results) = lrclib("search", &[("q", q)]) else { continue };
+        for item in results.as_array().into_iter().flatten() {
+            if let Some(hit) = lyrics_if_match(item, title, artist, duration) {
+                if best.as_ref().is_none_or(|b: &(u64, u64, String)| hit.0 < b.0) {
+                    best = Some(hit);
+                }
+            }
+        }
+    }
+    best.map(|(_, len, raw)| {
+        if is_speed_edit(title) && duration > 0 && len > 0 && len.abs_diff(duration) > 3 {
+            rescale_lrc(&raw, duration as f64 / len as f64)
+        } else { raw }
+    })
 }

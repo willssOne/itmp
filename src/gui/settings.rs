@@ -42,7 +42,7 @@ impl Player {
     }
 
     fn settings_general(&mut self, cx: &mut Context<Self>) -> Div {
-        let used = crate::cache::total_cache_bytes(&self.eng.lib);
+        let used = crate::cache::playback_cache_bytes(&self.eng.lib);
         let max = self.eng.max_bytes.max(1);
         let ratio = (used as f64 / max as f64).clamp(0., 1.) as f32;
         let liked = self.eng.lib.entries.values().filter(|e| e.liked).count();
@@ -63,7 +63,7 @@ impl Player {
                             .flex()
                             .justify_between()
                             .child(div().text_size(px(13.)).child(SharedString::from(format!(
-                                "{} of {}",
+                                "Playback cache · {} of {}",
                                 crate::cache::fmt_mb(used),
                                 crate::cache::fmt_mb(self.eng.max_bytes)
                             ))))
@@ -76,7 +76,7 @@ impl Player {
                             .bg(hsla(0., 0., 1., 0.08))
                             .child(div().h_full().w(gpui::relative(ratio.max(0.01))).rounded_full().bg(if ratio > 0.92 { danger() } else { accent_h() })),
                     )
-                    .child(div().text_size(px(11.)).text_color(text3()).child(SharedString::from("Loved songs are never removed when the cache is pruned."))),
+                    .child(div().text_size(px(11.)).text_color(text3()).child(SharedString::from("Downloads and loved songs are stored separately from this limit."))),
             )
             .child(
                 group_row("Cache limit", Some("Oldest songs are pruned past this size".into()))

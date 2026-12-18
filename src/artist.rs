@@ -37,9 +37,83 @@ pub struct AlbumDetail {
     pub release_date: String,
     pub cover_url: Option<String>,
     pub tracks: Vec<SpotifyTrackSpec>,
+    #[serde(default)]
+    pub credits: AlbumCredits,
+}
+
+/// Display credits are separate from the primary artist used for matching audio.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AlbumCredits {
+    pub artists: String,
+    pub tracks: Vec<(u64, String)>,
+}
+
+fn performer_names(record: &Value) -> String {
+    let mut main = Vec::new();
+    let mut guests = Vec::new();
+    for c in record["contributors"].as_array().into_iter().flatten() {
+        let Some(name) = c["name"].as_str().map(str::trim).filter(|n| !n.is_empty()) else { continue };
+        match c["role"].as_str() {
+            Some("Main") if !main.contains(&name) => main.push(name),
+            Some("Featured") if !guests.contains(&name) => guests.push(name),
+            _ => {}
+        }
+    }
+    if main.is_empty() {
+        if let Some(name) = record.pointer("/artist/name").and_then(Value::as_str) {
+            main.push(name);
+        }
+    }
+    guests.retain(|name| !main.contains(name));
+    let mut names = main.join(", ");
+    if !guests.is_empty() {
+        names.push_str(" feat. ");
+        names.push_str(&guests.join(", "));
+    }
+    names
+}
+
+#[test]
+fn performer_roles_are_distinct() {
+    let track = serde_json::json!({"contributors":[
+        {"name":"A","role":"Main"}, {"name":"B","role":"Main"},
+        {"name":"C","role":"Featured"}, {"name":"A","role":"Featured"},
+        {"name":"D","role":"Producer"}, {"name":"E","role":"Featured"}
+    ]});
+    assert_eq!(performer_names(&track), "A, B feat. C, E");
+    assert_eq!(performer_names(&serde_json::json!({"artist":{"name":"Solo"}})), "Solo");
 }
 
 impl AlbumDetail {
+    pub fn needs_credits(&self) -> bool {
+        self.credits.tracks.len() != self.tracks.len()
+            || self.credits.tracks.iter().any(|(id, names)| *id != 0 && names.is_empty())
+    }
+
+    pub fn load_credits(&mut self, mut publish: impl FnMut(&Self) -> bool) {
+        // Old cached albums have no track IDs. Refresh once, keeping the offline copy on failure.
+        if self.credits.tracks.len() != self.tracks.len() {
+            let Ok(fresh) = fetch_album_detail(self.id) else { return };
+            if fresh.tracks.iter().map(|t| &t.title).ne(self.tracks.iter().map(|t| &t.title)) { return; }
+            self.credits = fresh.credits;
+        }
+        let missing: Vec<_> = self.credits.tracks.iter().enumerate()
+            .filter_map(|(i, (id, names))| (*id != 0 && names.is_empty()).then_some((i, *id))).collect();
+        for batch in missing.chunks(3) {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = batch.iter().map(|&(i, id)| (i, scope.spawn(move || {
+                    let raw = curl_get_text(&format!("https://api.deezer.com/track/{id}"), 6)?;
+                    let record: Value = serde_json::from_str(&raw).ok()?;
+                    Some(performer_names(&record))
+                }))).collect();
+                for (i, job) in jobs {
+                    if let Ok(Some(names)) = job.join() { self.credits.tracks[i].1 = names; }
+                }
+            });
+            if !publish(self) { break; }
+        }
+    }
+
     pub fn type_badge(&self) -> &'static str {
         match self.record_type.as_str() {
             "ep" => "EP",
@@ -282,7 +356,7 @@ fn parse_deezer_album_summary(a: &Value, fallback_artist: &str) -> Option<AlbumS
     })
 }
 
-fn fetch_deezer_artist(artist_name: &str) -> Option<DeezerArtistData> {
+fn artist_record(artist_name: &str) -> Option<Value> {
     let q = url_encode_query(artist_name);
     let raw = curl_get_text(&format!("https://api.deezer.com/search/artist?q={q}&limit=5"), 6)?;
     let val: Value = serde_json::from_str(&raw).ok()?;
@@ -299,6 +373,57 @@ fn fetch_deezer_artist(artist_name: &str) -> Option<DeezerArtistData> {
         })
         .or_else(|| arr.first())?;
 
+    Some(picked.clone())
+}
+
+pub fn artist_releases(name: &str) -> Option<Vec<AlbumSummary>> {
+    let record = artist_record(name)?;
+    if !crate::names::same_artist(record["name"].as_str()?, name) { return None; }
+    releases_by_id(record["id"].as_u64()?, name)
+}
+
+fn releases_by_id(id: u64, name: &str) -> Option<Vec<AlbumSummary>> {
+    collect_releases(name, |index| {
+        let url = format!("https://api.deezer.com/artist/{id}/albums?index={index}&limit=100");
+        serde_json::from_str(&curl_get_text(&url, 9)?).ok()
+    })
+}
+
+fn collect_releases(name: &str, mut fetch: impl FnMut(usize) -> Option<Value>) -> Option<Vec<AlbumSummary>> {
+    let mut seen = HashSet::new();
+    let mut dated = Vec::new();
+    let mut index = 0;
+    loop {
+        let page = fetch(index)?;
+        let rows = page["data"].as_array()?;
+        let before = seen.len();
+        for row in rows {
+            if let Some(album) = parse_deezer_album_summary(row, name) {
+                if seen.insert(album.id) {
+                    dated.push((row["release_date"].as_str().unwrap_or_default().to_owned(), album));
+                }
+            }
+        }
+        index += rows.len();
+        if !page["next"].is_string() && index >= page["total"].as_u64().unwrap_or(0) as usize { break; }
+        if seen.len() == before { return None; }
+    }
+    dated.sort_by(|a, b| b.0.cmp(&a.0));
+    Some(dated.into_iter().map(|(_, album)| album).collect())
+}
+
+#[test]
+fn discography_pages_preserve_distinct_editions() {
+    let albums = collect_releases("Test", |offset| Some(match offset {
+        0 => serde_json::json!({"next":"more","data":[{"id":1,"title":"One"}]}),
+        1 => serde_json::json!({"data":[{"id":1,"title":"One"},{"id":2,"title":"One"}]}),
+        _ => panic!("unexpected page")
+    })).unwrap();
+    assert_eq!(albums.len(), 2);
+}
+
+fn fetch_deezer_artist(artist_name: &str) -> Option<DeezerArtistData> {
+    let picked = artist_record(artist_name)?;
     let id = picked.get("id")?.as_u64()?;
     let name = picked
         .get("name")
@@ -349,31 +474,7 @@ fn fetch_deezer_artist(artist_name: &str) -> Option<DeezerArtistData> {
         }
     }
 
-    let mut albums = Vec::new();
-    if let Some(alb_raw) = curl_get_text(&format!("https://api.deezer.com/artist/{id}/albums?limit=50"), 7) {
-        if let Ok(alb_val) = serde_json::from_str::<Value>(&alb_raw) {
-            if let Some(items) = alb_val.get("data").and_then(|v| v.as_array()) {
-                let mut seen = HashSet::new();
-                let mut dated: Vec<(String, AlbumSummary)> = Vec::new();
-                for a in items {
-                    if let Some(sum) = parse_deezer_album_summary(a, &name) {
-                        let key = format!("{}|{}", norm_key(&sum.title), sum.record_type);
-                        if seen.insert(key) {
-                            let rd = a
-                                .get("release_date")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            dated.push((rd, sum));
-                        }
-                    }
-                }
-                // Sort newest releases first (just like Spotify)
-                dated.sort_by(|a, b| b.0.cmp(&a.0));
-                albums = dated.into_iter().map(|(_, s)| s).collect();
-            }
-        }
-    }
+    let albums = releases_by_id(id, &name).unwrap_or_default();
 
     Some(DeezerArtistData {
         name,
@@ -438,11 +539,16 @@ pub fn fetch_album_detail(album_id: u64) -> Result<AlbumDetail, String> {
         .map(|s| s.to_string());
 
     let mut tracks = Vec::new();
-    if let Some(arr) = val.pointer("/tracks/data").and_then(|v| v.as_array()) {
+    let mut credits = AlbumCredits { artists: performer_names(&val), tracks: Vec::new() };
+    // The embedded track list can be just the first page of a long release.
+    let mut page = val["tracks"].clone();
+    let expected = val["nb_tracks"].as_u64().unwrap_or(0) as usize;
+    loop {
+        let arr = page["data"].as_array().ok_or("Missing album tracks")?;
+        if arr.is_empty() { return Err("Album track list incomplete".into()); }
         for t in arr {
-            let Some(t_title) = t.get("title").and_then(|v| v.as_str()) else {
-                continue;
-            };
+            credits.tracks.push((t["id"].as_u64().unwrap_or_default(), String::new()));
+            let t_title = t.get("title").and_then(|v| v.as_str()).ok_or("Missing track title")?;
             let t_artist = t
                 .pointer("/artist/name")
                 .and_then(|v| v.as_str())
@@ -457,6 +563,11 @@ pub fn fetch_album_detail(album_id: u64) -> Result<AlbumDetail, String> {
                 cover_url: cover_url.clone(),
             });
         }
+        if tracks.len() >= expected && !page["next"].is_string() { break; }
+        if tracks.len() >= 5000 { return Err("Album track limit exceeded".into()); }
+        let url = format!("https://api.deezer.com/album/{album_id}/tracks?index={}&limit=100", tracks.len());
+        let raw = curl_get_text(&url, 8).ok_or("Could not load remaining album tracks")?;
+        page = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     }
 
     Ok(AlbumDetail {
@@ -467,6 +578,7 @@ pub fn fetch_album_detail(album_id: u64) -> Result<AlbumDetail, String> {
         release_date,
         cover_url,
         tracks,
+        credits,
     })
 }
 

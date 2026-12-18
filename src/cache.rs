@@ -25,6 +25,9 @@ pub struct TrackEntry {
     pub last_used: u64,
     #[serde(default, alias = "pinned")]
     pub liked: bool,
+    /// Explicit downloads survive automatic cleanup of playback cache.
+    #[serde(default)]
+    pub downloaded: bool,
     #[serde(default)]
     pub lrc_offset_ms: i32,
     /// Number of times this track has been played.
@@ -285,6 +288,17 @@ fn read_index_only(dir: &Path) -> Library {
 fn read_and_sync(dir: &Path) -> (Library, bool) {
     let mut lib = read_index_only(dir);
     let mut dirty = false;
+    // Keep previously imported albums even when an older index lacks the download flag.
+    for pl in &lib.playlists {
+        for file in &pl.tracks {
+            if let Some(e) = lib.entries.get_mut(file) {
+                if !e.downloaded && !e.album.is_empty() && e.album == pl.name {
+                    e.downloaded = true;
+                    dirty = true;
+                }
+            }
+        }
+    }
 
     // Single directory pass: collect all filenames once so cover lookups do 0 extra stat() calls.
     let mut all_files: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -347,6 +361,7 @@ fn read_and_sync(dir: &Path) -> (Library, bool) {
                     size_bytes: size,
                     last_used: mtime,
                     liked: false,
+                    downloaded: false,
                     lrc_offset_ms: 0,
                     play_count: 0,
                     source_id: None,
@@ -437,15 +452,20 @@ pub fn remove_track_files(dir: &Path, filename: &str) {
     }
 }
 
+/// Saved music is separate from the temporary playback budget.
+pub fn playback_cache_bytes(lib: &Library) -> u64 {
+    lib.entries.values().filter(|e| !e.downloaded && !e.liked).map(|e| e.size_bytes).sum()
+}
+
 pub fn prune_lru(dir: &Path, lib: &mut Library, max_bytes: u64) -> (usize, u64) {
-    let mut total = total_cache_bytes(lib);
+    let mut total = playback_cache_bytes(lib);
     if total <= max_bytes {
         return (0, 0);
     }
     let mut candidates: Vec<(u64, String, u64)> = lib
         .entries
         .values()
-        .filter(|e| !e.liked)
+        .filter(|e| !e.liked && !e.downloaded)
         .map(|e| (e.last_used, e.filename.clone(), e.size_bytes))
         .collect();
     candidates.sort_by_key(|c| c.0);
@@ -532,4 +552,22 @@ pub fn fmt_mb(bytes: u64) -> String {
 pub fn fmt_time(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[test]
+fn prune_preserves_downloads_and_removes_playback_cache() {
+    let dir = std::env::temp_dir().join(format!("pear-prune-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut lib = Library::default();
+    for file in ["saved.opus", "played.opus"] {
+        let mut entry: TrackEntry = serde_json::from_value(serde_json::json!({
+            "filename": file, "title": file, "size_bytes": 100, "last_used": 0
+        })).unwrap();
+        entry.downloaded = file == "saved.opus";
+        lib.entries.insert(file.into(), entry);
+    }
+    assert_eq!(playback_cache_bytes(&lib), 100);
+    assert_eq!(prune_lru(&dir, &mut lib, 50), (1, 100));
+    assert!(lib.entries.contains_key("saved.opus"));
+    fs::remove_dir(dir).unwrap();
 }
