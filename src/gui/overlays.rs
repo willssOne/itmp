@@ -862,6 +862,7 @@ impl Player {
                     this.set_panel(Panel::Lyrics, cx);
                 }
                 window.focus(&this.lyrics_q.focus_handle(cx));
+                this.notify_pane(super::panes::PaneKind::Panel, cx);
             } else {
                 this.eng.set_notice("Play the song first to search its lyrics");
             }

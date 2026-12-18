@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use gpui::Focusable as _;
 use gpui::{
     canvas, div, hsla, prelude::*, px, Animation, AnimationExt as _, AnyElement, Context,
     FontStyle, HighlightStyle, Hsla, ScrollDelta, ScrollWheelEvent, SharedString, StyledText,
@@ -1054,6 +1055,17 @@ impl Player {
                             .flex()
                             .items_center()
                             .gap(px(2.))
+                            .when(has_lyrics, |d| {
+                                // Wrong song matched (e.g. two songs with the same title): search and pick other lyrics.
+                                d.child(
+                                    icon_button("lyrics-wrong", "search", 14., white(0.7)).on_click(cx.listener(|this, _, window, cx| {
+                                        this.lyrics_search_open = true;
+                                        window.focus(&this.lyrics_q.focus_handle(cx));
+                                        this.notify_pane(super::panes::PaneKind::Panel, cx);
+                                        this.notify_root(cx);
+                                    })),
+                                )
+                            })
                             .when(has_lyrics, |d| {
                                 d.child(
                                     icon_button("lyrics-explain", "help", 14., white(0.7)).on_click(cx.listener(|this, _, _, cx| {
