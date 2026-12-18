@@ -20,9 +20,9 @@
         {
           "version": "2.4",
           "buildVersion": "8",
-          "date": "2026-12-18T00:00:00Z",
+          "date": "2026-12-18T15:28:11Z",
           "downloadURL": "https://github.com/willssOne/itmp/releases/download/ios-v2.4/PearMusic.ipa",
-          "size": 0,
+          "size": 1911552,
           "minOSVersion": "17.0",
           "localizedDescription": "Pear Music 2.4 (build 8) for iPhone."
         }
@@ -30,8 +30,7 @@
       "appPermissions": {
         "entitlements": [],
         "privacy": {
-          "NSCameraUsageDescription": "Scan your Pear Music PC pairing code.",
-          "NSLocalNetworkUsageDescription": "Control your paired PC and play its current song on this iPhone."
+          "NSLocalNetworkUsageDescription": "Find, control and copy songs from Pear Music on your PC."
         }
       }
     }
