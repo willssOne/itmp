@@ -20,29 +20,39 @@ const ANCHOR: f32 = 0.34;
 
 pub struct LyricsAnim {
     offset: f32,
-    /// Per line: (window y of top, height, column width the height was measured at).
+    /// Where a hand scroll is heading; `offset` eases towards it while `manual`.
+    scroll_target: f32,
+    /// Per line: (column-relative top, height, column width the height was measured at).
     tops: Rc<RefCell<Vec<(f32, f32, f32)>>>,
     col_top: Rc<Cell<f32>>,
     col_w: Rc<Cell<f32>>,
     viewport: Rc<Cell<f32>>,
     emph: Vec<f32>,
     file: Option<String>,
-    manual: Option<Instant>,
+    /// Set while the user scrolls by hand. Cleared by the Sync button, a line click or a new song.
+    manual: bool,
     settled: bool,
+    /// When the lyrics started coming in; their letters fade in from here (see `reveal_since`).
+    reveal_at: Option<Instant>,
+    /// The panel / full-player epoch the lyrics were last drawn for. A new one means they were just opened.
+    drawn_epoch: Option<usize>,
 }
 
 impl LyricsAnim {
     pub fn new() -> Self {
         Self {
             offset: 0.,
+            scroll_target: 0.,
             tops: Rc::new(RefCell::new(Vec::new())),
             col_top: Rc::new(Cell::new(0.)),
             col_w: Rc::new(Cell::new(0.)),
             viewport: Rc::new(Cell::new(500.)),
             emph: Vec::new(),
             file: None,
-            manual: None,
+            manual: false,
             settled: false,
+            reveal_at: None,
+            drawn_epoch: None,
         }
     }
 
@@ -52,7 +62,18 @@ impl LyricsAnim {
         if h <= 0. {
             return None;
         }
-        Some(top - self.col_top.get() + h / 2.)
+        Some(top + h / 2.)
+    }
+
+    /// Restarts the letters coming in. Nothing comes in under Reduced Motion.
+    fn start_reveal(&mut self) {
+        self.reveal_at = (!reduced_motion()).then(Instant::now);
+    }
+
+    /// Seconds since the lyrics started coming in, while that is still going on.
+    fn reveal_since(&self) -> Option<f32> {
+        let t = self.reveal_at?.elapsed().as_secs_f32();
+        (t < REVEAL_SECS && !reduced_motion()).then_some(t)
     }
 
     /// Advances fades and the glide. Returns true while anything is still moving.
@@ -61,8 +82,12 @@ impl LyricsAnim {
         if self.file != eng.lrc_file || self.emph.len() != n {
             self.file = eng.lrc_file.clone();
             self.emph = vec![0.; n];
+            self.tops.borrow_mut().clear();
             self.settled = false;
-            self.manual = None;
+            self.manual = false;
+            if n > 0 {
+                self.start_reveal();
+            }
         }
         let active = active_line(eng, pos);
         let mut moving = false;
@@ -76,10 +101,15 @@ impl LyricsAnim {
                 *e = target;
             }
         }
-        if self.manual.is_some_and(|t| t.elapsed() > Duration::from_millis(3200)) {
-            self.manual = None;
-        }
-        if self.manual.is_none() && n > 0 {
+        if self.manual {
+            let diff = self.scroll_target - self.offset;
+            if diff.abs() > 0.3 {
+                self.offset += diff * ease_k(dt, 14.);
+                moving = true;
+            } else {
+                self.offset = self.scroll_target;
+            }
+        } else if n > 0 {
             let anchor = self.viewport.get() * ANCHOR;
             if let Some(c) = self.line_center(active.unwrap_or(0)) {
                 let target = c - anchor;
@@ -100,7 +130,23 @@ impl LyricsAnim {
                 moving = true;
             }
         }
+        // Letters are still coming in.
+        moving |= self.reveal_since().is_some();
         moving
+    }
+
+    /// Range a hand scroll may reach: the first line may come down to the anchor and the last
+    /// line may rise up to it. `None` until the lines have been measured.
+    fn scroll_bounds(&self) -> Option<(f32, f32)> {
+        let tops = self.tops.borrow();
+        let &(first, _, _) = tops.first()?;
+        let &(last, last_h, _) = tops.last()?;
+        if last_h <= 0. {
+            return None;
+        }
+        let anchor = self.viewport.get() * ANCHOR;
+        let lo = first - anchor;
+        Some((lo, (last + last_h - anchor).max(lo)))
     }
 
     fn wheel(&mut self, ev: &ScrollWheelEvent) {
@@ -108,8 +154,17 @@ impl LyricsAnim {
             ScrollDelta::Pixels(p) => f32::from(p.y),
             ScrollDelta::Lines(l) => l.y * 30.,
         };
-        self.offset -= dy;
-        self.manual = Some(Instant::now());
+        if dy == 0. {
+            return;
+        }
+        if !self.manual {
+            self.scroll_target = self.offset;
+        }
+        self.scroll_target -= dy;
+        if let Some((lo, hi)) = self.scroll_bounds() {
+            self.scroll_target = self.scroll_target.clamp(lo, hi);
+        }
+        self.manual = true;
     }
 }
 
@@ -124,11 +179,24 @@ pub(super) fn next_change(eng: &Engine, pos: f64) -> Option<f64> {
         .and_then(|i| eng.lrc_lines[i].words.first())
         .map(|w| w.start - 0.3)
         .filter(|t| *t > pos);
-    next_line.chain(sweep).min_by(f64::total_cmp).map(|t| t - pos)
+    // Passed lines' adlibs change when they stop ringing and when they have faded out.
+    let ring = eng
+        .lrc_lines
+        .iter()
+        .filter(|l| l.time_sec <= pos)
+        .flat_map(|l| l.words.iter())
+        .filter(|w| w.is_adlib)
+        .flat_map(|w| [w.end + ADLIB_HOLD, w.end + ADLIB_HOLD + ADLIB_FADE])
+        .filter(|t| *t > pos);
+    next_line.chain(sweep).chain(ring).min_by(f64::total_cmp).map(|t| t - pos)
 }
 
-/// True while the line being sung has a word-by-word fill that is still moving.
+/// True while the line being sung has a word-by-word fill that is still moving, or a passed
+/// line's adlib is still ringing out.
 pub(super) fn karaoke_moving(eng: &Engine, pos: f64) -> bool {
+    if eng.lrc_lines.iter().any(|l| adlib_ringing(l, pos)) {
+        return true;
+    }
     let Some(line) = active_line(eng, pos).and_then(|i| eng.lrc_lines.get(i)) else { return false };
     match (line.words.first(), line.words.last()) {
         (Some(first), Some(last)) => pos >= first.start - 0.3 && pos <= last.end + 0.5,
@@ -201,6 +269,19 @@ fn word_ranges(line: &crate::lyrics::LrcLine) -> (String, Vec<std::ops::Range<us
 const FEATHER: f32 = 3.2;
 /// How far (in characters) the fill runs ahead of the exact timing.
 const LEAD: f32 = 0.6;
+/// Steps of colour that highlight runs are built from.
+const LEVELS: f32 = 64.;
+/// Adlibs keep ringing for `ADLIB_HOLD` seconds after they end, then fade out over `ADLIB_FADE`.
+const ADLIB_HOLD: f64 = 1.0;
+const ADLIB_FADE: f64 = 0.5;
+/// Opacity of a passed line's adlib letters that are sung / not yet sung (the line being sung is 1.0 / 0.52).
+const ADLIB_SUNG: f32 = 0.95;
+const ADLIB_WAITING: f32 = 0.42;
+/// Lyrics coming in: each letter starts 12 ms after the one before it and takes `LETTER_FADE` to
+/// fade in. Nothing is still moving after `REVEAL_SECS`.
+const REVEAL_SECS: f32 = 0.7;
+const LETTER_FADE: f32 = 0.25;
+const LETTER_STAGGER: f32 = 0.012;
 
 /// Character position of the "voice" inside the line at time `pos`: interpolated through each
 /// word's timing, and across the gap between words, so the fill moves continuously.
@@ -221,7 +302,71 @@ fn sung_chars(line: &crate::lyrics::LrcLine, spans: &[(usize, usize)], pos: f64)
         }
         p = c1 as f32;
     }
-    p + FEATHER
+    // Past the last word the fill finishes its feather over a moment, so it never jumps.
+    let end = line.words.last().map_or(0., |w| w.end);
+    let done = ((pos - end) / 0.35).clamp(0., 1.) as f32;
+    p + FEATHER * done
+}
+
+/// Rounds a 0..1 level to one of the steps highlight runs are built from, so letters that look
+/// the same share a run.
+fn quant(x: f32) -> f32 {
+    (x.clamp(0., 1.) * LEVELS).round() / LEVELS
+}
+
+/// Weight (0..1) of the feathered fill at char index `ci`, when its edge sits at `p`.
+fn feather(p: f32, ci: usize) -> f32 {
+    let x = ((p - ci as f32) / FEATHER + 0.5).clamp(0., 1.);
+    x * x * (3. - 2. * x)
+}
+
+/// Char index span of each byte range in `ranges` (which are offsets into `s`).
+fn char_spans(s: &str, ranges: &[std::ops::Range<usize>]) -> Vec<(usize, usize)> {
+    let mut byte_to_char = vec![0usize; s.len() + 1];
+    let mut ci = 0;
+    for (b, ch) in s.char_indices() {
+        for k in b..b + ch.len_utf8() {
+            byte_to_char[k] = ci;
+        }
+        ci += 1;
+    }
+    byte_to_char[s.len()] = ci;
+    ranges
+        .iter()
+        .map(|r| (byte_to_char[r.start.min(s.len())], byte_to_char[r.end.min(s.len())]))
+        .collect()
+}
+
+/// The timed word that char `ci` belongs to, if it is part of one.
+fn word_at<'a>(
+    line: &'a crate::lyrics::LrcLine,
+    spans: &[(usize, usize)],
+    ci: usize,
+) -> Option<&'a crate::lyrics::LrcWord> {
+    line.words.iter().zip(spans).find(|&(_, &(a, b))| ci >= a && ci < b).map(|(w, _)| w)
+}
+
+/// Highlight runs over `s`, one per stretch of chars that share a style. `style` gives the style
+/// of char `ci`; `None` leaves that char in the line's own colour.
+fn char_runs(
+    s: &str,
+    mut style: impl FnMut(usize) -> Option<HighlightStyle>,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let mut hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    let mut open = false;
+    for (ci, (b, ch)) in s.char_indices().enumerate() {
+        let Some(st) = style(ci) else {
+            open = false;
+            continue;
+        };
+        let end = b + ch.len_utf8();
+        match hl.last_mut() {
+            Some((r, last)) if open && *last == st => r.end = end,
+            _ => hl.push((b..end, st)),
+        }
+        open = true;
+    }
+    hl
 }
 
 /// Highlight runs for the line being sung: a smooth gradient several letters wide travels
@@ -233,59 +378,82 @@ fn feathered_fill(
     pos: f64,
     sung: Hsla,
     waiting: Hsla,
+    since: Option<f32>,
 ) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
-    // Byte ranges -> char ranges.
-    let byte_to_char: Vec<usize> = {
-        let mut v = vec![0usize; s.len() + 1];
-        let mut ci = 0;
-        for (b, ch) in s.char_indices() {
-            for k in b..b + ch.len_utf8() {
-                v[k] = ci;
-            }
-            ci += 1;
-        }
-        v[s.len()] = ci;
-        v
-    };
-    let spans: Vec<(usize, usize)> = ranges
-        .iter()
-        .map(|r| (byte_to_char[r.start.min(s.len())], byte_to_char[r.end.min(s.len())]))
-        .collect();
-    let adlib_at = |ci: usize| -> bool {
-        line.words.iter().zip(&spans).any(|(w, &(a, b))| w.is_adlib && ci >= a && ci < b)
-    };
+    let spans = char_spans(s, ranges);
     let p = sung_chars(line, &spans, pos) + LEAD;
-    const LEVELS: f32 = 24.;
-    let mut hl = Vec::new();
-    let mut run: Option<(usize, usize, u32, bool)> = None;
-    for (ci, (b, ch)) in s.char_indices().enumerate() {
-        let x = ((p - ci as f32) / FEATHER + 0.5).clamp(0., 1.);
-        let t = x * x * (3. - 2. * x);
-        let q = (t * LEVELS).round() as u32;
-        let it = adlib_at(ci);
-        let (b0, b1) = (b, b + ch.len_utf8());
-        match run.as_mut() {
-            Some((_, e, rq, ri)) if *rq == q && *ri == it => *e = b1,
-            _ => {
-                if let Some((s0, e0, rq, ri)) = run.take() {
-                    hl.push((s0..e0, fill_style(waiting, sung, rq as f32 / LEVELS, ri)));
-                }
-                run = Some((b0, b1, q, it));
-            }
-        }
-    }
-    if let Some((s0, e0, rq, ri)) = run {
-        hl.push((s0..e0, fill_style(waiting, sung, rq as f32 / LEVELS, ri)));
-    }
-    hl
+    char_runs(s, |ci| {
+        let italic = word_at(line, &spans, ci).is_some_and(|w| w.is_adlib);
+        Some(fill_style(waiting, sung, feather(p, ci), italic, reveal_alpha(since, ci)))
+    })
 }
 
-fn fill_style(waiting: Hsla, sung: Hsla, t: f32, italic: bool) -> HighlightStyle {
+/// Highlight runs for a passed line whose adlibs are still ringing: its words keep the `dim`
+/// colour, while each adlib fills by its own timing and fades out once it has rung on.
+fn adlib_ring(
+    s: &str,
+    line: &crate::lyrics::LrcLine,
+    ranges: &[std::ops::Range<usize>],
+    pos: f64,
+    dim: Hsla,
+    since: Option<f32>,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let spans = char_spans(s, ranges);
+    let p = sung_chars(line, &spans, pos) + LEAD;
+    char_runs(s, |ci| {
+        let rv = reveal_alpha(since, ci);
+        Some(match word_at(line, &spans, ci) {
+            // As the adlib fades, its colours settle back onto `dim`, so the hand-over to the
+            // plain line when it ends is seamless.
+            Some(w) if w.is_adlib => {
+                let f = adlib_fade(w, pos);
+                fill_style(
+                    lerp_a(dim, white(ADLIB_WAITING), f),
+                    lerp_a(dim, white(ADLIB_SUNG), f),
+                    feather(p, ci),
+                    false,
+                    rv,
+                )
+            }
+            _ => fill_style(dim, dim, 0., false, rv),
+        })
+    })
+}
+
+/// The colour `t` of the way from `waiting` to `sung`, at `alpha` of its own opacity.
+fn fill_style(waiting: Hsla, sung: Hsla, t: f32, italic: bool, alpha: f32) -> HighlightStyle {
+    let c = lerp_a(waiting, sung, quant(t));
     HighlightStyle {
-        color: Some(lerp_a(waiting, sung, t)),
+        color: Some(Hsla { a: c.a * quant(alpha), ..c }),
         font_style: italic.then_some(FontStyle::Italic),
         ..Default::default()
     }
+}
+
+/// How audible a passed line's adlib still is at `pos`: full while it rings on, then fading to
+/// nothing over `ADLIB_FADE`.
+fn adlib_fade(w: &crate::lyrics::LrcWord, pos: f64) -> f32 {
+    let x = ((pos - (w.end + ADLIB_HOLD)) / ADLIB_FADE).clamp(0., 1.) as f32;
+    1. - x * x * (3. - 2. * x)
+}
+
+/// True while a line that has started still has an adlib audible.
+fn adlib_ringing(line: &crate::lyrics::LrcLine, pos: f64) -> bool {
+    line.time_sec <= pos && line.words.iter().any(|w| w.is_adlib && adlib_fade(w, pos) > 0.)
+}
+
+/// Opacity of the letter at char index `ci` while the lyrics come in: each letter fades in a
+/// little after the one before it.
+fn reveal_alpha(since: Option<f32>, ci: usize) -> f32 {
+    let Some(t) = since else { return 1. };
+    let delay = (ci as f32 * LETTER_STAGGER).min(REVEAL_SECS - LETTER_FADE);
+    let x = ((t - delay) / LETTER_FADE).clamp(0., 1.);
+    x * x * (3. - 2. * x)
+}
+
+/// How far the lyrics still sit below their place while they come in, in px.
+fn reveal_lift(since: Option<f32>) -> f32 {
+    since.map_or(0., |t| 8. * (1. - t / REVEAL_SECS).powi(2))
 }
 
 fn white(a: f32) -> Hsla {
@@ -364,12 +532,31 @@ impl Player {
                 .child(icon("lyrics").size(px(34.)).text_color(white(0.3)))
                 .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(white(0.75)).child(head))
                 .child(div().text_size(px(12.5)).text_color(white(0.4)).text_center().child(sub))
+                .when_some(self.eng.player.current_file.clone(), |d, file| {
+                    let song = file.clone();
+                    d.child(soft_button("lyrics-wider", Some("search"), "Search more lyrics").on_click(cx.listener(move |this, _, _, cx| {
+                        this.eng.manual_lyrics(&song, false);
+                        cx.notify();
+                    })))
+                    .child(soft_button("lyrics-import", Some("plus"), "Import .lrc file…").on_click(cx.listener(move |this, _, _, cx| {
+                        this.eng.manual_lyrics(&file, true);
+                        cx.notify();
+                    })))
+                })
                 .into_any_element();
         }
 
         self.refresh_genius_marks();
         let marks = self.genius_marks.as_ref().map(|m| m.2.clone()).unwrap_or_default();
+        // A panel or full player that has just been opened lets its letters come in again.
+        let epoch = if full { self.full_epoch } else { self.panel_epoch };
+        let anim_mut = if full { &mut self.full_lyr } else { &mut self.lyr };
+        if anim_mut.drawn_epoch != Some(epoch) {
+            anim_mut.drawn_epoch = Some(epoch);
+            anim_mut.start_reveal();
+        }
         let anim = if full { &self.full_lyr } else { &self.lyr };
+        let since = anim.reveal_since();
         let lines = &self.eng.lrc_lines;
         let active = active_line(&self.eng, pos);
         let font_px = if full { 34. } else { 23. };
@@ -382,10 +569,10 @@ impl Player {
         // the panel redraws every frame while a line is being sung, and laying out every line of
         // the song each time was most of its cost.
         let measured = tops.borrow().clone();
-        let (vp, ctop, cw) = (anim.viewport.get(), anim.col_top.get(), anim.col_w.get());
+        let (vp, cw) = (anim.viewport.get(), anim.col_w.get());
         let offscreen = |i: usize| -> Option<f32> {
             let (top, h, w) = *measured.get(i)?;
-            let y = top - ctop - anim.offset;
+            let y = top - anim.offset;
             // Positions are relative to the column, and the offset is this frame's: a small margin will do.
             let far = y + h < -60. || y > vp + 60.;
             (h > 0. && w == cw && far && active != Some(i) && anim.emph.get(i).copied().unwrap_or(0.) == 0.).then_some(h)
@@ -393,7 +580,7 @@ impl Player {
         let col_top = anim.col_top.clone();
         let col_w = anim.col_w.clone();
         let offset = anim.offset;
-        let manual = anim.manual.is_some();
+        let manual = anim.manual;
 
         let gap_px = if full { 10. } else { 6. };
         let mut col = div()
@@ -444,33 +631,53 @@ impl Player {
             // Lines fade a little more the further they are from the one being sung
             let dist = active.map(|a| (a as f32 - i as f32).abs().min(5.)).unwrap_or(0.);
             let base = if manual { 0.55_f32.max(0.3 + 0.7 * e) } else { (0.27 - dist * 0.025) + (0.73 + dist * 0.025) * e };
-            let text_el: AnyElement = if line.words.is_empty() || active != Some(i) {
-                let text = self.clean(display_text(line));
-                let text = if text.trim().is_empty() { "♪".to_string() } else { text };
-                div().text_color(white(base)).child(SharedString::from(text)).into_any_element()
-            } else {
+            let text_el: AnyElement = if active == Some(i) && !line.words.is_empty() {
                 let sung = white(0.30 + 0.70 * e);
                 let waiting = white(0.30 + 0.22 * e);
                 // Highlight the words where they sit in the original line, so contractions,
                 // quotes and punctuation read exactly as written ("doesn't", not "doesn 't").
                 let (s, ranges) = word_ranges(line);
                 let s = self.clean(s);
-                let hl = feathered_fill(&s, line, &ranges, pos, sung, waiting);
+                let hl = feathered_fill(&s, line, &ranges, pos, sung, waiting, since);
                 div()
                     .text_color(waiting)
                     .child(StyledText::new(SharedString::from(s)).with_highlights(hl))
                     .into_any_element()
+            } else if adlib_ringing(line, pos) && word_ranges(line).0 == display_text(line) {
+                // Passed, but an adlib is still audible: it keeps filling and fades out. (Lines whose
+                // words can't be placed in their text stay plain, so the text never changes.)
+                let (s, ranges) = word_ranges(line);
+                let s = self.clean(s);
+                let hl = adlib_ring(&s, line, &ranges, pos, white(base), since);
+                div()
+                    .text_color(white(base))
+                    .child(StyledText::new(SharedString::from(s)).with_highlights(hl))
+                    .into_any_element()
+            } else {
+                let text = self.clean(display_text(line));
+                let text = if text.trim().is_empty() { "♪".to_string() } else { text };
+                // While the lyrics come in, each letter fades in on its own delay.
+                let hl = since.map(|_| {
+                    char_runs(&text, |ci| Some(fill_style(white(base), white(base), 0., false, reveal_alpha(since, ci))))
+                });
+                let el = div().text_color(white(base));
+                match hl {
+                    Some(hl) => el.child(StyledText::new(SharedString::from(text)).with_highlights(hl)).into_any_element(),
+                    None => el.child(SharedString::from(text)).into_any_element(),
+                }
             };
             let tops_i = tops.clone();
+            let origin = anim.col_top.clone();
             let seek_t = (line.time_sec - nudge).max(0.);
             let annotated = marks.get(i).copied().unwrap_or(false);
             let group = SharedString::from(format!("lyrg{}{i}", if full { "f" } else { "p" }));
             let q_size = if full { 18. } else { 14. };
+            let lift = reveal_lift(since);
             let text_el = div()
                 .flex()
                 .items_start()
                 .gap(px(10.))
-                .child(div().flex_1().min_w_0().child(text_el))
+                .child(div().flex_1().min_w_0().relative().top(px(lift)).child(text_el))
                 .when(annotated, |d| {
                     d.child(
                         div()
@@ -514,7 +721,8 @@ impl Player {
                         canvas(
                             move |b, _, _| {
                                 if let Some(slot) = tops_i.borrow_mut().get_mut(i) {
-                                    *slot = (f32::from(b.origin.y), f32::from(b.size.height), f32::from(b.size.width));
+                                    // Virtualized rows retain their measurements while the column scrolls.
+                                    *slot = (f32::from(b.origin.y) - origin.get(), f32::from(b.size.height), f32::from(b.size.width));
                                 }
                             },
                             |_, _, _, _| {},
@@ -532,8 +740,8 @@ impl Player {
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.seek_to(seek_t);
-                        this.lyr.manual = None;
-                        this.full_lyr.manual = None;
+                        this.lyr.manual = false;
+                        this.full_lyr.manual = false;
                         cx.notify();
                     })),
             );
@@ -541,6 +749,7 @@ impl Player {
         col = flush_spacer(col, &mut spacer_h, &mut spacer_n);
 
         let viewport = anim.viewport.clone();
+        let sync_id = if full { "lyrics-sync-full" } else { "lyrics-sync-panel" };
         div()
             .id(if full { "lyrics-full" } else { "lyrics-panel" })
             .relative()
@@ -557,6 +766,36 @@ impl Player {
             }))
             .child(bounds_probe_h(viewport))
             .child(col)
+            // Hand-scrolling is shown with a Sync pill that hands the view back to the song.
+            .when(manual, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(24.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            pill_button(sync_id, "refresh", "Sync", true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if full {
+                                        this.full_lyr.manual = false;
+                                        this.notify_root(cx);
+                                    } else {
+                                        this.lyr.manual = false;
+                                        this.notify_pane(super::panes::PaneKind::Panel, cx);
+                                    }
+                                }))
+                                .with_animation(
+                                    sync_id,
+                                    Animation::new(Duration::from_millis(anim_ms(180))).with_easing(gpui::ease_out_quint()),
+                                    |el, d| el.opacity(d),
+                                ),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -646,3 +885,4 @@ impl Player {
         )
     }
 }
+

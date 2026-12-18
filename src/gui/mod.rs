@@ -303,6 +303,13 @@ pub struct Player {
     panes_redrawn: Instant,
     /// When the Lyrics panel was last woken for paced karaoke fill (30 Hz).
     karaoke_wake: Cell<Option<Instant>>,
+    /// Cinema: whether the pointer is in the top strip that brings the bar back, and when that
+    /// last changed (see `cine_bar_reveal`).
+    cine_in_zone: bool,
+    cine_zone_at: Instant,
+    /// Whether the last frame was Cinema, and whether Cinema made the window fullscreen.
+    was_cinema: bool,
+    cine_fullscreen: bool,
     /// Presents the scene between redraws while the shaders animate it.
     gpu: Rc<GpuMotion>,
     _poll: Task<()>,
@@ -479,6 +486,10 @@ impl Player {
             glow_wake: Cell::new(None),
             panes_redrawn: now,
             karaoke_wake: Cell::new(None),
+            cine_in_zone: false,
+            cine_zone_at: now,
+            was_cinema: false,
+            cine_fullscreen: false,
             gpu: Default::default(),
             _poll: poll,
             _subs: subs,
@@ -1089,6 +1100,11 @@ impl Player {
         let mut wait: Option<Duration> = None;
         let mut take_min = |d: Duration| wait = Some(wait.map_or(d, |cur| cur.min(d)));
 
+        // Cinema: the bar holds after the pointer leaves its strip, then slides away.
+        if let Some(d) = self.cine_bar_wake() {
+            take_min(d);
+        }
+
         if self.is_playing() {
             take_min(self.next_playback_event());
             if occluded {
@@ -1546,6 +1562,8 @@ impl Render for Player {
         self.bar_clock = clock;
         // A pane that `tick` just found moving (a lyric line changing, a list scroll starting)
         // redraws from the next frame on; after that it keeps itself going while it's live.
+        // Cinema's bar slides and fades for a moment: its pane redraws with it.
+        let cine_moving = matches!(self.eng.view, View::Cinema) && self.cine_bar_moving();
         let wake: Vec<gpui::EntityId> = [
             (&sidebar, panes::PaneKind::Sidebar),
             (&main, panes::PaneKind::Main),
@@ -1553,7 +1571,7 @@ impl Render for Player {
             (&bar, panes::PaneKind::Bar),
         ]
         .into_iter()
-        .filter(|(_, k)| self.live.get(*k) || (*k == panes::PaneKind::Bar && clock_ticked))
+        .filter(|(_, k)| self.live.get(*k) || (*k == panes::PaneKind::Bar && (clock_ticked || cine_moving)))
             .map(|(e, _)| e.entity_id())
             .collect();
         if !wake.is_empty() {
@@ -1568,6 +1586,15 @@ impl Render for Player {
             self.gpu.stop();
         }
         let cinema = matches!(self.eng.view, View::Cinema);
+        if cinema != self.was_cinema {
+            self.cine_switch(cinema, window);
+        }
+        // In Cinema the bar floats over the picture (see the root's `cinema` branch below).
+        let bar_reveal = if cinema { self.cine_bar_reveal() } else { 1. };
+        if cinema && self.cine_bar_moving() {
+            // Keeps the frames coming until the slide settles.
+            self.elapsed();
+        }
         let show_panel = !cinema && self.panel() != Panel::None && !matches!(self.eng.view, View::Queue);
         // Forget icons of panes that aren't shown this frame (and the root's own, redone below).
         self.np_slots
@@ -1739,6 +1766,7 @@ impl Render for Player {
                 }
             }))
             .on_mouse_move(cx.listener(Self::on_drag_move))
+            .on_mouse_move(cx.listener(Self::on_cinema_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_drag_end))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_drag_end))
             .relative()
@@ -1752,10 +1780,25 @@ impl Render for Player {
             // Once the full player has finished sliding in it covers everything: skip drawing
             // what's underneath.
             .when(!covered, |d| {
-                d.child(gpui::AnyView::from(bar).cached(gpui::StyleRefinement::default().w_full().flex_none().h(px(64.))))
-                    .child(self.slot_painter(true, cx))
-                    .child(body)
-                    .child(self.slot_painter(false, cx))
+                if cinema {
+                    // In Cinema the bar floats over the picture instead of taking a row: it slides
+                    // up and fades out, and comes back while the pointer is in the top strip.
+                    let floating = div()
+                        .absolute()
+                        .top(px(-slide(64.) * (1. - bar_reveal)))
+                        .left_0()
+                        .w_full()
+                        .h(px(64.))
+                        .opacity(bar_reveal)
+                        .child(gpui::AnyView::from(bar).cached(gpui::StyleRefinement::default().w_full().flex_none().h(px(64.))))
+                        .child(self.slot_painter(false, cx));
+                    d.child(self.slot_painter(true, cx)).child(body).child(floating)
+                } else {
+                    d.child(gpui::AnyView::from(bar).cached(gpui::StyleRefinement::default().w_full().flex_none().h(px(64.))))
+                        .child(self.slot_painter(true, cx))
+                        .child(body)
+                        .child(self.slot_painter(false, cx))
+                }
             })
             .when(self.full_player, |d| d.child(self.render_full_player(cx)));
 
