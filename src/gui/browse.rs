@@ -1174,6 +1174,73 @@ impl Player {
         self.scroll_page("lalbum", page, cx).into_any_element()
     }
 
+    /// Fetches the artist's popular songs once per session for the library artist page.
+    fn load_top_online(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.top_online.contains_key(name) { return; }
+        self.top_online.insert(name.to_owned(), None);
+        let artist = name.to_owned();
+        let query = artist.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = bg.spawn(async move { crate::artist::artist_top_tracks(&query) }).await;
+            let _ = this.update(cx, |p, cx| {
+                let tracks = result
+                    .or_else(|| p.eng.meta_cache.get_artist(&artist, None).map(|a| a.top_tracks.clone()).filter(|t| !t.is_empty()));
+                if let Some(t) = &tracks {
+                    let covers = t.iter().filter_map(|t| t.cover_url.as_ref().map(|u| (format!("url:{u}"), u.clone()))).collect();
+                    p.eng.prime_thumbs(covers);
+                }
+                p.top_online.insert(artist, tracks);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// A popular song that isn't in the library: click downloads and plays it.
+    fn online_top_row(&self, ix: usize, tr: &crate::downloader::SpotifyTrackSpec, cx: &mut Context<Self>) -> AnyElement {
+        let queued = self.eng.jobs.iter().any(|j| j.title.eq_ignore_ascii_case(&tr.title) && j.artist.eq_ignore_ascii_case(&tr.artist))
+            || self.eng.active_job.as_ref().is_some_and(|j| j.title.eq_ignore_ascii_case(&tr.title) && j.artist.eq_ignore_ascii_case(&tr.artist));
+        let art = match tr.cover_url.as_deref().and_then(|u| self.eng.thumbs.get(&format!("url:{u}")).cloned()) {
+            Some(p) => img(p).size(px(40.)).rounded(px(5.)).object_fit(ObjectFit::Cover).into_any_element(),
+            None => art_placeholder(40., 5.).into_any_element(),
+        };
+        let job = crate::Job::from_spec(tr, None);
+        div()
+            .id(("lar-top-online", ix))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .h(px(54.))
+            .px(px(12.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(|s| s.bg(hover()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let mut job = job.clone();
+                job.play = true;
+                this.eng.request_track(job);
+                cx.notify();
+            }))
+            .child(art)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(tr.title.clone())))
+                    .child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(tr.artist.clone()))),
+            )
+            .child(div().w(px(220.)).truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(tr.album.clone())))
+            .child(if queued {
+                div().w(px(60.)).text_size(px(11.)).text_color(text3()).child("Getting…").into_any_element()
+            } else {
+                div().w(px(60.)).flex().justify_center().child(icon("download").size(px(14.)).text_color(text3())).into_any_element()
+            })
+            .child(div().w(px(44.)).text_size(px(12.)).text_color(text2()).child(fmt_time(tr.duration_sec as f64)))
+            .into_any_element()
+    }
+
     pub(super) fn load_catalog(&mut self, name: &str, cx: &mut Context<Self>) {
         if self.catalogs.contains_key(name) { return; }
         self.catalogs.insert(name.to_owned(), None);
@@ -1195,6 +1262,7 @@ impl Player {
 
     fn render_local_artist(&mut self, name: &str, cx: &mut Context<Self>) -> AnyElement {
         self.load_catalog(name, cx);
+        self.load_top_online(name, cx);
         let Some(ar) = self.index.artist(name) else {
             return self.missing_page("No songs by this artist in your library.", cx);
         };
@@ -1279,8 +1347,31 @@ impl Player {
             .pb(px(40.))
             .child(Self::tint_wash(tint, 440.))
             .child(fade_up_delayed(hero, ("lar-hero", epoch), 420, 0, 18.));
-        if !top.is_empty() {
+        // The artist's popular songs (online top list): ones already saved play from the
+        // library, the rest download and play on click. Offline falls back to your most played.
+        let online = self.top_online.get(&name).cloned().flatten();
+        if let Some(online) = online.filter(|t| !t.is_empty()) {
             page = page.child(Self::section("Top Songs"));
+            let rows: Vec<(Option<String>, crate::downloader::SpotifyTrackSpec)> = online
+                .into_iter()
+                .take(10)
+                .map(|tr| (self.eng.find_saved(&crate::Job::from_spec(&tr, None)), tr))
+                .collect();
+            let ctx = Rc::new(rows.iter().filter_map(|(f, _)| f.clone()).collect::<Vec<_>>());
+            let mut list = div().flex().flex_col().mx(px(-12.));
+            let mut local_ix = 0;
+            for (i, (file, tr)) in rows.iter().enumerate() {
+                list = list.child(match file {
+                    Some(f) => {
+                        local_ix += 1;
+                        self.song_row("lar-top", local_ix - 1, f, ctx.clone(), src.clone(), true, true, cx).into_any_element()
+                    }
+                    None => self.online_top_row(i, tr, cx),
+                });
+            }
+            page = page.child(list);
+        } else if !top.is_empty() {
+            page = page.child(Self::section("Your Top Songs"));
             let ctx = Rc::new(top.clone());
             let mut list = div().flex().flex_col().mx(px(-12.));
             for (i, f) in top.iter().enumerate() {

@@ -277,6 +277,8 @@ pub struct Player {
     /// Animated hover state per element key: (hovered, since).
     link_hover: Option<SharedString>,
     catalogs: std::collections::HashMap<String, Option<Vec<crate::artist::AlbumSummary>>>,
+    /// Popular songs per library artist (online top list), `None` while loading or offline.
+    top_online: std::collections::HashMap<String, Option<Vec<crate::downloader::SpotifyTrackSpec>>>,
     hover_anim: std::collections::HashMap<SharedString, (bool, Instant)>,
     /// Bumps on every track change (now-playing text / art transitions).
     track_epoch: usize,
@@ -484,6 +486,7 @@ impl Player {
             art_scale: 400.,
             link_hover: None,
             catalogs: Default::default(),
+            top_online: Default::default(),
             hover_anim: Default::default(),
             track_epoch: 0,
             pending_seek: None,

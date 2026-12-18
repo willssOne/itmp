@@ -438,6 +438,31 @@ fn fetch_deezer_artist(artist_name: &str) -> Option<DeezerArtistData> {
         .map(|s| s.to_string());
 
     // Fetch Top Tracks + Discography (Albums, EPs, Singles)
+    let tracks = top_tracks_by_id(id, &name);
+    let albums = releases_by_id(id, &name).unwrap_or_default();
+
+    Some(DeezerArtistData {
+        name,
+        image_url,
+        fans,
+        tracks,
+        albums,
+    })
+}
+
+/// The artist's most popular songs (Deezer top list), for the library artist page.
+/// `None` when the artist can't be found online.
+pub fn artist_top_tracks(name: &str) -> Option<Vec<SpotifyTrackSpec>> {
+    let record = artist_record(name)?;
+    let found = record["name"].as_str()?;
+    if !crate::names::same_artist(found, name) {
+        return None;
+    }
+    let tracks = top_tracks_by_id(record["id"].as_u64()?, found);
+    (!tracks.is_empty()).then_some(tracks)
+}
+
+fn top_tracks_by_id(id: u64, name: &str) -> Vec<SpotifyTrackSpec> {
     let mut tracks = Vec::new();
     if let Some(top_raw) = curl_get_text(&format!("https://api.deezer.com/artist/{id}/top?limit=15"), 6) {
         if let Ok(top_val) = serde_json::from_str::<Value>(&top_raw) {
@@ -449,7 +474,7 @@ fn fetch_deezer_artist(artist_name: &str) -> Option<DeezerArtistData> {
                     let artist = t
                         .pointer("/artist/name")
                         .and_then(|v| v.as_str())
-                        .unwrap_or(&name)
+                        .unwrap_or(name)
                         .to_string();
                     let album = t
                         .pointer("/album/title")
@@ -473,16 +498,7 @@ fn fetch_deezer_artist(artist_name: &str) -> Option<DeezerArtistData> {
             }
         }
     }
-
-    let albums = releases_by_id(id, &name).unwrap_or_default();
-
-    Some(DeezerArtistData {
-        name,
-        image_url,
-        fans,
-        tracks,
-        albums,
-    })
+    tracks
 }
 
 pub fn search_albums(query: &str) -> Result<Vec<AlbumSummary>, String> {
