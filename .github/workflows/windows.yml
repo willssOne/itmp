@@ -1,0 +1,43 @@
+name: Windows build
+
+# Builds, tests and launch-tests the Windows release binary. gpui compiles its
+# DirectX shaders with the Windows SDK, so this has to run on a Windows host.
+on:
+  push:
+    branches: ["release/**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --bin pear-music
+
+      - name: Build
+        run: cargo build --release --bin pear-music
+
+      - name: Launch test
+        shell: pwsh
+        run: |
+          $env:PEAR_TEST = "wait:4000;home;wait:1500;quit"
+          $env:APPDATA = "$env:RUNNER_TEMP\appdata"
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\localappdata"
+          New-Item -ItemType Directory -Force $env:APPDATA, $env:LOCALAPPDATA | Out-Null
+          $p = Start-Process target\release\pear-music.exe -PassThru -NoNewWindow `
+               -RedirectStandardError "$env:RUNNER_TEMP\stderr.txt"
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); Get-Content "$env:RUNNER_TEMP\stderr.txt"; throw "app did not quit within 90 s" }
+          Get-Content "$env:RUNNER_TEMP\stderr.txt"
+          if ($p.ExitCode -ne 0) { throw "app exited with $($p.ExitCode)" }
+          if (-not (Select-String -Path "$env:RUNNER_TEMP\stderr.txt" -Pattern "PEAR_TEST quit" -Quiet)) { throw "scripted steps never ran" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pear-music-windows-x86_64
+          path: target/release/pear-music.exe
