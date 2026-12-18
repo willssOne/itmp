@@ -3003,13 +3003,13 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
         }
         if !crate::surround::available() {
             storage_btns.push((
-                " Setup AI 5.1 AC3 ".into(),
+                " Setup AI Surround ".into(),
                 pill(&t, false, t.gold),
                 Some(ButtonAction::SetupSurround51),
             ));
         } else if crate::surround::gpu_upgrade_available() {
             storage_btns.push((
-                " Use GPU for AI 5.1 ".into(),
+                " Use GPU for AI Surround ".into(),
                 pill(&t, false, t.gold),
                 Some(ButtonAction::SetupSurround51),
             ));
@@ -3044,7 +3044,7 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
             Rect::new(body.x + 1, body.y + 1, body.width.saturating_sub(2), 1),
             vec![
                 (
-                    if sur_on { " AI 5.1 AC3: ON " } else { " AI 5.1 AC3: OFF " }.into(),
+                    if sur_on { " AI Surround: ON " } else { " AI Surround: OFF " }.into(),
                     pill(&t, sur_on, t.accent),
                     Some(ButtonAction::ToggleSurround51),
                 ),
@@ -3985,7 +3985,7 @@ fn visualizer_view(f: &mut Frame, app: &mut App, area: Rect) {
                 Rect::new(d_in.x + 1, d_in.y, d_in.width.saturating_sub(2), 1),
                 vec![
                     (
-                        " 5.1 AC3 ".into(),
+                        " AI Surround ".into(),
                         pill(&t, app.lib.surround_51, t.accent),
                         Some(ButtonAction::ToggleSurround51),
                     ),
@@ -4876,15 +4876,17 @@ fn tune_row(f: &mut Frame, app: &mut App, area: Rect) {
                     .current_file
                     .as_deref()
                     .is_some_and(|f| app.surround_encoder.is_pending(f));
-                if app.lib.surround_51 && app.player.playing_surround {
-                    " 5.1 AC3 ".into()
+                let label = crate::surround::target_layout().label();
+                let text = if app.lib.surround_51 && app.player.playing_surround {
+                    format!(" {label} AI ")
                 } else if app.lib.surround_51 && cur_pending {
-                    " 5.1… ".into()
+                    format!(" {label}… ")
                 } else if app.lib.surround_51 {
-                    " 5.1 ON ".into()
+                    format!(" {label} ON ")
                 } else {
-                    " 5.1 ".into()
-                }
+                    format!(" {label} ")
+                };
+                text.into()
             },
             pill(&t, app.lib.surround_51, t.accent),
             Some(ButtonAction::ToggleSurround51),

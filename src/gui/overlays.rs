@@ -1102,7 +1102,7 @@ impl Player {
             .child(sleep_chips)
             .child(Self::menu_sep())
             .child(row("mute", if muted { "mute" } else { "volume" }, if muted { "Unmute".into() } else { "Mute".into() }, muted).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleMute, cx))))
-            .child(row("s51", "sparkles", "AI 5.1 Surround".into(), s51).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleSurround51, cx))))
+            .child(row("s51", "sparkles", "AI Surround".into(), s51).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleSurround51, cx))))
     }
 
     // ----- downloads ----------------------------------------------------------

@@ -326,6 +326,11 @@ impl FxRack {
             for s in buf.chunks_exact_mut(6) {
                 self.frame_6ch(s.try_into().unwrap());
             }
+        } else if ch > 2 {
+            // Other surround layouts: effects on the front pair only, never across speakers.
+            for s in buf.chunks_exact_mut(ch) {
+                (s[0], s[1]) = self.frame_2ch(s[0], s[1]);
+            }
         } else {
             for s in buf.chunks_exact_mut(2) {
                 (s[0], s[1]) = self.frame_2ch(s[0], s[1]);

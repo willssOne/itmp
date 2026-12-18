@@ -1971,10 +1971,11 @@ impl App {
         self.refresh_lyrics_for(fname);
         self.refresh_cover_accent(Some(fname));
         let play_path = self.playback_path(fname);
+        let surround_layout = surround::target_layout();
         let encoding_51 = if self.lib.surround_51
             && surround::output_is_surround()
             && surround::available()
-            && surround::needs_encode(&self.dir, fname)
+            && surround::needs_encode(&self.dir, fname, &surround_layout)
         {
             self.surround_encoder.request(fname);
             true
@@ -2028,12 +2029,13 @@ impl App {
                     } else {
                         ""
                     };
+                    let surround_layout = surround::target_layout();
                     let surround_note = if self.player.playing_surround {
-                        "  [5.1 AC-3]"
+                        format!("  [{} AI Surround]", surround_layout.label())
                     } else if encoding_51 {
-                        "  [AI 5.1 encoding...]"
+                        format!("  [{} AI Surround encoding...]", surround_layout.label())
                     } else {
-                        ""
+                        String::new()
                     };
                     self.set_notice(format!("Playing: {label}{surround_note}{unfiltered}"));
                 }
@@ -2812,8 +2814,9 @@ impl App {
 
     /// Time the next song's words in the background before it starts.
     fn playback_path(&self, fname: &str) -> PathBuf {
-        if self.lib.surround_51 && surround::output_is_surround() && surround::has_ac3(&self.dir, fname) {
-            surround::ac3_path(&self.dir, fname)
+        let layout = surround::target_layout();
+        if self.lib.surround_51 && surround::output_is_surround() && surround::has_surround(&self.dir, fname, &layout) {
+            surround::surround_path(&self.dir, fname, &layout)
         } else {
             self.dir.join(fname)
         }
@@ -2840,36 +2843,38 @@ impl App {
             lib.surround_51 = !lib.surround_51;
             lib.surround_51
         });
+        let layout = surround::target_layout();
+        let label = layout.label();
         if on && !surround::output_is_surround() {
-            self.set_notice("AI 5.1 Surround ON — your output is stereo, so songs play in their original stereo until a 5.1 output is selected");
+            self.set_notice("AI Surround ON — your output is stereo, so songs play in their original stereo until a surround output is selected");
             return;
         }
         if let Some(cur) = self.player.current_file.clone() {
             if on {
-                if surround::has_ac3(&self.dir, &cur) {
-                    let target = surround::ac3_path(&self.dir, &cur);
+                if surround::has_surround(&self.dir, &cur, &layout) {
+                    let target = surround::surround_path(&self.dir, &cur, &layout);
                     let pos = self.smooth_pos.max(self.pb.pos);
                     if self.swap_preserving(&target, &cur, pos).is_ok() {
-                        self.set_notice("AI 5.1 Surround ON — playing Dolby Digital 5.1 AC-3");
+                        self.set_notice(format!("AI Surround ON — {label} output detected, playing the upmix"));
                     }
                 } else {
                     self.surround_encoder.request(&cur);
-                    self.set_notice("AI 5.1 Surround ON — separating stems & encoding 5.1 AC-3...");
+                    self.set_notice(format!("AI Surround ON — {label} output detected, rendering the upmix..."));
                 }
                 self.prepare_next();
             } else {
-                if self.player.playing_surround {
+                if self.player.playing_surround || surround::has_surround(&self.dir, &cur, &layout) {
                     let target = self.dir.join(&cur);
                     let pos = self.smooth_pos.max(self.pb.pos);
                     let _ = self.swap_preserving(&target, &cur, pos);
                 }
-                self.set_notice("AI 5.1 Surround OFF — restored stereo playback");
+                self.set_notice("AI Surround OFF — restored stereo playback");
             }
         } else {
             self.set_notice(if on {
-                "AI 5.1 Surround ON — tracks will play in Dolby Digital 5.1 AC-3"
+                format!("AI Surround ON — tracks will be upmixed to {label}")
             } else {
-                "AI 5.1 Surround OFF"
+                "AI Surround OFF".to_string()
             });
         }
     }
@@ -2881,9 +2886,9 @@ impl App {
         }
         self.busy = true;
         self.set_notice(if upgrade {
-            "Switching AI 5.1 Surround to the GPU (downloading CUDA PyTorch, ~3 GB)..."
+            "Switching AI Surround to the GPU (downloading CUDA PyTorch, ~3 GB)..."
         } else {
-            "Installing AI 5.1 Surround (HTDemucs 6-stem + PyTorch)..."
+            "Installing AI Surround (HTDemucs 6-stem + PyTorch)..."
         });
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -2900,7 +2905,7 @@ impl App {
             if self.lib.surround_51
                 && surround::output_is_surround()
                 && surround::available()
-                && surround::needs_encode(&self.dir, file)
+                && surround::needs_encode(&self.dir, file, &surround::target_layout())
             {
                 self.surround_encoder.request_later(file);
             }
@@ -3100,7 +3105,7 @@ impl App {
         all.push((
             "DSP".into(),
             format!(
-                "AI 5.1 Surround (Dolby Digital AC-3): toggle (now {})",
+                "AI Surround: toggle (now {})",
                 if self.lib.surround_51 { "ON" } else { "OFF" }
             ),
             ButtonAction::ToggleSurround51,
@@ -3809,36 +3814,39 @@ impl App {
                     self.set_notice(format!("Whisper sync setup failed: {e}"));
                 }
                 WorkerMsg::SurroundDone(fname, Ok(info)) => {
+                    let layout = surround::target_layout();
                     if self.lib.surround_51
                         && self.player.current_file.as_deref() == Some(fname.as_str())
                         && !self.player.playing_surround
-                        && surround::has_ac3(&self.dir, &fname)
+                        && surround::has_surround(&self.dir, &fname, &layout)
                     {
-                        let ac3 = surround::ac3_path(&self.dir, &fname);
+                        let cached = surround::surround_path(&self.dir, &fname, &layout);
                         let pos = self.smooth_pos.max(self.pb.pos);
-                        if self.swap_preserving(&ac3, &fname, pos).is_ok() {
+                        if self.swap_preserving(&cached, &fname, pos).is_ok() {
                             self.set_notice(format!(
-                                "AI 5.1 AC-3 ready ({}, {:.1}s) — switched to Dolby Digital 5.1",
-                                info.device, info.elapsed_sec
+                                "AI Surround {} ready ({}, {:.1}s) — switched to the upmix",
+                                layout.label(),
+                                info.device,
+                                info.elapsed_sec
                             ));
                         }
                     }
                 }
                 WorkerMsg::SurroundDone(fname, Err(e)) => {
                     if self.player.current_file.as_deref() == Some(fname.as_str()) {
-                        self.set_notice(format!("AI 5.1 encode failed: {e}"));
+                        self.set_notice(format!("AI Surround encode failed: {e}"));
                     }
                 }
                 WorkerMsg::SurroundSetupDone(Ok(())) => {
                     self.busy = false;
                     self.edit(|lib| lib.surround_51 = true);
                     self.set_notice(if surround::torch_has_cuda() == Some(true) {
-                        "AI 5.1 Surround ready on GPU (CUDA)!"
+                        "AI Surround ready on GPU (CUDA)!"
                     } else {
-                        "AI 5.1 Surround installed and ON!"
+                        "AI Surround installed and ON!"
                     });
                     if let Some(cur) = self.player.current_file.clone() {
-                        if surround::needs_encode(&self.dir, &cur) {
+                        if surround::needs_encode(&self.dir, &cur, &surround::target_layout()) {
                             self.surround_encoder.request(&cur);
                         }
                     }
@@ -3846,7 +3854,7 @@ impl App {
                 }
                 WorkerMsg::SurroundSetupDone(Err(e)) => {
                     self.busy = false;
-                    self.set_notice(format!("AI 5.1 setup failed: {e}"));
+                    self.set_notice(format!("AI Surround setup failed: {e}"));
                 }
                 WorkerMsg::SpectrumReady(fname, spec) => {
                     if self.player.current_file.as_deref() == Some(fname.as_str())
@@ -6808,15 +6816,15 @@ fn main() {
             println!("Lyric sync is ready. The speech model downloads on first use (~460 MB).");
         }
         "setup-surround" => {
-            println!("Installing AI 5.1 Surround encoder (Meta HTDemucs 6-stem + PyTorch + AC-3)...");
+            println!("Installing AI Surround encoder (Meta HTDemucs 6-stem + PyTorch)...");
             if let Err(e) = surround::setup() {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
             if surround::torch_has_cuda() == Some(true) {
-                println!("AI 5.1 Surround (Dolby Digital AC-3) is ready on GPU (CUDA)!");
+                println!("AI Surround is ready on GPU (CUDA)!");
             } else {
-                println!("AI 5.1 Surround (Dolby Digital AC-3) is ready!");
+                println!("AI Surround is ready!");
             }
         }
         "surround" => {
@@ -6827,15 +6835,17 @@ fn main() {
             if let Some(first) = args.get(1) {
                 let p = expand_local_path(first);
                 if p.is_file() {
+                    let layout = surround::target_layout();
                     let out = args
                         .get(2)
                         .map(|s| expand_local_path(s))
                         .unwrap_or_else(|| {
-                            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
-                            p.with_file_name(format!("{stem}.51.ac3"))
+                            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("track");
+                            let dir = p.parent().unwrap_or(std::path::Path::new("."));
+                            surround::surround_path(dir, name, &layout)
                         });
-                    println!("Encoding '{}' -> '{}' (AI 5.1 Dolby Digital AC-3)...", p.display(), out.display());
-                    match surround::encode_file(&p, &out) {
+                    println!("Encoding '{}' -> '{}' (AI Surround {})...", p.display(), out.display(), layout.label());
+                    match surround::encode_file(&p, &out, &layout) {
                         Ok(info) => println!(
                             "Done! {} ({}, {:.1}s, {})",
                             out.display(),
@@ -6852,20 +6862,21 @@ fn main() {
                 }
             }
             let lib = load_and_sync_library(&dir);
+            let layout = surround::target_layout();
             let mut todo: Vec<String> = lib
                 .entries
                 .keys()
-                .filter(|f| surround::needs_encode(&dir, f))
+                .filter(|f| surround::needs_encode(&dir, f, &layout))
                 .cloned()
                 .collect();
             todo.sort();
             if todo.is_empty() {
-                println!("All cached songs already have 5.1 AC-3 surround mixes.");
-            } else if let Err(e) = surround::encode_batch(&dir, &todo) {
+                println!("All cached songs already have {} surround mixes.", layout.label());
+            } else if let Err(e) = surround::encode_batch(&dir, &todo, &layout) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             } else {
-                println!("Encoded {} song(s) to Dolby Digital 5.1 AC-3.", todo.len());
+                println!("Encoded {} song(s) to {} AI Surround.", todo.len(), layout.label());
             }
         }
         "sync" => {
@@ -7254,8 +7265,8 @@ fn main() {
             println!("  pear-music repair                      Restore lost or mangled song names");
             println!("  pear-music setup-sync                  Install word-level lyric sync (local Whisper)");
             println!("  pear-music sync                        Sync lyrics for every downloaded song now");
-            println!("  pear-music setup-surround              Install AI 5.1 spatial surround AC-3 encoder (HTDemucs)");
-            println!("  pear-music surround [file [out.ac3]]   Encode a file or all cached songs to Dolby Digital 5.1 AC-3");
+            println!("  pear-music setup-surround              Install AI Surround encoder (HTDemucs)");
+            println!("  pear-music surround [file [out]]       Encode a file or all cached songs to your output's layout (5.1 AC-3, else FLAC)");
             println!("  pear-music prune                       Prune least-recently-used tracks to <=500 MB");
         }
     }

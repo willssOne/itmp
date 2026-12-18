@@ -20,6 +20,7 @@ use mix::{Deck, Mixer, PendingFade};
 
 use crate::{
     censor::Style as CensorStyle,
+    surround::{default_positions, flac_positions, Pos},
     dsp::{AudioDsp, ReverbMode, StereoMode, ToneFilter},
     eq::{Equalizer, BANDS as EQ_BANDS, FREQS as EQ_FREQS},
     player::{CrossfadeJob, PlaybackState},
@@ -160,32 +161,84 @@ struct PulseOut {
     lib: &'static PulseLib,
     handle: *mut c_void,
     channels: u8,
+    /// Channel positions the stream was opened with (empty = server default).
+    map: Vec<c_int>,
+}
+
+/// PulseAudio channel position for a speaker role (`enum pa_channel_position`).
+fn pa_position(p: Pos) -> c_int {
+    match p {
+        Pos::Mono => 0,
+        Pos::FrontLeft => PA_CHANNEL_POSITION_FRONT_LEFT,
+        Pos::FrontRight => PA_CHANNEL_POSITION_FRONT_RIGHT,
+        Pos::FrontCenter => PA_CHANNEL_POSITION_FRONT_CENTER,
+        Pos::RearCenter => 4,
+        Pos::RearLeft => PA_CHANNEL_POSITION_REAR_LEFT,
+        Pos::RearRight => PA_CHANNEL_POSITION_REAR_RIGHT,
+        Pos::Lfe => PA_CHANNEL_POSITION_LFE,
+        Pos::FrontLeftOfCenter => 8,
+        Pos::FrontRightOfCenter => 9,
+        Pos::SideLeft => 10,
+        Pos::SideRight => 11,
+        Pos::Aux => 12,
+        Pos::TopCenter => 44,
+        Pos::TopFrontLeft => 45,
+        Pos::TopFrontRight => 46,
+        Pos::TopFrontCenter => 47,
+        Pos::TopRearLeft => 48,
+        Pos::TopRearRight => 49,
+        Pos::TopRearCenter => 50,
+    }
+}
+
+/// Channel positions for a `ch`-channel stream: the file's own map when it has one, else the
+/// layout FFmpeg assumes for that count (5.1 for 6). Empty = leave the map to the sound server.
+fn stream_map(ch: usize, file_map: &[c_int]) -> Vec<c_int> {
+    if ch <= 2 {
+        return Vec::new();
+    }
+    if file_map.len() == ch {
+        return file_map.to_vec();
+    }
+    let roles = default_positions(ch);
+    if roles.contains(&Pos::Aux) {
+        Vec::new()
+    } else {
+        roles.into_iter().map(pa_position).collect()
+    }
+}
+
+/// Channel positions a decoder's samples are in, as PulseAudio positions (empty if unknown).
+fn file_map(dec: &dyn AudioDecoder) -> Vec<c_int> {
+    dec.positions().map_or_else(Vec::new, |p| p.into_iter().map(pa_position).collect())
 }
 
 impl PulseOut {
-    fn open(channels: u8) -> Result<Self, String> {
+    /// Opens a playback stream of `channels` channels placed by `map` (one PulseAudio position
+    /// per channel, or empty for the server's default). Stereo keeps the server default.
+    fn open(channels: u8, map: &[c_int]) -> Result<Self, String> {
         let lib = pulse_lib().ok_or_else(|| "libpulse-simple.so.0 unavailable".to_string())?;
-        let channels = if channels == 6 { 6 } else { 2 };
+        if channels == 0 || channels > 32 {
+            return Err(format!("unsupported channel count {channels}"));
+        }
         let app = c"Pear Music";
-        let stream = if channels == 6 { c"Music (5.1)" } else { c"Music" };
+        let stream_name = match channels {
+            2 => "Music".to_string(),
+            6 => "Music (5.1)".to_string(),
+            n => format!("Music ({n}ch)"),
+        };
+        let stream = CString::new(stream_name).map_err(|e| e.to_string())?;
         let spec = PaSampleSpec {
             format: PA_SAMPLE_FLOAT32LE,
             rate: OUT_RATE,
             channels,
         };
-        let cmap = PaChannelMap {
-            channels: 6,
-            map: [
-                PA_CHANNEL_POSITION_FRONT_LEFT,
-                PA_CHANNEL_POSITION_FRONT_RIGHT,
-                PA_CHANNEL_POSITION_FRONT_CENTER,
-                PA_CHANNEL_POSITION_LFE,
-                PA_CHANNEL_POSITION_REAR_LEFT,
-                PA_CHANNEL_POSITION_REAR_RIGHT,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ],
-        };
-        let cmap_ptr = if channels == 6 {
+        let use_map = channels > 2 && map.len() == channels as usize;
+        let mut cmap = PaChannelMap { channels, map: [0; 32] };
+        if use_map {
+            cmap.map[..map.len()].copy_from_slice(map);
+        }
+        let cmap_ptr = if use_map {
             (&cmap as *const PaChannelMap).cast::<c_void>()
         } else {
             ptr::null()
@@ -216,7 +269,8 @@ impl PulseOut {
         if handle.is_null() {
             return Err(format!("pa_simple_new failed (ch={channels}, err={err})"));
         }
-        Ok(Self { lib, handle, channels })
+        let map = if use_map { map.to_vec() } else { Vec::new() };
+        Ok(Self { lib, handle, channels, map })
     }
 
     fn write(&mut self, samples: &[f32]) -> Result<(), String> {
@@ -595,10 +649,15 @@ trait AudioDecoder: Send {
     fn decode_frames(&mut self, out: &mut Vec<f32>) -> Result<bool, String> {
         self.decode_stereo(out)
     }
+    /// Speaker positions of the samples when the file says (a surround upmix), else `None`.
+    fn positions(&self) -> Option<Vec<Pos>> {
+        None
+    }
     fn seek(&mut self, target_sec: f64) -> Result<(), String>;
 }
 
-/// Mixes interleaved `channels`-channel `f32` PCM into stereo `[L, R]` pairs appended to `out`.
+/// Mixes interleaved `channels`-channel `f32` PCM into stereo `[L, R]` pairs appended to `out`,
+/// folding by the speaker order FFmpeg assumes for that count.
 fn push_interleaved_to_stereo(src: &[f32], channels: usize, out: &mut Vec<f32>) {
     match channels {
         0 => {}
@@ -610,15 +669,43 @@ fn push_interleaved_to_stereo(src: &[f32], channels: usize, out: &mut Vec<f32>) 
             }
         }
         2 => out.extend_from_slice(src),
-        ch => {
-            let frames = src.len() / ch;
-            out.reserve(frames * 2);
-            for f in 0..frames {
-                let base = f * ch;
-                out.push(src[base]);
-                out.push(src[base + 1]);
-            }
+        ch => fold_interleaved_to_stereo(src, &default_positions(ch), out),
+    }
+}
+
+/// Stereo fold-down of interleaved frames whose channels have the speaker roles `roles`:
+/// centre and rear/side at -3 dB into their side, LFE at +3 dB into both (the 5.1 fix), tops at
+/// -3 dB into their side (centre tops into both).
+fn fold_interleaved_to_stereo(src: &[f32], roles: &[Pos], out: &mut Vec<f32>) {
+    const M3: f32 = 0.707_106_8;
+    let ch = roles.len();
+    if ch == 0 {
+        return;
+    }
+    out.reserve(src.len() / ch * 2);
+    for f in src.chunks_exact(ch) {
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        for (i, (&x, role)) in f.iter().zip(roles).enumerate() {
+            let (gl, gr) = match role {
+                Pos::FrontLeft | Pos::FrontLeftOfCenter => (1.0, 0.0),
+                Pos::FrontRight | Pos::FrontRightOfCenter => (0.0, 1.0),
+                Pos::FrontCenter
+                | Pos::Mono
+                | Pos::RearCenter
+                | Pos::TopCenter
+                | Pos::TopFrontCenter
+                | Pos::TopRearCenter => (M3, M3),
+                Pos::Lfe => (1.414_213_6, 1.414_213_6),
+                Pos::RearLeft | Pos::SideLeft | Pos::TopFrontLeft | Pos::TopRearLeft => (M3, 0.0),
+                Pos::RearRight | Pos::SideRight | Pos::TopFrontRight | Pos::TopRearRight => (0.0, M3),
+                Pos::Aux if i % 2 == 0 => (M3, 0.0),
+                Pos::Aux => (0.0, M3),
+            };
+            l += gl * x;
+            r += gr * x;
         }
+        out.push(l);
+        out.push(r);
     }
 }
 
@@ -2866,6 +2953,8 @@ struct FlacCbState {
     total_samples: u64,
     pos_samples: u64,
     pending: Vec<f32>,
+    /// Keep every channel (a surround upmix); otherwise only the first two are decoded.
+    interleave: bool,
 }
 
 unsafe extern "C" fn flac_write_cb(
@@ -2891,6 +2980,15 @@ unsafe extern "C" fn flac_write_cb(
             let f = s as f32 * scale;
             st.pending.push(f);
             st.pending.push(f);
+        }
+    } else if st.interleave && ch > 2 {
+        let planes: Vec<&[i32]> = (0..ch)
+            .map(|c| unsafe { std::slice::from_raw_parts(*buffer.add(c), n) })
+            .collect();
+        for i in 0..n {
+            for p in &planes {
+                st.pending.push(p[i] as f32 * scale);
+            }
         }
     } else if ch >= 2 {
         let c0 = unsafe { std::slice::from_raw_parts(*buffer, n) };
@@ -2924,6 +3022,8 @@ struct FlacDecoder {
     lib: &'static FlacLib,
     handle: *mut c_void,
     state: Box<FlacCbState>,
+    /// Speaker roles of the channels for a surround FLAC (`<stem>.<tag>.flac`); empty for stereo.
+    roles: Vec<Pos>,
 }
 
 unsafe impl Send for FlacDecoder {}
@@ -2942,6 +3042,7 @@ impl FlacDecoder {
             total_samples: 0,
             pos_samples: 0,
             pending: Vec::with_capacity(8192),
+            interleave: false,
         });
         let st_ptr: *mut FlacCbState = &mut *state;
         let rc = unsafe {
@@ -2968,7 +3069,35 @@ impl FlacDecoder {
             }
             return Err("FLAC invalid metadata".into());
         }
-        Ok(Self { lib, handle, state })
+        // A cached surround file carries its channel order in its name; anything else is stereo.
+        let roles = flac_positions(path)
+            .filter(|r| r.len() > 2 && r.len() == state.channels as usize)
+            .unwrap_or_default();
+        state.interleave = !roles.is_empty();
+        Ok(Self { lib, handle, state, roles })
+    }
+
+    /// Appends the decoded samples (all channels when `interleave`, else stereo) to `out`.
+    fn decode_pending(&mut self, out: &mut Vec<f32>) -> Result<bool, String> {
+        self.state.pending.clear();
+        while self.state.pending.is_empty() {
+            let st = unsafe { (self.lib.get_state)(self.handle) };
+            if st == FLAC_STATE_END_OF_STREAM {
+                return Ok(false);
+            }
+            let ok = unsafe { (self.lib.process_single)(self.handle) };
+            if ok == 0 {
+                return Ok(false);
+            }
+            if unsafe { (self.lib.get_state)(self.handle) } == FLAC_STATE_END_OF_STREAM
+                && self.state.pending.is_empty()
+            {
+                return Ok(false);
+            }
+        }
+        out.extend_from_slice(&self.state.pending);
+        self.state.pending.clear();
+        Ok(true)
     }
 }
 
@@ -2997,26 +3126,32 @@ impl AudioDecoder for FlacDecoder {
         self.state.pos_samples as f64 / self.state.sample_rate.max(1) as f64
     }
 
-    fn decode_stereo(&mut self, out: &mut Vec<f32>) -> Result<bool, String> {
-        self.state.pending.clear();
-        while self.state.pending.is_empty() {
-            let st = unsafe { (self.lib.get_state)(self.handle) };
-            if st == FLAC_STATE_END_OF_STREAM {
-                return Ok(false);
-            }
-            let ok = unsafe { (self.lib.process_single)(self.handle) };
-            if ok == 0 {
-                return Ok(false);
-            }
-            if unsafe { (self.lib.get_state)(self.handle) } == FLAC_STATE_END_OF_STREAM
-                && self.state.pending.is_empty()
-            {
-                return Ok(false);
-            }
+    fn channels(&self) -> usize {
+        if self.roles.is_empty() {
+            2
+        } else {
+            self.roles.len()
         }
-        out.extend_from_slice(&self.state.pending);
-        self.state.pending.clear();
-        Ok(true)
+    }
+
+    fn positions(&self) -> Option<Vec<Pos>> {
+        (!self.roles.is_empty()).then(|| self.roles.clone())
+    }
+
+    fn decode_frames(&mut self, out: &mut Vec<f32>) -> Result<bool, String> {
+        self.decode_pending(out)
+    }
+
+    fn decode_stereo(&mut self, out: &mut Vec<f32>) -> Result<bool, String> {
+        if self.roles.is_empty() {
+            return self.decode_pending(out);
+        }
+        let mut all = Vec::new();
+        let got = self.decode_pending(&mut all);
+        if matches!(got, Ok(true)) {
+            fold_interleaved_to_stereo(&all, &self.roles, out);
+        }
+        got
     }
 
     fn seek(&mut self, target_sec: f64) -> Result<(), String> {
@@ -4022,9 +4157,11 @@ enum AudioCmd {
     Load {
         deck: Box<Deck>,
         paused: bool,
+        /// The file's PulseAudio channel positions (empty for stereo and unlabelled files).
+        map: Vec<c_int>,
     },
-    /// Cue the next song to fade in over the one playing.
-    Crossfade(Box<PendingFade>),
+    /// Cue the next song to fade in over the one playing (with its channel positions).
+    Crossfade(Box<PendingFade>, Vec<c_int>),
     SetPause(bool),
     TogglePause,
     SeekAbs(f64),
@@ -4084,6 +4221,10 @@ impl CuedDecoder {
 }
 
 impl AudioDecoder for CuedDecoder {
+    fn positions(&self) -> Option<Vec<Pos>> {
+        self.inner.positions()
+    }
+
     fn sample_rate(&self) -> u32 {
         self.inner.sample_rate()
     }
@@ -4183,6 +4324,7 @@ impl NativeAudio {
         }
         let dur = decoder.duration_sec();
         let pos = if start_pos > 0.05 { decoder.position_sec() } else { 0.0 };
+        let map = file_map(decoder.as_ref());
         let deck = Box::new(Deck::new(decoder, pos, CensorFx::new(censored, style)));
 
         self.ensure_worker();
@@ -4208,7 +4350,7 @@ impl NativeAudio {
             q.cmds.push(AudioCmd::SetEq(eq));
             q.cmds.push(AudioCmd::SetDsp(dsp));
             q.cmds.push(AudioCmd::SetTune(tune));
-            q.cmds.push(AudioCmd::Load { deck, paused });
+            q.cmds.push(AudioCmd::Load { deck, paused, map });
             cv.notify_one();
         }
         Ok(())
@@ -4230,6 +4372,7 @@ impl NativeAudio {
             decoder = CuedDecoder::open(decoder, job.b_start)?;
             pos = decoder.position_sec();
         }
+        let map = file_map(decoder.as_ref());
         let deck = Deck::new(decoder, pos, CensorFx::new(censored, style));
         self.push(AudioCmd::Crossfade(Box::new(PendingFade {
             deck,
@@ -4237,7 +4380,7 @@ impl NativeAudio {
             overlap: job.overlap,
             tempo: job.tempo,
             bass_swap: job.bass_swap,
-        })));
+        }), map));
         Ok(())
     }
 
@@ -4393,6 +4536,8 @@ fn audio_thread_main(
     active_flag: Arc<AtomicBool>,
 ) {
     let mut pulse: Option<PulseOut> = None;
+    // PulseAudio channel positions the current deck needs (see `stream_map`).
+    let mut want_map: Vec<c_int> = Vec::new();
     let mut paused = false;
     let mut paused_since: Option<Instant> = None;
     let mut speed = SpeedGlide { cur: 1.0, from: 1.0, to: 1.0, t: 1.0 };
@@ -4472,11 +4617,12 @@ fn audio_thread_main(
                     clear_fft();
                     publish(false, false, (0.0, 0.0), true);
                 }
-                AudioCmd::Load { deck, paused: start_paused } => {
+                AudioCmd::Load { deck, paused: start_paused, map } => {
+                    want_map = stream_map(deck.ch, &map);
                     if let Some(p) = &mut pulse {
                         p.flush();
-                        if p.channels as usize != deck.ch {
-                            pulse = None; // Reopen PipeWire stream with new channel count (2ch <-> 5.1!)
+                        if p.channels as usize != deck.ch || p.map != want_map {
+                            pulse = None; // Reopen PipeWire stream with new channel count or positions (2ch <-> 5.1 <-> 7.1!)
                         }
                     }
                     mix.load(*deck);
@@ -4487,10 +4633,13 @@ fn audio_thread_main(
                     paused_since = if paused { Some(Instant::now()) } else { None };
                     publish(true, paused, mix.clock(), false);
                 }
-                AudioCmd::Crossfade(p) => {
-                    if mix.deck.as_ref().is_some_and(|d| d.ch == p.deck.ch) {
+                AudioCmd::Crossfade(p, map) => {
+                    let next_map = stream_map(p.deck.ch, &map);
+                    if mix.deck.as_ref().is_some_and(|d| d.ch == p.deck.ch) && next_map == want_map {
                         mix.cue(*p);
                     } else {
+                        // Different channel count or positions: the stream has to change, so hard-switch.
+                        want_map = next_map;
                         mix.load(p.deck);
                     }
                     publish(true, paused, mix.clock(), false);
@@ -4552,11 +4701,11 @@ fn audio_thread_main(
 
         // 3. If playing, mix + DSP + write one 10.67ms block
         let Some(ch) = mix.deck.as_ref().map(|d| d.ch).filter(|_| !paused) else { continue };
-        if pulse.as_ref().is_some_and(|p| p.channels as usize != ch) {
+        if pulse.as_ref().is_some_and(|p| p.channels as usize != ch || p.map != want_map) {
             pulse = None;
         }
         if pulse.is_none() {
-            match PulseOut::open(ch as u8) {
+            match PulseOut::open(ch as u8, &want_map) {
                 Ok(p) => pulse = Some(p),
                 Err(_) => {
                     // Audio device unavailable; stop cleanly
@@ -5067,5 +5216,99 @@ mod tests {
         assert_eq!(read_vint_slice_id(&data), Some((0x1A45_DFA3, 4)));
         let sz = [0x85]; // 5
         assert_eq!(read_vint_slice(&sz), Some((5, 1)));
+    }
+}
+
+#[cfg(test)]
+mod surround_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn stream_maps_follow_the_file_then_ffmpeg_order() {
+        assert!(stream_map(2, &[]).is_empty());
+        assert_eq!(stream_map(6, &[]), vec![1, 2, 3, 7, 5, 6]); // FL FR FC LFE RL RR
+        let seven_one = vec![1, 2, 3, 7, 5, 6, 10, 11];
+        assert_eq!(stream_map(8, &seven_one), seven_one);
+        assert_eq!(stream_map(8, &[]), seven_one);
+        assert_eq!(stream_map(3, &[1, 2, 7]), vec![1, 2, 7]);
+        // A file map of the wrong length is ignored; no known order for 13 channels.
+        assert_eq!(stream_map(6, &[1, 2]), vec![1, 2, 3, 7, 5, 6]);
+        assert!(stream_map(13, &[]).is_empty());
+    }
+
+    #[test]
+    fn stereo_fold_down_uses_the_speaker_roles() {
+        // 5.1 keeps the old fold: centre and rears at -3 dB, LFE at +3 dB into both sides.
+        let frame = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let mut out = Vec::new();
+        push_interleaved_to_stereo(&frame, 6, &mut out);
+        let l = 0.1 + 0.7071 * 0.3 + 1.4142 * 0.4 + 0.7071 * 0.5;
+        let r = 0.2 + 0.7071 * 0.3 + 1.4142 * 0.4 + 0.7071 * 0.6;
+        assert!((out[0] - l).abs() < 1e-4 && (out[1] - r).abs() < 1e-4, "{out:?}");
+
+        // Top front-left goes to the left only, at -3 dB.
+        let roles = [Pos::FrontLeft, Pos::FrontRight, Pos::TopFrontLeft, Pos::TopFrontRight];
+        let mut out = Vec::new();
+        fold_interleaved_to_stereo(&[0.0, 0.0, 1.0, 0.0], &roles, &mut out);
+        assert!((out[0] - 0.7071).abs() < 1e-4 && out[1].abs() < 1e-6, "{out:?}");
+
+        // Unlabelled channels fall back to alternating left and right, never to the first two.
+        let mut out = Vec::new();
+        fold_interleaved_to_stereo(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &vec![Pos::Aux; 10], &mut out);
+        assert!(out[0].abs() < 1e-6 && (out[1] - 0.7071).abs() < 1e-4, "{out:?}");
+    }
+
+    #[test]
+    fn surround_flac_keeps_every_channel_and_folds_by_role() {
+        if flac_lib().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pear-test-surround-{}", std::process::id()));
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let p = dir.join("Song.71.flac");
+        // Channel i holds the constant 0.05 * (i + 1): FFmpeg writes it the way the encoder does.
+        let frames = 12_000usize;
+        let mut raw = Vec::with_capacity(frames * 8 * 4);
+        for _ in 0..frames {
+            for i in 0..8 {
+                raw.extend_from_slice(&(0.05 * (i + 1) as f32).to_le_bytes());
+            }
+        }
+        let Ok(mut child) = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "8", "-i", "pipe:0"])
+            .args(["-c:a", "flac", "-sample_fmt", "s32", "-f", "flac"])
+            .arg(&p)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&raw);
+        }
+        assert!(child.wait().is_ok_and(|s| s.success()), "ffmpeg could not write the test FLAC");
+
+        let mut dec = FlacDecoder::open(&p).expect("open surround FLAC");
+        assert_eq!(dec.channels(), 8);
+        assert_eq!(dec.positions().map(|v| v.len()), Some(8));
+        let mut all = Vec::new();
+        while dec.decode_frames(&mut all).unwrap() {}
+        assert_eq!(all.len(), frames * 8);
+        for (i, &x) in all.iter().take(8).enumerate() {
+            assert!((x - 0.05 * (i + 1) as f32).abs() < 1e-3, "channel {i} = {x}");
+        }
+
+        // Stereo playback of the same file folds by the 7.1 roles, not the first two channels.
+        let mut dec = FlacDecoder::open(&p).expect("reopen");
+        let mut st = Vec::new();
+        while dec.decode_stereo(&mut st).unwrap() {}
+        let c = |i: usize| 0.05 * (i + 1) as f32;
+        let l = c(0) + 0.7071 * (c(2) + c(4) + c(6)) + 1.4142 * c(3);
+        let r = c(1) + 0.7071 * (c(2) + c(5) + c(7)) + 1.4142 * c(3);
+        assert!((st[0] - l).abs() < 2e-3 && (st[1] - r).abs() < 2e-3, "{:?} vs {l} {r}", &st[..2]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

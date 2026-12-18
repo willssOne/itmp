@@ -621,7 +621,8 @@ impl MpvPlayer {
         let is_ac3 = full_path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ac3"));
+            .is_some_and(|e| e.eq_ignore_ascii_case("ac3"))
+            || crate::surround::flac_positions(full_path).is_some();
         self.playing_surround = is_ac3;
         self.current_path = Some(full_path.to_path_buf());
 
@@ -697,7 +698,8 @@ impl MpvPlayer {
         let is_ac3 = full_path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ac3"));
+            .is_some_and(|e| e.eq_ignore_ascii_case("ac3"))
+            || crate::surround::flac_positions(full_path).is_some();
         self.playing_surround = is_ac3;
         self.current_path = Some(full_path.to_path_buf());
 

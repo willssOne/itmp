@@ -115,13 +115,13 @@ impl Player {
             })
             .child(
                 group_row(
-                    "AI 5.1 Surround",
+                    "AI Surround",
                     Some(if s51_gpu {
                         "Running on the CPU (slow): your NVIDIA GPU isn't being used".into()
                     } else if s51_ok && s51_cuda == Some(true) {
-                        "Upmixes to Dolby Digital 5.1 on your GPU (CUDA)".into()
+                        format!("Upmixes to your output: {} (CUDA)", crate::surround::target_layout().label()).into()
                     } else if s51_ok {
-                        "Upmixes to Dolby Digital 5.1 for surround systems".into()
+                        format!("Upmixes to your output: {}", crate::surround::target_layout().label()).into()
                     } else {
                         "Needs a one-time model download".into()
                     }),

@@ -1,8 +1,12 @@
-//! Optional AI spatial 5.1 surround (Dolby Digital AC-3) encoder.
+//! Optional AI spatial surround encoder.
 //!
-//! Runs `scripts/surround51.py` (Meta HTDemucs 6-stem neural source separation +
-//! per-stem spatial 5.1 localization + FFmpeg 640 kbps 48 kHz AC-3 encoding) in its
-//! own virtualenv, one song at a time, and caches `<stem>.51.ac3` beside the track.
+//! Runs `scripts/surround51.py` (Meta HTDemucs 6-stem neural source separation + per-stem
+//! spatial localization + FFmpeg encoding) in its own virtualenv, one song at a time, and
+//! caches the upmix beside the track, rendered for the sound server's speaker layout:
+//!
+//! - 5.1 outputs: `<stem>.51.ac3` (Dolby Digital AC-3 640 kbps, the original format).
+//! - every other layout: `<stem>.<label without dots>.flac` (24-bit FLAC, e.g. `.71.flac`,
+//!   `.512.flac`). Its channel order is the render map, see [`Layout::render_positions`].
 
 use crate::cache::home_dir;
 #[cfg(unix)]
@@ -12,6 +16,7 @@ use std::os::windows::process::CommandExt;
 use std::{
     collections::VecDeque,
     env, fs,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Condvar, Mutex},
@@ -19,6 +24,9 @@ use std::{
 };
 
 const SCRIPT: &str = include_str!("../scripts/surround51.py");
+
+/// Most channels one rendered file carries; wider outputs get the best subset.
+const MAX_RENDER_CHANNELS: usize = 8;
 
 #[cfg(target_os = "linux")]
 extern "C" {
@@ -30,6 +38,228 @@ pub struct EncodeInfo {
     pub device: String,
     pub elapsed_sec: f64,
     pub bitrate: String,
+}
+
+/// A speaker position, named like PulseAudio's channel map (`pactl list sinks`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pos {
+    FrontLeft,
+    FrontRight,
+    FrontCenter,
+    Lfe,
+    RearLeft,
+    RearRight,
+    RearCenter,
+    SideLeft,
+    SideRight,
+    FrontLeftOfCenter,
+    FrontRightOfCenter,
+    Mono,
+    TopCenter,
+    TopFrontLeft,
+    TopFrontRight,
+    TopFrontCenter,
+    TopRearLeft,
+    TopRearRight,
+    TopRearCenter,
+    /// Anything else (`aux0`.., unknown names).
+    Aux,
+}
+
+impl Pos {
+    pub fn from_pactl(name: &str) -> Pos {
+        match name.trim() {
+            "front-left" => Pos::FrontLeft,
+            "front-right" => Pos::FrontRight,
+            "front-center" => Pos::FrontCenter,
+            "lfe" => Pos::Lfe,
+            "rear-left" => Pos::RearLeft,
+            "rear-right" => Pos::RearRight,
+            "rear-center" => Pos::RearCenter,
+            "side-left" => Pos::SideLeft,
+            "side-right" => Pos::SideRight,
+            "front-left-of-center" => Pos::FrontLeftOfCenter,
+            "front-right-of-center" => Pos::FrontRightOfCenter,
+            "mono" => Pos::Mono,
+            "top-center" => Pos::TopCenter,
+            "top-front-left" => Pos::TopFrontLeft,
+            "top-front-right" => Pos::TopFrontRight,
+            "top-front-center" => Pos::TopFrontCenter,
+            "top-rear-left" => Pos::TopRearLeft,
+            "top-rear-right" => Pos::TopRearRight,
+            "top-rear-center" => Pos::TopRearCenter,
+            _ => Pos::Aux,
+        }
+    }
+
+    /// The pactl name, as `scripts/surround51.py --layout` expects it.
+    pub fn pactl_name(self) -> &'static str {
+        match self {
+            Pos::FrontLeft => "front-left",
+            Pos::FrontRight => "front-right",
+            Pos::FrontCenter => "front-center",
+            Pos::Lfe => "lfe",
+            Pos::RearLeft => "rear-left",
+            Pos::RearRight => "rear-right",
+            Pos::RearCenter => "rear-center",
+            Pos::SideLeft => "side-left",
+            Pos::SideRight => "side-right",
+            Pos::FrontLeftOfCenter => "front-left-of-center",
+            Pos::FrontRightOfCenter => "front-right-of-center",
+            Pos::Mono => "mono",
+            Pos::TopCenter => "top-center",
+            Pos::TopFrontLeft => "top-front-left",
+            Pos::TopFrontRight => "top-front-right",
+            Pos::TopFrontCenter => "top-front-center",
+            Pos::TopRearLeft => "top-rear-left",
+            Pos::TopRearRight => "top-rear-right",
+            Pos::TopRearCenter => "top-rear-center",
+            Pos::Aux => "aux0",
+        }
+    }
+
+    fn is_lfe(self) -> bool {
+        self == Pos::Lfe
+    }
+
+    fn is_top(self) -> bool {
+        matches!(
+            self,
+            Pos::TopCenter
+                | Pos::TopFrontLeft
+                | Pos::TopFrontRight
+                | Pos::TopFrontCenter
+                | Pos::TopRearLeft
+                | Pos::TopRearRight
+                | Pos::TopRearCenter
+        )
+    }
+}
+
+/// Speaker layout of an output, e.g. 5.1 or 7.1.4.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub positions: Vec<Pos>,
+}
+
+impl Layout {
+    /// The 5.1 layout (FL FR FC LFE RL RR), used where the output can't be inspected.
+    pub fn default_51() -> Layout {
+        Layout { positions: canonical(5, 1, 0) }
+    }
+
+    pub fn from_pactl(names: &[&str]) -> Layout {
+        Layout { positions: names.iter().map(|n| Pos::from_pactl(n)).collect() }
+    }
+
+    /// (bed, LFE, top) counts. Two LFE-like entries count as `.2`.
+    fn counts(&self) -> (usize, usize, usize) {
+        let lfe = self.positions.iter().filter(|p| p.is_lfe()).count().min(2);
+        let tops = self.positions.iter().filter(|p| p.is_top()).count();
+        let bed = self.positions.iter().filter(|p| !p.is_lfe() && !p.is_top()).count();
+        (bed, lfe, tops)
+    }
+
+    /// `<bed>.<lfe>[.<tops>]`, e.g. "7.1", "5.1.2", "4.0".
+    pub fn label(&self) -> String {
+        let (bed, lfe, tops) = self.counts();
+        if tops > 0 {
+            format!("{bed}.{lfe}.{tops}")
+        } else {
+            format!("{bed}.{lfe}")
+        }
+    }
+
+    /// The label without dots, as cache file names carry it ("71", "512").
+    pub fn tag(&self) -> String {
+        let (bed, lfe, tops) = self.counts();
+        if tops > 0 {
+            format!("{bed}{lfe}{tops}")
+        } else {
+            format!("{bed}{lfe}")
+        }
+    }
+
+    /// 5.1 keeps the original AC-3 file and render path.
+    pub fn is_51(&self) -> bool {
+        self.counts() == (5, 1, 0)
+    }
+
+    /// The canonical layout a cache tag was rendered for (`"71"` -> 7.1, `"512"` -> 5.1.2).
+    pub fn from_tag(tag: &str) -> Option<Layout> {
+        let digits = tag.chars().map(|c| c.to_digit(10).map(|d| d as usize)).collect::<Option<Vec<usize>>>()?;
+        let (bed, lfe, tops) = match digits.as_slice() {
+            [b, l] => (*b, *l, 0),
+            [b, l, t] => (*b, *l, *t),
+            _ => return None,
+        };
+        (bed >= 1 && bed + lfe + tops >= 3).then(|| Layout { positions: canonical(bed, lfe, tops) })
+    }
+
+    /// Channels a surround file carries, in file order. Wider layouts keep the bed, then the
+    /// LFE, then the top front pair, up to [`MAX_RENDER_CHANNELS`]. Depends only on the counts,
+    /// so the player can recover the order from the file name.
+    pub fn render_positions(&self) -> Vec<Pos> {
+        let (bed, lfe, tops) = self.counts();
+        let mut positions = canonical(bed, lfe, tops);
+        positions.truncate(MAX_RENDER_CHANNELS);
+        positions
+    }
+
+    /// `render_positions` as the comma list `--layout` takes.
+    pub fn render_arg(&self) -> String {
+        self.render_positions().iter().map(|p| p.pactl_name()).collect::<Vec<_>>().join(",")
+    }
+}
+
+/// Canonical speaker order for a bed/LFE/top count: front bed, LFE, rear and side bed, tops.
+/// This is the FLAC channel order, so it must not change once files exist.
+fn canonical(bed: usize, lfe: usize, tops: usize) -> Vec<Pos> {
+    use Pos::*;
+    let bed_list = match bed {
+        0 => vec![],
+        1 => vec![FrontCenter],
+        2 => vec![FrontLeft, FrontRight],
+        3 => vec![FrontLeft, FrontRight, FrontCenter],
+        4 => vec![FrontLeft, FrontRight, RearLeft, RearRight],
+        5 => vec![FrontLeft, FrontRight, FrontCenter, RearLeft, RearRight],
+        6 => vec![FrontLeft, FrontRight, FrontCenter, RearLeft, RearCenter, RearRight],
+        7 => vec![FrontLeft, FrontRight, FrontCenter, RearLeft, RearRight, SideLeft, SideRight],
+        _ => {
+            let mut v = vec![FrontLeft, FrontRight, FrontCenter, RearLeft, RearRight, SideLeft, SideRight, RearCenter];
+            v.resize(bed, Aux);
+            v
+        }
+    };
+    let (front, rear): (Vec<Pos>, Vec<Pos>) =
+        bed_list.into_iter().partition(|p| matches!(p, FrontLeft | FrontRight | FrontCenter));
+    let top_list = [TopFrontLeft, TopFrontRight, TopRearLeft, TopRearRight, TopCenter, TopFrontCenter, TopRearCenter];
+    let tops_v: Vec<Pos> = if tops == 1 {
+        vec![TopCenter]
+    } else {
+        top_list.iter().copied().take(tops).collect()
+    };
+    let mut v = front;
+    v.extend(std::iter::repeat(Lfe).take(lfe));
+    v.extend(rear);
+    v.extend(tops_v);
+    v
+}
+
+/// Speaker order assumed for an unlabelled stream with `channels` channels (FFmpeg's defaults).
+pub fn default_positions(channels: usize) -> Vec<Pos> {
+    use Pos::*;
+    match channels {
+        1 => vec![Mono],
+        2 => vec![FrontLeft, FrontRight],
+        3 => vec![FrontLeft, FrontRight, FrontCenter],
+        4 => vec![FrontLeft, FrontRight, RearLeft, RearRight],
+        5 => vec![FrontLeft, FrontRight, FrontCenter, RearLeft, RearRight],
+        6 => vec![FrontLeft, FrontRight, FrontCenter, Lfe, RearLeft, RearRight],
+        7 => vec![FrontLeft, FrontRight, FrontCenter, Lfe, RearCenter, SideLeft, SideRight],
+        8 => vec![FrontLeft, FrontRight, FrontCenter, Lfe, RearLeft, RearRight, SideLeft, SideRight],
+        n => vec![Aux; n],
+    }
 }
 
 fn surround_home() -> PathBuf {
@@ -121,35 +351,41 @@ pub fn torch_has_cuda() -> Option<bool> {
     Some(!cuda_line.contains("None"))
 }
 
-/// AI 5.1 is installed on CPU-only PyTorch although this machine has an NVIDIA GPU:
+/// AI Surround is installed on CPU-only PyTorch although this machine has an NVIDIA GPU:
 /// running setup again swaps in the CUDA build.
 pub fn gpu_upgrade_available() -> bool {
     available() && torch_has_cuda() == Some(false) && nvidia_cuda().and_then(torch_cuda_index).is_some()
 }
 
-/// Channel count of the sound server's default output, checked at most every few seconds
+/// Speaker layout of the sound server's default output, checked at most every few seconds
 /// (`None` when it can't be told, e.g. without PulseAudio/PipeWire).
-pub fn output_channels() -> Option<u32> {
+pub fn output_layout() -> Option<Layout> {
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
-    static CACHE: OnceLock<Mutex<Option<(Instant, Option<u32>)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<Layout>)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
-        if let Some((at, ch)) = *guard {
+        if let Some((at, layout)) = &*guard {
             if at.elapsed() < Duration::from_secs(5) {
-                return ch;
+                return layout.clone();
             }
         }
     }
-    let ch = query_output_channels();
+    let layout = query_output_layout();
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), ch));
+        *guard = Some((Instant::now(), layout.clone()));
     }
-    ch
+    layout
+}
+
+/// The layout the surround upmix renders for: the detected output, or 5.1 where the output
+/// can't be inspected (Windows, macOS), which keeps the original AC-3 behaviour.
+pub fn target_layout() -> Layout {
+    output_layout().unwrap_or_else(Layout::default_51)
 }
 
 #[cfg(target_os = "linux")]
-fn query_output_channels() -> Option<u32> {
+fn query_output_layout() -> Option<Layout> {
     let run = |args: &[&str]| {
         Command::new("pactl")
             .args(args)
@@ -161,55 +397,98 @@ fn query_output_channels() -> Option<u32> {
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
     };
     let default = run(&["get-default-sink"])?.trim().to_string();
-    sink_channels(&run(&["-f", "json", "list", "sinks"])?, &default)
+    sink_layout(&run(&["-f", "json", "list", "sinks"])?, &default)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn query_output_channels() -> Option<u32> {
+fn query_output_layout() -> Option<Layout> {
     None
 }
 
-/// Channels of sink `name` in `pactl -f json list sinks` output ("float32le 6ch 48000Hz").
-fn sink_channels(json: &str, name: &str) -> Option<u32> {
+/// Layout of sink `name` in `pactl -f json list sinks` output: its `channel_map`
+/// ("front-left,front-right,..."), or just anonymous channels when the map is missing.
+fn sink_layout(json: &str, name: &str) -> Option<Layout> {
     let sinks: serde_json::Value = serde_json::from_str(json).ok()?;
     let sink = sinks.as_array()?.iter().find(|s| s["name"].as_str() == Some(name))?;
-    sink["sample_specification"]
+    let names: Vec<String> = match &sink["channel_map"] {
+        serde_json::Value::String(s) => s.split(',').map(|p| p.trim().to_string()).collect(),
+        serde_json::Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        _ => Vec::new(),
+    };
+    let names: Vec<&str> = names.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
+    if !names.is_empty() {
+        return Some(Layout::from_pactl(&names));
+    }
+    let channels: usize = sink["sample_specification"]
         .as_str()?
         .split_whitespace()
-        .find_map(|w| w.strip_suffix("ch")?.parse().ok())
+        .find_map(|w| w.strip_suffix("ch")?.parse().ok())?;
+    (channels > 0).then(|| Layout { positions: vec![Pos::Aux; channels] })
 }
 
-/// Whether the 5.1 version is worth playing: the output takes 6+ channels. A stereo output
-/// would only get it folded back down (with separation artifacts), so the original plays
-/// instead. Unknown outputs keep 5.1.
+/// Whether the 5.1 or wider upmix is worth playing: the output has more than two channels. A
+/// stereo output would only get it folded back down, so the original plays instead. Unknown
+/// outputs keep the surround version.
 pub fn output_is_surround() -> bool {
-    output_channels().map_or(true, |c| c >= 6)
+    output_is_surround_for(output_layout().as_ref())
+}
+
+fn output_is_surround_for(layout: Option<&Layout>) -> bool {
+    layout.map_or(true, |l| l.positions.len() > 2)
 }
 
 pub fn available() -> bool {
     python().is_file() && ready_marker().is_file()
 }
 
-pub fn ac3_path(dir: &Path, filename: &str) -> PathBuf {
-    let stem = Path::new(filename)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(filename);
-    dir.join(format!("{stem}.51.ac3"))
+fn stem_of(filename: &str) -> &str {
+    Path::new(filename).file_stem().and_then(|s| s.to_str()).unwrap_or(filename)
 }
 
-pub fn has_ac3(dir: &Path, filename: &str) -> bool {
-    ac3_path(dir, filename).is_file()
+fn ac3_path(dir: &Path, filename: &str) -> PathBuf {
+    dir.join(format!("{}.51.ac3", stem_of(filename)))
 }
 
-pub fn needs_encode(dir: &Path, filename: &str) -> bool {
-    !has_ac3(dir, filename)
+/// Cached surround file for a library track, rendered for `layout`.
+pub fn surround_path(dir: &Path, filename: &str, layout: &Layout) -> PathBuf {
+    if layout.is_51() {
+        return ac3_path(dir, filename);
+    }
+    dir.join(format!("{}.{}.flac", stem_of(filename), layout.tag()))
 }
 
-/// Encodes any local audio file to a 6-channel 48 kHz Dolby Digital 5.1 AC-3 file.
-pub fn encode_file(input: &Path, output: &Path) -> Result<EncodeInfo, String> {
+pub fn has_surround(dir: &Path, filename: &str, layout: &Layout) -> bool {
+    surround_path(dir, filename, layout).is_file()
+}
+
+pub fn needs_encode(dir: &Path, filename: &str, layout: &Layout) -> bool {
+    !has_surround(dir, filename, layout)
+}
+
+/// Channel order of a cached multichannel FLAC (`<stem>.<tag>.flac`), `None` for any other file.
+pub fn flac_positions(path: &Path) -> Option<Vec<Pos>> {
+    let name = path.file_name()?.to_str()?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("flac") {
+        return None;
+    }
+    let (_, tag) = stem.rsplit_once('.')?;
+    Some(Layout::from_tag(tag)?.render_positions())
+}
+
+/// `{"progress": 0.4, "stage": "Mixing"}` lines from the encoder; `None` for any other line.
+fn progress_line(line: &str) -> Option<(f32, String)> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let frac = v.get("progress")?.as_f64()? as f32;
+    let stage = v.get("stage").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    Some((frac, stage))
+}
+
+/// Encodes any local audio file to `output`, rendered for `layout`: 6-channel 48 kHz AC-3 for
+/// 5.1, 24-bit FLAC in the layout's channel order otherwise.
+pub fn encode_file(input: &Path, output: &Path, layout: &Layout) -> Result<EncodeInfo, String> {
     if !available() {
-        return Err("AI 5.1 Surround is not installed (run `pear-music setup-surround`)".into());
+        return Err("AI Surround is not installed (run `pear-music setup-surround`)".into());
     }
     if !input.is_file() {
         return Err(format!("input audio file not found: {}", input.display()));
@@ -219,11 +498,17 @@ pub fn encode_file(input: &Path, output: &Path) -> Result<EncodeInfo, String> {
     let script = home.join("surround51.py");
     fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
 
+    let title = input.file_stem().and_then(|s| s.to_str()).unwrap_or("Song");
+    let guard = crate::jobs::Guard::new(crate::jobs::Kind::Surround, title);
+
     let mut cmd = Command::new(python());
     cmd.arg("-I")
         .arg(&script)
         .arg(input)
         .arg(output)
+        .arg("--layout")
+        .arg(layout.render_arg())
+        .arg("--progress")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -246,24 +531,45 @@ pub fn encode_file(input: &Path, output: &Path) -> Result<EncodeInfo, String> {
         cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
     }
 
-    let run = cmd.output().map_err(|e| e.to_string())?;
-    if !run.status.success() {
-        let err = String::from_utf8_lossy(&run.stderr);
-        let line = err
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    // Drain stderr on its own thread so a chatty encoder can't block on a full pipe.
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        })
+    });
+    let mut stdout = String::new();
+    if let Some(pipe) = child.stdout.take() {
+        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            match progress_line(&line) {
+                Some((frac, stage)) => guard.update(Some(frac), &stage),
+                None => {
+                    stdout.push_str(&line);
+                    stdout.push('\n');
+                }
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let stderr = stderr_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    if !status.success() {
+        let line = stderr
             .lines()
             .rev()
             .find(|l| !l.trim().is_empty())
-            .unwrap_or("AI 5.1 surround encoding failed");
+            .unwrap_or("AI Surround encoding failed");
         return Err(line.to_string());
     }
     if !output.is_file() {
-        return Err("AI 5.1 encoder did not produce an AC-3 file".into());
+        return Err("AI Surround encoder did not produce a surround file".into());
     }
-    let stdout = String::from_utf8_lossy(&run.stdout);
     let parsed: Option<serde_json::Value> = stdout
         .lines()
         .rev()
-        .find_map(|l| serde_json::from_str(l).ok());
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("progress").is_none());
     Ok(EncodeInfo {
         device: parsed
             .as_ref()
@@ -282,13 +588,13 @@ pub fn encode_file(input: &Path, output: &Path) -> Result<EncodeInfo, String> {
     })
 }
 
-/// Encodes one library track into `<stem>.51.ac3`.
-pub fn encode_track(dir: &Path, filename: &str) -> Result<EncodeInfo, String> {
-    encode_file(&dir.join(filename), &ac3_path(dir, filename))
+/// Encodes one library track into its cached surround file for `layout`.
+pub fn encode_track(dir: &Path, filename: &str, layout: &Layout) -> Result<EncodeInfo, String> {
+    encode_file(&dir.join(filename), &surround_path(dir, filename, layout), layout)
 }
 
 /// Encodes many library tracks in a single Python process (loads HTDemucs onto GPU once).
-pub fn encode_batch(dir: &Path, filenames: &[String]) -> Result<(), String> {
+pub fn encode_batch(dir: &Path, filenames: &[String], layout: &Layout) -> Result<(), String> {
     if filenames.is_empty() {
         return Ok(());
     }
@@ -306,7 +612,7 @@ pub fn encode_batch(dir: &Path, filenames: &[String]) -> Result<(), String> {
             serde_json::json!({
                 "name": f,
                 "audio": dir.join(f),
-                "out": ac3_path(dir, f),
+                "out": surround_path(dir, f, layout),
             })
         })
         .collect();
@@ -314,18 +620,34 @@ pub fn encode_batch(dir: &Path, filenames: &[String]) -> Result<(), String> {
     let body = serde_json::to_string(&jobs).map_err(|e| e.to_string())?;
     fs::write(&manifest, body).map_err(|e| e.to_string())?;
 
+    let guard = crate::jobs::Guard::new(crate::jobs::Kind::Surround, format!("{} songs", filenames.len()));
     let status = Command::new(python())
         .arg("-I")
         .arg(&script)
         .arg("--batch")
         .arg(&manifest)
+        .arg("--layout")
+        .arg(layout.render_arg())
+        .arg("--progress")
         .stdin(Stdio::null())
-        .status()
-        .map_err(|e| e.to_string());
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())
+        .and_then(|mut child| {
+            if let Some(pipe) = child.stdout.take() {
+                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                    match progress_line(&line) {
+                        Some((frac, stage)) => guard.update(Some(frac), &stage),
+                        None => println!("{line}"),
+                    }
+                }
+            }
+            child.wait().map_err(|e| e.to_string())
+        });
     let _ = fs::remove_file(&manifest);
     match status? {
         s if s.success() => Ok(()),
-        s => Err(format!("batch 5.1 surround encoding failed: {s}")),
+        s => Err(format!("batch AI Surround encoding failed: {s}")),
     }
 }
 
@@ -363,8 +685,9 @@ impl SurroundEncoder {
                 q.front().cloned()
             };
             let Some(name) = next else { continue };
-            if available() && needs_encode(&dir, &name) {
-                let result = encode_track(&dir, &name);
+            let layout = target_layout();
+            if available() && needs_encode(&dir, &name, &layout) {
+                let result = encode_track(&dir, &name, &layout);
                 done(name.clone(), result);
             }
             let (lock, _) = &*jobs;
@@ -407,7 +730,7 @@ impl SurroundEncoder {
     }
 }
 
-/// `itmp setup-surround`: installs the isolated AI 5.1 surround venv (HTDemucs + SciPy + PyTorch CUDA)
+/// `itmp setup-surround`: installs the isolated AI Surround venv (HTDemucs + SciPy + PyTorch CUDA)
 /// and pre-downloads the 6-stem Transformer weights so encoding works immediately.
 pub fn setup() -> Result<(), String> {
     let home = surround_home();
@@ -444,7 +767,7 @@ pub fn setup() -> Result<(), String> {
     if torch_has_cuda() != Some(true) {
         if let Some(tag) = nvidia_cuda().and_then(torch_cuda_index) {
             let index = format!("https://download.pytorch.org/whl/{tag}");
-            eprintln!("Installing GPU PyTorch ({tag}) for AI 5.1...");
+            eprintln!("Installing GPU PyTorch ({tag}) for AI Surround...");
             let res = if has_uv {
                 let mut cmd = Command::new("uv");
                 cmd.args(["pip", "install", "--python"])
@@ -518,26 +841,215 @@ mod tests {
     #[test]
     fn sidecar_ac3_path_replaces_audio_extension() {
         let dir = Path::new("/tmp/music");
+        let five_one = Layout::default_51();
         assert_eq!(
-            ac3_path(dir, "Daft-Punk-Get-Lucky-4D7u5KF7SP8.webm"),
+            surround_path(dir, "Daft-Punk-Get-Lucky-4D7u5KF7SP8.webm", &five_one),
             PathBuf::from("/tmp/music/Daft-Punk-Get-Lucky-4D7u5KF7SP8.51.ac3")
         );
         assert_eq!(
-            ac3_path(dir, "01-Cmon.m4a"),
+            surround_path(dir, "01-Cmon.m4a", &five_one),
             PathBuf::from("/tmp/music/01-Cmon.51.ac3")
         );
+    }
+
+    /// Sink JSON in the shape `pactl -f json list sinks` prints.
+    fn sinks_json(name: &str, channel_map: &str, spec: &str) -> String {
+        format!(
+            r#"[{{"name":"{name}","sample_specification":"{spec}","channel_map":"{channel_map}"}},
+               {{"name":"alsa_output.analog-stereo","sample_specification":"s32le 2ch 48000Hz","channel_map":"front-left,front-right"}}]"#
+        )
+    }
+
+    fn detect(channel_map: &str, channels: usize) -> Layout {
+        let json = sinks_json("virtual", channel_map, &format!("float32le {channels}ch 48000Hz"));
+        sink_layout(&json, "virtual").expect("sink found")
+    }
+
+    const LAYOUTS: &[(&str, &str, &str, &str)] = &[
+        // (channel_map, label, tag, render map)
+        ("front-left,front-right", "2.0", "20", "front-left,front-right"),
+        ("front-left,front-right,lfe", "2.1", "21", "front-left,front-right,lfe"),
+        ("front-left,front-right,rear-left,rear-right", "4.0", "40", "front-left,front-right,rear-left,rear-right"),
+        (
+            "front-left,front-right,lfe,rear-left,rear-right",
+            "4.1",
+            "41",
+            "front-left,front-right,lfe,rear-left,rear-right",
+        ),
+        (
+            "front-left,front-right,front-center,lfe,rear-left,rear-right",
+            "5.1",
+            "51",
+            "front-left,front-right,front-center,lfe,rear-left,rear-right",
+        ),
+        (
+            "front-left,front-right,front-center,lfe,rear-center,rear-left,rear-right",
+            "6.1",
+            "61",
+            "front-left,front-right,front-center,lfe,rear-left,rear-center,rear-right",
+        ),
+        (
+            "front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right",
+            "7.1",
+            "71",
+            "front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right",
+        ),
+        (
+            "front-left,front-right,front-center,lfe,rear-left,rear-right,top-front-left,top-front-right",
+            "5.1.2",
+            "512",
+            "front-left,front-right,front-center,lfe,rear-left,rear-right,top-front-left,top-front-right",
+        ),
+        (
+            "front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right,top-front-left,top-front-right,top-rear-left,top-rear-right",
+            "7.1.4",
+            "714",
+            "front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right",
+        ),
+        (
+            "front-left,front-right,front-center,lfe,rear-left,rear-right,top-front-left,top-front-right,top-rear-left,top-rear-right",
+            "5.1.4",
+            "514",
+            "front-left,front-right,front-center,lfe,rear-left,rear-right,top-front-left,top-front-right",
+        ),
+        (
+            "front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right,top-front-left,top-front-right",
+            "7.1.2",
+            "712",
+            "front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right",
+        ),
+    ];
+
+    #[test]
+    fn detected_layouts_get_labels_tags_and_render_maps() {
+        for &(map, label, tag, render) in LAYOUTS {
+            let channels = map.split(',').count();
+            let layout = detect(map, channels);
+            assert_eq!(layout.label(), label, "label for {map}");
+            assert_eq!(layout.tag(), tag, "tag for {map}");
+            assert_eq!(layout.render_arg(), render, "render map for {label}");
+            assert!(layout.render_positions().len() <= MAX_RENDER_CHANNELS);
+            // The player recovers the same render map from the file name alone (stereo is never a tag).
+            if channels > 2 {
+                let from_name = Layout::from_tag(tag).expect("tag parses");
+                assert_eq!(from_name.render_positions(), layout.render_positions(), "round trip for {label}");
+            } else {
+                assert_eq!(Layout::from_tag(tag), None);
+            }
+        }
+    }
+
+    #[test]
+    fn only_5_1_keeps_the_ac3_file() {
+        let dir = Path::new("/music");
+        assert!(detect(LAYOUTS[4].0, 6).is_51());
+        assert_eq!(
+            surround_path(dir, "Song.flac", &detect(LAYOUTS[4].0, 6)),
+            PathBuf::from("/music/Song.51.ac3")
+        );
+        let seven_one = detect(LAYOUTS[6].0, 8);
+        assert!(!seven_one.is_51());
+        assert_eq!(surround_path(dir, "Song.flac", &seven_one), PathBuf::from("/music/Song.71.flac"));
+        assert_eq!(
+            surround_path(dir, "Song.flac", &detect(LAYOUTS[8].0, 12)),
+            PathBuf::from("/music/Song.714.flac")
+        );
+    }
+
+    #[test]
+    fn wide_layouts_render_bed_lfe_and_top_front_pair() {
+        let seven_one_four = detect(LAYOUTS[8].0, 12).render_positions();
+        assert_eq!(seven_one_four.len(), 8);
+        assert_eq!(seven_one_four[3], Pos::Lfe);
+        let five_one_four = detect(LAYOUTS[9].0, 10).render_positions();
+        assert_eq!(
+            five_one_four,
+            vec![
+                Pos::FrontLeft,
+                Pos::FrontRight,
+                Pos::FrontCenter,
+                Pos::Lfe,
+                Pos::RearLeft,
+                Pos::RearRight,
+                Pos::TopFrontLeft,
+                Pos::TopFrontRight,
+            ]
+        );
+    }
+
+    #[test]
+    fn two_lfe_entries_label_as_dot_two_and_unknown_names_count_as_bed() {
+        let two_lfe = Layout::from_pactl(&["front-left", "front-right", "front-center", "rear-left", "rear-right", "lfe", "lfe"]);
+        assert_eq!(two_lfe.label(), "5.2");
+        let unnamed = Layout::from_pactl(&["front-left", "front-right", "aux0"]);
+        assert_eq!(unnamed.label(), "3.0");
+        assert_eq!(unnamed.render_positions(), vec![Pos::FrontLeft, Pos::FrontRight, Pos::FrontCenter]);
+    }
+
+    #[test]
+    fn sink_without_channel_map_is_anonymous_channels() {
+        let json = r#"[{"name":"s","sample_specification":"s16le 8ch 48000Hz"}]"#;
+        let layout = sink_layout(json, "s").expect("sink found");
+        assert_eq!(layout.positions, vec![Pos::Aux; 8]);
+        assert_eq!(layout.label(), "8.0");
+        assert_eq!(sink_layout(json, "missing"), None);
+        assert_eq!(sink_layout("not json", "s"), None);
+    }
+
+    #[test]
+    fn array_channel_maps_parse_too() {
+        let json = r#"[{"name":"s","sample_specification":"float32le 4ch 48000Hz",
+                        "channel_map":["front-left","front-right","rear-left","rear-right"]}]"#;
+        assert_eq!(sink_layout(json, "s").expect("sink").label(), "4.0");
+    }
+
+    #[test]
+    fn output_is_surround_only_above_stereo() {
+        assert!(!output_is_surround_for(Some(&detect(LAYOUTS[0].0, 2))));
+        assert!(output_is_surround_for(Some(&detect(LAYOUTS[1].0, 3))));
+        assert!(output_is_surround_for(None));
+    }
+
+    #[test]
+    fn flac_name_gives_the_channel_order_back() {
+        assert_eq!(
+            flac_positions(Path::new("/music/Song.71.flac")).map(|v| v.len()),
+            Some(8)
+        );
+        assert_eq!(flac_positions(Path::new("/music/Song.21.flac")).map(|v| v.len()), Some(3));
+        assert_eq!(flac_positions(Path::new("/music/Song.51.ac3")), None);
+        assert_eq!(flac_positions(Path::new("/music/Mr.Brightside.flac")), None);
+        assert_eq!(flac_positions(Path::new("/music/Track.2.flac")), None);
+        assert_eq!(flac_positions(Path::new("/music/Song.71.wav")), None);
+    }
+
+    #[test]
+    fn default_positions_follow_ffmpeg_order() {
+        assert_eq!(default_positions(6), Layout::default_51().positions);
+        assert_eq!(default_positions(4).len(), 4);
+        assert_eq!(default_positions(10), vec![Pos::Aux; 10]);
+    }
+
+    #[test]
+    fn progress_lines_are_separated_from_the_result() {
+        assert_eq!(progress_line(r#"{"progress": 0.5, "stage": "Mixing"}"#), Some((0.5, "Mixing".into())));
+        assert_eq!(progress_line(r#"{"device": "cuda"}"#), None);
+        assert_eq!(progress_line("[1/3] AI 5.1 AC-3: x ..."), None);
     }
 }
 
 #[cfg(test)]
 mod output_tests {
+    use super::*;
+
     #[test]
-    fn reads_default_sink_channels() {
-        let json = r#"[{"name":"virtual_ac3","sample_specification":"float32le 6ch 48000Hz"},
-                       {"name":"alsa_output.analog-stereo","sample_specification":"s32le 2ch 48000Hz"}]"#;
-        assert_eq!(super::sink_channels(json, "virtual_ac3"), Some(6));
-        assert_eq!(super::sink_channels(json, "alsa_output.analog-stereo"), Some(2));
-        assert_eq!(super::sink_channels(json, "missing"), None);
-        assert_eq!(super::sink_channels("not json", "x"), None);
+    fn reads_default_sink_layout() {
+        let json = r#"[{"name":"virtual_ac3","sample_specification":"float32le 6ch 48000Hz",
+                        "channel_map":"front-left,front-right,front-center,lfe,rear-left,rear-right"},
+                       {"name":"alsa_output.analog-stereo","sample_specification":"s32le 2ch 48000Hz",
+                        "channel_map":"front-left,front-right"}]"#;
+        assert_eq!(sink_layout(json, "virtual_ac3").map(|l| l.label()), Some("5.1".to_string()));
+        assert_eq!(sink_layout(json, "alsa_output.analog-stereo").map(|l| l.label()), Some("2.0".to_string()));
+        assert_eq!(sink_layout(json, "missing"), None);
     }
 }
