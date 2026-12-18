@@ -1,6 +1,6 @@
 # Pear Music
 
-Pear Music is a free music player for Windows and Linux (iPhone coming soon) that looks like Apple Music, finds and downloads songs from YouTube Music and SoundCloud, and shows synced, karaoke-style lyrics.
+Pear Music is a free music player for Windows, Linux and iPhone that looks like Apple Music, finds and downloads songs from YouTube Music and SoundCloud, and shows synced, karaoke-style lyrics.
 
 What sets it apart: Cinema lyric videos, an EQ and effects, crossfade, listening stats, and it plays your own files too.
 
@@ -26,9 +26,11 @@ What sets it apart: Cinema lyric videos, an EQ and effects, crossfade, listening
 
 ### iPhone
 
-iPhone support is coming via [SideStore](https://sidestore.io). It's a one-time setup, then the app installs and updates itself.
+[Install Pear Music with SideStore](ios/README.md#install-on-iphone-with-sidestore-free) on iOS 17 or later. Once SideStore is set up, add the [Pear Music source](https://raw.githubusercontent.com/willssOne/itmp/main/sidestore/source.json) to get updates.
 
-Pear Music updates itself when a new version is out.
+To copy music or control playback, open **Settings → Devices → Pair a phone** on the desktop and [enter the code on your iPhone](ios/README.md#devices-and-listen-together).
+
+Windows and Linux check for updates automatically.
 
 ## What you can do
 

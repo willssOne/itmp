@@ -61,12 +61,14 @@ install before the seven-day signature expires.
 
 ## USB import
 
+For wireless copies, use [PC Library](#devices-and-listen-together). The optional Linux USB helper still works over a cable.
+
 Install the iPhone app update (1.1 or later) and open it once. On Arch,
 install libimobiledevice, usbmuxd, libplist, gcc, pkgconf, python, python-gobject, gtk4, ffmpeg
 and zenity. Run `bash ios/linux/install.sh` once from this checkout.
 
 1. Connect one unlocked, trusted iPhone by USB.
-2. Launch **Pear Music USB** on Linux. Search your desktop tracks, tick
+2. In desktop **Settings → Devices → USB transfer**, click **Choose songs**. You can also run `~/.local/bin/pear-music-usb`. Search your desktop tracks, tick
    songs and press **Send to iPhone**. Other files opens a file picker.
 3. Return to Library on the phone. Version 1.2 checks for new songs every
    three seconds while active. On 1.1 tap the computer icon and Refresh library.
@@ -133,46 +135,26 @@ tap a lyric, change EQ, then reopen the app to verify persistence.
 
 ## Devices and Listen Together
 
-On Linux use **Pear Music Connect** instead of the standard desktop launcher
-for a shared session. It opens the desktop player and a private QR code.
-On iPhone open **Home → Devices** (the AirPlay-style symbol) → **Pair PC**.
-Allow camera and local network access and scan the code. The PC may use
-Ethernet if the phone's Wi-Fi is on the same local subnet.
+Use desktop 1.4.0 or later and iPhone 2.4 or later on the same trusted local network. Pairing and audio use unencrypted HTTP. Keep the code private and avoid public Wi-Fi.
+
+1. Open **Settings → Devices → Pair a phone** on the PC.
+2. On the iPhone, open **Devices**, allow local network access and select the PC under **Nearby PCs**. On Windows or if the PC isn't listed, enter the address and port shown on the desktop and tap **Connect to address**.
+3. Enter the six-digit code within two minutes. Pear Music remembers the PC and can reconnect automatically.
+4. Open **PC Library** to copy songs to your iPhone. The copies stay in your library when you disconnect.
 
 The phone now controls the desktop queue. Use the mini player or Devices
 sheet to change tracks. The sliders in Devices seek and adjust PC volume.
 Previous follows the desktop rule of restarting a track after four seconds.
 Select **Listen together** to hear the current track on both devices.
-The PC provides temporary AAC audio over the LAN. Loading can take several
+The PC streams audio over the local network. Loading can take several
 seconds on each new track. The phone follows the desktop clock and corrects
 drift. Move Phone timing to the right if the iPhone is behind. Bluetooth
 latency, network delays, iOS suspension and buffering can affect sync.
 Keep the app open. The PC's EQ and other output effects aren't transmitted.
 
 Select **This iPhone** to disconnect, or tap a local song to switch to local
-playback. Pairing is in memory. Restart Connect for a new QR code. Closing
-the desktop player ends the session. The regular launcher never starts the
-bridge. The Connect launcher binds TCP 5000 on the default private IPv4
-interface, restricts clients to its local subnet and uses a fresh TLS
-certificate and random session token. The code contains the token and
-certificate fingerprint. Keep it private. No cloud account is used.
+playback. Use **Forget** on the phone to clear the saved connection. To revoke access, remove the phone in desktop **Settings → Devices**.
 
-### Building the optional Linux companion
-
-Use a working Pear Music desktop source tree with the native player and
-its Rust dependencies cached. From the iPhone checkout, run:
-
-```sh
-bash ios/connect/build.sh /path/to/desktop/itmp
-bash ios/connect/install.sh
-/usr/bin/python3 -B ios/connect/test_bridge.py
-```
-
-The build stages a copy under ~/.cache/pear-connect, adds a private Unix
-socket to the playback loop, and installs a separate executable. It needs
-the desktop build dependencies, mold, Python 3, GTK 4 with PyGObject, iproute2,
-ffmpeg, OpenSSL, qrencode and zenity. The smoke test uses a temporary library,
-two silent tracks and loopback TLS. iOS 26.1+ uses the native tab accessory.
 For local iOS builds use Xcode 26.3 or later.
 
 In Songs, tap **… → Edit Song** to fix the artist, album or title, pick a
