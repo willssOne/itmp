@@ -280,16 +280,32 @@ impl Player {
             card = card.child(device_row(i, d, online, now, confirming, cx));
         }
 
-        card.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .px(px(14.))
-                .py(px(10.))
-                .child(div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text2()).child("Old apps"))
-                .child(div().text_size(px(11.5)).text_color(text3()).child("Pear Music Connect and Pear Music USB are no longer needed.")),
-        )
+        #[cfg(target_os = "linux")]
+        if let Some(home) = std::env::var_os("HOME") {
+            let bin = std::path::PathBuf::from(home).join(".local/bin");
+            let picker = bin.join("pear-music-usb");
+            if picker.is_file() && bin.join("pear-send").is_file() {
+                card = card.child(
+                    group_row("USB transfer", Some("Connect an unlocked iPhone by cable and trust this PC".into())).child(
+                        soft_button("dev-usb", None, "Choose songs").on_click(cx.listener(move |this, _, _, cx| {
+                            match crate::proc::cmd(&picker).spawn() {
+                                Ok(mut child) => {
+                                    std::thread::spawn(move || {
+                                        let _ = child.wait();
+                                    });
+                                }
+                                Err(e) => {
+                                    this.eng.set_notice(format!("Could not open USB transfer: {e}"));
+                                    cx.notify();
+                                }
+                            }
+                        })),
+                    ),
+                );
+            }
+        }
+
+        card.child(group_row("Wireless transfers", Some("Use PC Library on your iPhone to copy songs over a trusted network".into())))
     }
 
     /// Opens the pairing card with a fresh code, and starts the once-a-second repaint.
