@@ -453,6 +453,7 @@ enum ButtonAction {
     CrossfadeStep(i8),
     ToggleCrossfadeSmart,
     ToggleCrossfadeBeatmatch,
+    ToggleAiTransitions,
     EqFadeStep(i8),
     FxFadeStep(i8),
     UwCutoff(i8),
@@ -671,6 +672,8 @@ struct App {
     library_filter: String,
     ab_loop: qol::AbLoop,
     xf: xfade::State,
+    /// A transition being previewed in the Mix editor; it applies to its pair before the saved ones.
+    preview_override: Option<transitions::CustomTransition>,
     sleep_timer: qol::SleepTimer,
     muted_volume: Option<i32>,
     show_help: bool,
@@ -876,6 +879,7 @@ impl App {
             library_filter: String::new(),
             ab_loop: qol::AbLoop::default(),
             xf: xfade::State::default(),
+            preview_override: None,
             sleep_timer: qol::SleepTimer::default(),
             muted_volume: None,
             show_help: false,
@@ -1963,6 +1967,10 @@ impl App {
 
     fn play_filename_internal(&mut self, fname: &str, record_history: bool, rebuild_up: bool) {
         let fade = self.xf.pending.take();
+        // A previewed transition has played its pass once its incoming song starts.
+        if self.preview_override.as_ref().is_some_and(|p| p.to == fname) {
+            self.preview_override = None;
+        }
         let full = self.dir.join(fname);
         if !full.is_file() {
             self.set_notice(format!("File missing: {fname}"));
@@ -3172,6 +3180,11 @@ impl App {
                 "DSP".into(),
                 format!("Crossfade Beatmatch: toggle (now {})", on(self.crossfade_beatmatch())),
                 ButtonAction::ToggleCrossfadeBeatmatch,
+            ));
+            all.push((
+                "DSP".into(),
+                format!("AI Transitions: toggle (now {})", on(self.ai_transitions_on())),
+                ButtonAction::ToggleAiTransitions,
             ));
         }
 
@@ -4496,6 +4509,55 @@ impl App {
         self.request_track(job);
     }
 
+    /// Mix editor preview: plays the outgoing song from a few seconds before `t.out_at`, then
+    /// performs the transition exactly as it would play in the queue. `t` applies to its pair
+    /// for this one pass (even when it is not saved yet); the queue only gains `t.to` as next.
+    fn preview_transition(&mut self, t: &transitions::CustomTransition) {
+        if !self.dir.join(&t.from).is_file() || !self.dir.join(&t.to).is_file() {
+            self.set_notice("Preview needs both songs in the library");
+            return;
+        }
+        self.preview_override = Some(t.clone());
+        self.replan_next();
+        if self.queue.front().map(String::as_str) != Some(t.to.as_str()) {
+            self.queue.push_front(t.to.clone());
+        }
+        let start = (t.out_at - 6.0).max(0.0);
+        if self.player.current_file.as_deref() == Some(t.from.as_str()) {
+            self.player.seek_abs(start);
+        } else {
+            self.play_filename_internal(&t.from, true, true);
+            self.player.seek_abs(start);
+        }
+        let note = if self.crossfade_secs() == 0 { " (crossfade is off: turn it on to hear the mix)" } else { "" };
+        self.set_notice(format!("Preview: {} → {}{note}", t.from, t.to));
+    }
+
+    /// The user's transition for `from` → `to`: the one being previewed, else the saved one.
+    fn active_custom(&self, from: &str, to: &str) -> Option<transitions::CustomTransition> {
+        match &self.preview_override {
+            Some(p) if p.from == from && p.to == to => Some(p.clone()),
+            _ => transitions::find(&self.lib.transitions, from, to).cloned(),
+        }
+    }
+
+    pub fn ai_transitions_on(&self) -> bool {
+        self.lib.ai_transitions
+    }
+
+    pub fn toggle_ai_transitions(&mut self) {
+        let on = self.edit(|lib| {
+            lib.ai_transitions = !lib.ai_transitions;
+            lib.ai_transitions
+        });
+        self.replan_next();
+        self.set_notice(if on {
+            "AI transitions on: each song pair gets a DJ-style mix"
+        } else {
+            "AI transitions off: songs use the plain or smart crossfade"
+        });
+    }
+
     fn start_album_download_track(&mut self, idx: usize, auto_play: bool) {
         let Some(det) = self.album_detail.as_ref() else {
             return;
@@ -4980,6 +5042,7 @@ impl App {
             ButtonAction::CrossfadeStep(d) => self.crossfade_step(d),
             ButtonAction::ToggleCrossfadeSmart => self.toggle_crossfade_smart(),
             ButtonAction::ToggleCrossfadeBeatmatch => self.toggle_crossfade_beatmatch(),
+            ButtonAction::ToggleAiTransitions => self.toggle_ai_transitions(),
             ButtonAction::EqFadeStep(d) => self.eq_fade_step(d),
             ButtonAction::FxFadeStep(d) => self.fx_fade_step(d),
             ButtonAction::UwCutoff(d) => {

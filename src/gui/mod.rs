@@ -26,6 +26,7 @@ mod stats;
 mod studio;
 mod style;
 mod thumbs;
+mod transitions;
 
 use std::{
     cell::{Cell, RefCell},
@@ -244,6 +245,10 @@ pub struct Player {
     eq_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     ctx_menu: Option<overlays::CtxMenu>,
     popover: Option<overlays::Popover>,
+    /// The Mix editor sheet, while open (see `transitions.rs`).
+    mix: Option<transitions::MixEditor>,
+    /// Waveforms and beat grids the Mix editor has loaded.
+    mix_cache: transitions::MixCache,
     /// Song to add to the playlist being created from a song's menu.
     popover_pending_file: Option<String>,
     edit: edit::EditFx,
@@ -469,6 +474,8 @@ impl Player {
             eq_bounds: Rc::new(RefCell::new(vec![Bounds::default(); crate::eq::BANDS])),
             ctx_menu: None,
             popover: None,
+            mix: None,
+            mix_cache: Default::default(),
             popover_pending_file: None,
             edit: edit::EditFx::new(),
             genius_marks: None,
@@ -725,6 +732,7 @@ impl Player {
     /// Esc: close the top-most thing that is open, else step back a page.
     fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
         if self.ctx_menu.take().is_some() || self.popover.take().is_some() {
+        } else if self.mix.take().is_some() {
         } else if self.eng.show_help {
             self.eng.show_help = false;
         } else if self.eng.genius_popup.is_some() {
@@ -900,6 +908,7 @@ impl Player {
                     self.open_ctx_menu(f, gpui::point(px(700.), px(300.)), cx);
                 }
             }
+            "mixedit" => self.mix_test_open(cx),
             "more" => self.open_popover(overlays::PopKind::More, gpui::point(px(1300.), px(60.)), cx),
             "back" => self.nav_back(cx),
             "quit" => cx.quit(),

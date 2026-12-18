@@ -3,6 +3,7 @@
 //!
 //! Everything comes from one streaming decode, cached as `<song>.dna.json`.
 
+use crate::transitions::{CustomTransition, Curve, Style};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -21,7 +22,13 @@ const ONSET_DELAY: f64 = FFT_N as f64 / 2.0 / SR as f64;
 /// Pitch needs finer frequency steps than rhythm: a longer window, taken less often.
 const KEY_N: usize = 8192;
 const KEY_EVERY: usize = 8;
-const DNA_VERSION: u32 = 3;
+const DNA_VERSION: u32 = 4;
+/// Energy and vocal presence are kept per segment of about half a second.
+const SEG_HOPS: usize = 22;
+const SEG_SEC: f64 = SEG_HOPS as f64 * HOP_SEC;
+/// Where a voice's energy mostly sits, against the band that counts as the whole mix.
+const VOICE_HZ: (f32, f32) = (300.0, 3000.0);
+const FULL_HZ: (f32, f32) = (50.0, 5000.0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SongDna {
@@ -43,6 +50,17 @@ pub struct SongDna {
     pub outro_start: f64,
     /// Tonic pitch class 0..12 (C = 0) and whether it is a minor key.
     pub key: Option<(u8, bool)>,
+    /// Loudness per segment of `SEG_SEC` seconds; 1.0 is a typical loud part, capped at 1.5.
+    #[serde(default)]
+    pub energy: Vec<f32>,
+    /// Vocal presence per segment, 0..1: the share of the mix in the voice band, weighted by
+    /// how tonal it is (sung lines are tonal; drums and hiss are not).
+    #[serde(default)]
+    pub vocal: Vec<f32>,
+    /// Phrase starts in seconds: every 8 bars from the first downbeat, moved to a bar where
+    /// the energy changes.
+    #[serde(default)]
+    pub phrases: Vec<f64>,
 }
 
 impl SongDna {
@@ -54,6 +72,36 @@ impl SongDna {
         self.downbeat_offset
             .is_some_and(|o| i >= o && (i - o) % 4 == 0 || i < o && (o - i) % 4 == 0)
     }
+
+    /// Bar lines (the downbeats) in seconds.
+    pub fn downbeats(&self) -> Vec<f64> {
+        self.beats.iter().enumerate().filter(|(i, _)| self.is_downbeat(*i)).map(|(_, t)| *t).collect()
+    }
+
+    /// Length of a bar in seconds (a 4/4 guess when the tempo is unknown).
+    pub fn bar(&self) -> f64 {
+        self.bpm.map_or(2.0, |b| 240.0 / b)
+    }
+
+    /// Mean loudness over `from..to` seconds.
+    pub fn energy_between(&self, from: f64, to: f64) -> f32 {
+        seg_mean(&self.energy, from, to)
+    }
+
+    /// Mean vocal presence over `from..to` seconds (0 when the song has no estimate).
+    pub fn vocal_between(&self, from: f64, to: f64) -> f32 {
+        seg_mean(&self.vocal, from, to)
+    }
+}
+
+/// Mean of a per-segment track over `from..to` seconds; 0 when the track has no such span.
+fn seg_mean(track: &[f32], from: f64, to: f64) -> f32 {
+    let a = (from.max(0.0) / SEG_SEC) as usize;
+    let b = ((to.max(0.0) / SEG_SEC).ceil() as usize).min(track.len());
+    if b <= a {
+        return 0.0;
+    }
+    track[a..b].iter().sum::<f32>() / (b - a) as f32
 }
 
 fn dna_path(dir: &Path, filename: &str) -> Option<PathBuf> {
@@ -172,6 +220,8 @@ struct Analyzer {
     flux: Vec<f32>,
     /// Onsets of the bass alone.
     low: Vec<f32>,
+    /// Per frame: voice-band share of the mix times how tonal the voice band is.
+    vox: Vec<f32>,
     chroma: [f64; 12],
 }
 
@@ -196,6 +246,7 @@ impl Default for Analyzer {
             env: Vec::new(),
             flux: Vec::new(),
             low: Vec::new(),
+            vox: Vec::new(),
             chroma: [0.0; 12],
         }
     }
@@ -217,22 +268,38 @@ impl Analyzer {
         // Onset flux over ~50 Hz..5 kHz.
         let bin_hz = SR as f32 / FFT_N as f32;
         let (flux_lo, flux_hi) = ((50.0 / bin_hz) as usize, (5000.0 / bin_hz) as usize);
+        let (voice_lo, voice_hi) = ((VOICE_HZ.0 / bin_hz) as usize, (VOICE_HZ.1 / bin_hz) as usize);
+        let (full_lo, full_hi) = ((FULL_HZ.0 / bin_hz) as usize, (FULL_HZ.1 / bin_hz) as usize);
         let seg = &self.pending[at..at + FFT_N];
         let rms = (seg.iter().map(|s| s * s).sum::<f32>() / FFT_N as f32).sqrt();
         self.env.push(rms);
         load(&mut self.re, &mut self.im, seg, &self.window);
         fft(&mut self.re, &mut self.im);
         let (mut fl, mut low) = (0.0f32, 0.0f32);
+        let (mut voice_p, mut full_p, mut voice_ln, mut voice_lin) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         for b in 0..FFT_N / 2 {
-            let mag = (1.0 + 20.0 * (self.re[b] * self.re[b] + self.im[b] * self.im[b]).sqrt()).ln();
+            let power = self.re[b] * self.re[b] + self.im[b] * self.im[b];
+            let mag = (1.0 + 20.0 * power.sqrt()).ln();
             if (flux_lo..flux_hi).contains(&b) {
                 fl += (mag - self.prev[b]).max(0.0);
             }
             if (2..8).contains(&b) {
                 low += (mag - self.prev[b]).max(0.0);
             }
+            if (voice_lo..voice_hi).contains(&b) {
+                voice_p += power;
+                voice_ln += (mag + 1e-3).ln();
+                voice_lin += mag + 1e-3;
+            }
+            if (full_lo..full_hi).contains(&b) {
+                full_p += power;
+            }
             self.prev[b] = mag;
         }
+        // Tonal = the voice band is peaky (flatness well below 1); noise and drums are flat.
+        let n = (voice_hi - voice_lo).max(1) as f32;
+        let tonal = (1.0 - (voice_ln / n).exp() / (voice_lin / n).max(1e-9)).clamp(0.0, 1.0);
+        self.vox.push(if full_p > 1e-9 { (voice_p / full_p).min(1.0) * tonal } else { 0.0 });
         self.flux.push(fl);
         self.low.push(low);
         if (self.flux.len() - 1) % KEY_EVERY == 0 && rms > 0.01 && self.pending.len() >= at + KEY_N {
@@ -284,6 +351,27 @@ impl Analyzer {
         let (bpm, beats, conf) = beat_grid(flux, first, last);
 
         let downbeat_offset = self.downbeat(&beats);
+
+        // --- Energy and vocals per segment ----------------------------------------------
+        let segs = frames.div_ceil(SEG_HOPS);
+        let (mut energy, mut vocal) = (Vec::with_capacity(segs), Vec::with_capacity(segs));
+        for k in 0..segs {
+            let r = k * SEG_HOPS..((k + 1) * SEG_HOPS).min(frames);
+            let w: f32 = env[r.clone()].iter().sum();
+            energy.push(w / r.len() as f32);
+            let v = if w > 1e-6 {
+                env[r.clone()].iter().zip(&self.vox[r]).map(|(e, v)| e * v).sum::<f32>() / w
+            } else {
+                0.0
+            };
+            vocal.push(v);
+        }
+        let loud = p90(&energy);
+        for e in &mut energy {
+            *e = (*e / loud).min(1.5);
+        }
+        let phrases = phrase_points(&beats, downbeat_offset, &energy);
+
         Some(SongDna {
             version: DNA_VERSION,
             dur,
@@ -296,6 +384,9 @@ impl Analyzer {
             music_end,
             outro_start: at(full_out).min(music_end),
             key: detect_key(&self.chroma),
+            energy,
+            vocal,
+            phrases,
         })
     }
 
@@ -333,6 +424,41 @@ fn smooth_env(env: &[f32], half: usize) -> Vec<f32> {
         .map(|i| {
             let (a, b) = (i.saturating_sub(half), (i + half + 1).min(n));
             ((pre[b] - pre[a]) / (b - a) as f64) as f32
+        })
+        .collect()
+}
+
+/// The 90th percentile of the non-silent values (1.0 when there are none): a song's loud level.
+fn p90(v: &[f32]) -> f32 {
+    let mut s: Vec<f32> = v.iter().copied().filter(|x| *x > 1e-4).collect();
+    if s.is_empty() {
+        return 1.0;
+    }
+    s.sort_by(f32::total_cmp);
+    s[s.len() * 9 / 10]
+}
+
+/// Phrase starts: every 8 bars from the first downbeat, each moved by up to a bar to the bar
+/// where the energy changes most (phrases tend to start where the level steps up or down).
+fn phrase_points(beats: &[f64], offset: Option<usize>, energy: &[f32]) -> Vec<f64> {
+    let Some(o) = offset else { return Vec::new() };
+    let downs: Vec<f64> = beats.iter().skip(o % 4).step_by(4).copied().collect();
+    if downs.len() < 2 || downs[1] <= downs[0] {
+        return Vec::new();
+    }
+    let bar = downs[1] - downs[0];
+    let change = |j: usize| -> f32 {
+        let t = downs[j];
+        (seg_mean(energy, t, t + bar) - seg_mean(energy, t - bar, t)).abs()
+    };
+    (0..downs.len())
+        .step_by(8)
+        .map(|k| {
+            let score = |j: usize| change(j) - 0.02 * j.abs_diff(k) as f32;
+            let best = (k.saturating_sub(1)..=(k + 1).min(downs.len() - 1))
+                .max_by(|x, y| score(*x).total_cmp(&score(*y)))
+                .unwrap_or(k);
+            downs[best]
         })
         .collect()
 }
@@ -534,6 +660,34 @@ pub struct Transition {
     /// Swap the bass between the songs (incoming bass held back, then handed over).
     pub bass_swap: bool,
     pub note: String,
+    /// The style the mix was planned as (a plain fade or a bass swap from `plan`).
+    pub style: Style,
+    /// Gain and filter automation over the overlap, for the styles that need more than a fade.
+    pub auto: Automation,
+}
+
+/// What a style does over the overlap beyond the bass handover: curves are in overlap time
+/// (0..1) and empty curves mean the style's default.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Automation {
+    /// Outgoing gain (empty = equal-power fade out).
+    pub out_gain: Curve,
+    /// Incoming gain (empty = equal-power fade in).
+    pub in_gain: Curve,
+    /// Outgoing high-pass cutoff in Hz (empty = none).
+    pub out_hp: Curve,
+    /// Incoming low-pass cutoff in Hz (empty = none).
+    pub in_lp: Curve,
+    /// Echo out: the outgoing song's last beat keeps repeating under the incoming one.
+    pub echo: Option<Echo>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Echo {
+    /// Repeat time in song seconds (one beat).
+    pub delay: f64,
+    /// How much of each repeat is fed back into the next (0..1).
+    pub feedback: f32,
 }
 
 /// `secs` is the user's crossfade length (like Spotify's slider); `smart` lets the songs'
@@ -556,6 +710,8 @@ pub fn plan(
             tempo: None,
             bass_swap: false,
             note: note.into(),
+            style: Style::Crossfade,
+            auto: Automation::default(),
         }
     };
     let (true, Some(a), Some(b)) = (smart, a, b) else {
@@ -652,6 +808,322 @@ pub fn plan(
         tempo: tempo_sync,
         bass_swap,
         note: why.join(", "),
+        style: if bass_swap { Style::BassSwap } else { Style::Crossfade },
+        auto: Automation::default(),
+    }
+}
+
+/// The transition for one pair, in order of precedence: the user's own transition for the
+/// pair (`custom`), the AI planner when `ai` is on and both songs have DNA, else `plan`.
+/// With `ai` off and no custom transition this is exactly `plan`.
+pub fn plan_pair(
+    a_dur: f64,
+    a: Option<&SongDna>,
+    b: Option<&SongDna>,
+    secs: f64,
+    smart: bool,
+    beatmatch: bool,
+    ai: bool,
+    custom: Option<&CustomTransition>,
+) -> Transition {
+    if let Some(t) = custom {
+        return from_custom(t, a_dur, a, b, beatmatch);
+    }
+    if let (true, Some(a), Some(b)) = (ai, a, b) {
+        return ai_plan(a_dur, a, b, secs, beatmatch);
+    }
+    plan(a_dur, a, b, secs, smart, beatmatch)
+}
+
+/// The user's transition for a pair. Its times are used as they are; the style supplies the
+/// automation unless the user drew their own gain curves. `Auto` lets the DNA pick the style.
+pub fn from_custom(t: &CustomTransition, a_dur: f64, a: Option<&SongDna>, b: Option<&SongDna>, beatmatch: bool) -> Transition {
+    let style = match (t.style, a, b) {
+        (Style::Auto, Some(a), Some(b)) => pick(&facts(a, b, beatmatch), beatmatch, beat_sync(a, b)),
+        (Style::Auto, _, _) => Style::Crossfade,
+        (s, _, _) => s,
+    };
+    let fire = t.out_at.max(0.0);
+    let room = if a_dur > 0.0 { (a_dur - fire).max(0.5) } else { f64::INFINITY };
+    let overlap = if style == Style::Cut { 0.0 } else { t.length.max(0.0).min(room) };
+    // The two songs share a tempo only when the user asked for it and both tempos are known.
+    let tempo = match (t.beatmatch, a, b) {
+        (true, Some(a), Some(b)) => match (a.bpm, b.bpm, fold_ratio(a, b)) {
+            (Some(x), Some(_), Some(r)) if (r - 1.0).abs() > 0.004 => Some((x, x * r)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let bass_swap = style == Style::BassSwap || (tempo.is_some() && style == Style::Crossfade);
+    let mut auto = automation(style, overlap, beat_of(a));
+    if !t.out_gain.0.is_empty() {
+        auto.out_gain = t.out_gain.clone();
+    }
+    if !t.in_gain.0.is_empty() {
+        auto.in_gain = t.in_gain.clone();
+    }
+    Transition {
+        fire_at: fire,
+        overlap,
+        b_start: t.in_at.max(0.0),
+        tempo,
+        bass_swap,
+        note: format!("Custom: {}", style.label()),
+        style,
+        auto,
+    }
+}
+
+fn beat_of(a: Option<&SongDna>) -> f64 {
+    a.and_then(|a| a.bpm).map_or(0.5, |bpm| 60.0 / bpm)
+}
+
+fn beat_sync(a: &SongDna, b: &SongDna) -> bool {
+    !a.beats.is_empty() && !b.beats.is_empty()
+}
+
+/// The tempo ratio of `b` against `a`, folded so half and double time count as the same.
+fn fold_ratio(a: &SongDna, b: &SongDna) -> Option<f64> {
+    match (a.bpm, b.bpm) {
+        (Some(x), Some(y)) if a.beat_conf >= 0.25 && b.beat_conf >= 0.25 => {
+            let mut r = y / x;
+            while r > 1.41 {
+                r /= 2.0;
+            }
+            while r < 0.707 {
+                r *= 2.0;
+            }
+            Some(r)
+        }
+        _ => None,
+    }
+}
+
+/// The signals the style rules read, all from the two songs' DNA.
+struct Facts {
+    /// Beat-matchable: tempos within the beatmatch tolerance.
+    matched: bool,
+    /// Tempos too far apart to match by stretching.
+    clash: bool,
+    /// Key compatibility, 0..1 (see `key_compat`).
+    kc: f32,
+    /// The outgoing song stops at full level, with no fade.
+    abrupt: bool,
+    /// The incoming song starts at full level.
+    hard_in: bool,
+    /// The incoming song's first bars are loud.
+    hot_in: bool,
+    /// A long fade-out or a long fade-in: the mix should be slow and filtered.
+    ambient: bool,
+    /// The outgoing song ends loud on a bar line.
+    strong_end: bool,
+    beats: bool,
+}
+
+fn facts(a: &SongDna, b: &SongDna, beatmatch: bool) -> Facts {
+    let ratio = fold_ratio(a, b);
+    let end = a.music_end;
+    let tol = if beatmatch { 0.10 } else { 0.06 };
+    let loud_end = a.energy_between(end - 2.0, end) >= 0.6;
+    Facts {
+        matched: ratio.is_some_and(|r| (r - 1.0).abs() <= tol),
+        clash: ratio.is_some_and(|r| (r - 1.0).abs() > 0.12),
+        kc: key_compat(a.key, b.key),
+        abrupt: a.outro_len() < 0.5 && loud_end,
+        hard_in: b.intro_ramp < 0.5,
+        hot_in: b.energy_between(b.lead_in, b.lead_in + 4.0) >= 0.75,
+        ambient: a.outro_len() >= 6.0 || b.intro_ramp >= 4.0,
+        strong_end: loud_end && ends_on_bar(a),
+        beats: beat_sync(a, b),
+    }
+}
+
+/// The style rules, first match wins:
+/// Cut (abrupt ending at full level into a hard start), Rise (a loud hard start),
+/// FilterSweep (long ambient fade), BassSwap (matched tempo and key), EchoOut (tempos or
+/// keys clash, or the outgoing ends loud on a bar), else a plain Crossfade.
+fn pick(f: &Facts, beatmatch: bool, beats: bool) -> Style {
+    if f.abrupt && f.hard_in {
+        Style::Cut
+    } else if f.hard_in && f.hot_in {
+        Style::Rise
+    } else if f.ambient {
+        Style::FilterSweep
+    } else if beatmatch && f.matched && f.kc >= 0.45 && beats {
+        Style::BassSwap
+    } else if f.clash || f.kc < 0.3 || f.strong_end {
+        Style::EchoOut
+    } else {
+        Style::Crossfade
+    }
+}
+
+/// Whether the outgoing song's last beat is a bar line.
+fn ends_on_bar(a: &SongDna) -> bool {
+    let end = a.music_end;
+    a.beats
+        .iter()
+        .enumerate()
+        .min_by(|x, y| (x.1 - end).abs().total_cmp(&(y.1 - end).abs()))
+        .is_some_and(|(i, t)| a.is_downbeat(i) && (t - end).abs() < a.bar() / 4.0)
+}
+
+/// The bar line nearest `t` (within half a bar), preferring a phrase start within a bar.
+fn snap_bar(a: &SongDna, t: f64) -> f64 {
+    let bar = a.bar();
+    let near = a
+        .downbeats()
+        .into_iter()
+        .filter(|d| (d - t).abs() <= bar / 2.0)
+        .min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs()));
+    let Some(best) = near else { return t };
+    a.phrases
+        .iter()
+        .copied()
+        .filter(|p| (p - t).abs() <= bar)
+        .min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs()))
+        .unwrap_or(best)
+}
+
+/// The first bar line of the incoming song at or after its lead-in (within 8 beats), as the
+/// classic planner picks it.
+fn first_bar(b: &SongDna) -> f64 {
+    if b.beats.is_empty() {
+        return (b.lead_in - 0.05).max(0.0);
+    }
+    let first = b.beats.iter().position(|t| *t >= b.lead_in - 0.1).unwrap_or(0);
+    let i = (first..(first + 8).min(b.beats.len())).find(|&i| b.is_downbeat(i)).unwrap_or(first);
+    b.beats[i]
+}
+
+/// How much the two songs' voices sit on top of each other over the overlap (0..1).
+fn vocal_clash(a: &SongDna, fire: f64, b: &SongDna, start: f64, ov: f64) -> f32 {
+    let n = ((ov / SEG_SEC).ceil() as usize).max(1);
+    (0..n)
+        .map(|k| {
+            let t = k as f64 * SEG_SEC;
+            a.vocal_between(fire + t, fire + t + SEG_SEC).min(b.vocal_between(start + t, start + t + SEG_SEC))
+        })
+        .sum::<f32>()
+        / n as f32
+}
+
+/// The automation a style needs over an overlap of `ov` seconds at tempo `beat` seconds.
+fn automation(style: Style, ov: f64, beat: f64) -> Automation {
+    let ov = ov.max(0.5);
+    match style {
+        Style::EchoOut => Automation {
+            // The dry signal is gone within a beat; the echo of its last beat carries on.
+            out_gain: Curve(vec![(0.0, 1.0), ((beat / ov).clamp(0.02, 0.3) as f32, 0.0), (1.0, 0.0)]),
+            in_gain: Curve(vec![(0.0, 0.0), (0.35, 0.2), (1.0, 1.0)]),
+            echo: Some(Echo { delay: beat.clamp(0.2, 1.5), feedback: 0.55 }),
+            ..Automation::default()
+        },
+        Style::FilterSweep => Automation {
+            out_hp: Curve(vec![(0.0, 30.0), (0.7, 1500.0), (1.0, 4000.0)]),
+            in_lp: Curve(vec![(0.0, 400.0), (0.5, 2500.0), (1.0, 20000.0)]),
+            ..Automation::default()
+        },
+        Style::Rise => Automation {
+            // The outgoing song builds (thins out and swells); the incoming drops in at the end.
+            out_gain: Curve(vec![(0.0, 1.0), (0.9, 1.15), (0.96, 0.0), (1.0, 0.0)]),
+            out_hp: Curve(vec![(0.0, 40.0), (1.0, 2000.0)]),
+            in_gain: Curve(vec![(0.0, 0.0), (0.96, 0.0), (1.0, 1.0)]),
+            ..Automation::default()
+        },
+        _ => Automation::default(),
+    }
+}
+
+/// The AI planner: picks the style from both songs' DNA, then the points to mix at. The
+/// classic planner's timing is the starting point; mixes are placed on bar lines and phrase
+/// starts, and moved so that the two songs' voices never sing over each other.
+pub fn ai_plan(a_dur: f64, a: &SongDna, b: &SongDna, secs: f64, beatmatch: bool) -> Transition {
+    let base = plan(a_dur, Some(a), Some(b), secs, true, beatmatch);
+    let f = facts(a, b, beatmatch);
+    let mut style = pick(&f, beatmatch, f.beats);
+    let beat_a = beat_of(Some(a));
+    let end = a.music_end.min(a_dur);
+    let b_down = first_bar(b);
+    let mut ov = match style {
+        Style::Cut => 0.0,
+        Style::Rise => (8.0 * beat_a).clamp(2.0, 8.0).min(b_down),
+        Style::EchoOut => (8.0 * beat_a).clamp(2.0, secs.max(2.0)),
+        Style::FilterSweep => secs.max(3.0),
+        _ => base.overlap,
+    };
+    if style == Style::Rise && ov < 1.0 {
+        // Not enough of the incoming song before its first bar line to build into.
+        style = Style::Crossfade;
+        ov = base.overlap;
+    }
+    let (mut fire, mut b_start) = match style {
+        Style::Cut => {
+            let last = a.downbeats().into_iter().filter(|d| *d <= end).last().unwrap_or(end);
+            (last, b_down)
+        }
+        Style::Rise => (snap_bar(a, end - ov), b_down - ov),
+        _ => (snap_bar(a, end - ov), b_down),
+    };
+    fire = fire.clamp(0.0, (a_dur - ov).max(0.0));
+    let mut note_vocals = false;
+    let refinable = !matches!(style, Style::Cut | Style::Rise);
+    if refinable && ov > 0.0 && !a.vocal.is_empty() && !b.vocal.is_empty() && vocal_clash(a, fire, b, b_start, ov) > 0.15 {
+        // Try the bar lines around the outgoing end, and the incoming song's bar lines after
+        // its lead-in, and keep the pair where the voices overlap least (nearest the plan).
+        let fires: Vec<f64> = a
+            .downbeats()
+            .into_iter()
+            .filter(|t| *t >= (end - ov - 24.0).max(0.0) && *t <= end && *t + ov <= a_dur)
+            .collect();
+        let starts: Vec<f64> = b.downbeats().into_iter().filter(|t| *t >= b_down && *t <= b_down + 24.0).collect();
+        let mut best = (vocal_clash(a, fire, b, b_start, ov), fire, b_start, f64::MAX);
+        for &fc in &fires {
+            for &sc in &starts {
+                let c = vocal_clash(a, fc, b, sc, ov);
+                let d = (fc - fire).abs() + 0.1 * (sc - b_start).abs();
+                if c < best.0 - 0.01 || (c <= best.0 + 0.01 && d < best.3) {
+                    best = (c, fc, sc, d);
+                }
+            }
+        }
+        if best.1 != fire || best.2 != b_start {
+            (fire, b_start) = (best.1, best.2);
+            note_vocals = true;
+        }
+        if best.0 > 0.15 {
+            // No pair keeps the voices apart: at least keep the vocal overlap brief.
+            ov = ov.min(1.5);
+            note_vocals = true;
+        }
+    }
+
+    let tempo = if style == Style::BassSwap { base.tempo } else { None };
+    let overlap = if style == Style::Cut { 0.0 } else { ov.min((a_dur - fire).max(0.5)) };
+    let bpm = |x: Option<f64>| x.map_or("?".to_string(), |v| format!("{v:.0}"));
+    let mut note = match style {
+        Style::BassSwap => format!("Bass swap: beat-matched at {}", bpm(a.bpm)),
+        Style::EchoOut if f.clash => format!("Echo out: tempos {} → {}", bpm(a.bpm), bpm(b.bpm)),
+        Style::EchoOut if f.kc < 0.3 => "Echo out: keys clash".to_string(),
+        Style::EchoOut => "Echo out: outgoing ends on the bar".to_string(),
+        Style::FilterSweep if a.outro_len() >= 6.0 => "Filter sweep: long outro".to_string(),
+        Style::FilterSweep => "Filter sweep: long intro".to_string(),
+        Style::Rise => "Rise: builds into the drop".to_string(),
+        Style::Cut => "Cut on the bar: abrupt ending, hard start".to_string(),
+        _ => base.note.clone(),
+    };
+    if note_vocals {
+        note.push_str(", vocals kept apart");
+    }
+    Transition {
+        fire_at: fire.max(0.0),
+        overlap,
+        b_start: b_start.max(0.0),
+        tempo,
+        bass_swap: style == Style::BassSwap,
+        note,
+        style,
+        auto: automation(style, overlap, beat_a),
     }
 }
 
@@ -746,6 +1218,177 @@ mod tests {
     fn plain_mode_is_a_straight_overlap() {
         let t = plan(200.0, None, None, 6.0, true, true);
         assert_eq!((t.fire_at, t.overlap, t.b_start), (194.0, 6.0, 0.0));
+    }
+
+    /// A song without audio: a straight beat grid, steady loud energy, no vocals, a 2 s fade.
+    fn song(bpm: Option<f64>, dur: f64) -> SongDna {
+        let beats: Vec<f64> = bpm.map_or(Vec::new(), |b| (0usize..).map(|k| k as f64 * 60.0 / b).take_while(|t| *t < dur).collect());
+        let segs = (dur / SEG_SEC).ceil() as usize;
+        let mut s = SongDna {
+            version: DNA_VERSION,
+            dur,
+            bpm,
+            beats,
+            downbeat_offset: bpm.map(|_| 0),
+            beat_conf: 0.9,
+            lead_in: 0.0,
+            intro_ramp: 2.0,
+            music_end: dur,
+            outro_start: dur - 2.0,
+            key: Some((0, false)),
+            energy: vec![1.0; segs],
+            vocal: vec![0.0; segs],
+            phrases: Vec::new(),
+        };
+        s.phrases = phrase_points(&s.beats, s.downbeat_offset, &s.energy);
+        s
+    }
+
+    /// Sets a per-segment track to `v` over `from..to` seconds.
+    fn span(track: &mut [f32], from: f64, to: f64, v: f32) {
+        for (i, x) in track.iter_mut().enumerate() {
+            let t = i as f64 * SEG_SEC;
+            if t >= from && t < to {
+                *x = v;
+            }
+        }
+    }
+
+    #[test]
+    fn matched_tempo_and_key_bass_swap() {
+        let (a, b) = (song(Some(120.0), 60.0), song(Some(122.0), 60.0));
+        let t = ai_plan(60.0, &a, &b, 8.0, true);
+        assert_eq!(t.style, Style::BassSwap, "{t:?}");
+        assert!(t.bass_swap && t.overlap > 4.0, "{t:?}");
+        assert!(t.note.starts_with("Bass swap"), "{}", t.note);
+    }
+
+    #[test]
+    fn clashing_tempos_echo_out() {
+        let (a, b) = (song(Some(92.0), 60.0), song(Some(140.0), 60.0));
+        let t = ai_plan(60.0, &a, &b, 8.0, true);
+        assert_eq!(t.style, Style::EchoOut, "{t:?}");
+        assert!(t.auto.echo.is_some() && t.overlap >= 2.0, "{t:?}");
+        assert!(t.note.contains("tempos 92 → 140"), "{}", t.note);
+    }
+
+    #[test]
+    fn abrupt_end_into_a_hard_start_cuts_on_the_bar() {
+        let mut a = song(Some(120.0), 60.0);
+        a.outro_start = 59.9; // stops at full level, no fade
+        let mut b = song(Some(120.0), 60.0);
+        b.intro_ramp = 0.0;
+        let t = ai_plan(60.0, &a, &b, 8.0, true);
+        assert_eq!(t.style, Style::Cut, "{t:?}");
+        assert_eq!(t.overlap, 0.0);
+        let bars = t.fire_at / 2.0; // 2 s bars at 120 BPM
+        assert!((bars - bars.round()).abs() < 1e-6, "cut on a bar line: {}", t.fire_at);
+    }
+
+    #[test]
+    fn long_fade_out_gets_a_filter_sweep() {
+        let mut a = song(Some(120.0), 60.0);
+        a.outro_start = 54.0; // a six-second fade
+        let b = song(Some(122.0), 60.0);
+        let t = ai_plan(60.0, &a, &b, 8.0, true);
+        assert_eq!(t.style, Style::FilterSweep, "{t:?}");
+        assert!(!t.auto.out_hp.0.is_empty() && !t.auto.in_lp.0.is_empty(), "{t:?}");
+    }
+
+    #[test]
+    fn loud_hard_start_rises_into_the_drop() {
+        let a = song(Some(120.0), 60.0);
+        let mut b = song(Some(120.0), 60.0);
+        b.lead_in = 6.0;
+        b.intro_ramp = 0.0; // full level from the first bar
+        let t = ai_plan(60.0, &a, &b, 8.0, true);
+        assert_eq!(t.style, Style::Rise, "{t:?}");
+        // The incoming song is cued so its first bar line lands exactly at the end of the overlap.
+        assert!((t.b_start + t.overlap - 6.0).abs() < 1e-6, "{t:?}");
+        assert!(t.auto.in_gain.0.last().is_some_and(|p| p.1 == 1.0), "{t:?}");
+    }
+
+    #[test]
+    fn overlap_moves_off_the_voices() {
+        // A sings over its last 6 s; B sings over its first 20 s. Same tempo: a beat-matched mix.
+        let mut a = song(Some(120.0), 80.0);
+        span(&mut a.vocal, 74.0, 80.0, 0.9);
+        let mut b = song(Some(120.0), 60.0);
+        span(&mut b.vocal, 0.0, 20.0, 0.9);
+        let t = ai_plan(80.0, &a, &b, 6.0, true);
+        assert!(t.note.contains("vocals kept apart"), "{t:?}");
+        assert!(t.fire_at + t.overlap <= 80.0 + 1e-9, "{t:?}");
+        let mut x = 0.0;
+        while x < t.overlap {
+            let va = a.vocal_between(t.fire_at + x, t.fire_at + x + 0.1);
+            let vb = b.vocal_between(t.b_start + x, t.b_start + x + 0.1);
+            assert!(va.min(vb) < 0.5, "both sing at {x:.1} s into the overlap: {va} {vb} {t:?}");
+            x += 0.1;
+        }
+    }
+
+    #[test]
+    fn plan_pair_is_plan_when_nothing_is_on() {
+        let (a, b) = (song(Some(120.0), 60.0), song(Some(128.0), 60.0));
+        for (secs, smart, beatmatch) in [(8.0, true, true), (6.0, true, false), (4.0, false, true)] {
+            let x = plan_pair(60.0, Some(&a), Some(&b), secs, smart, beatmatch, false, None);
+            assert_eq!(x, plan(60.0, Some(&a), Some(&b), secs, smart, beatmatch));
+        }
+        assert_eq!(plan_pair(200.0, None, None, 6.0, true, true, false, None), plan(200.0, None, None, 6.0, true, true));
+    }
+
+    #[test]
+    fn a_custom_transition_overrides_the_planner() {
+        let (a, b) = (song(Some(120.0), 60.0), song(Some(122.0), 60.0));
+        let mut t = CustomTransition {
+            from: "a.flac".into(),
+            to: "b.flac".into(),
+            style: Style::EchoOut,
+            out_at: 40.0,
+            in_at: 3.0,
+            length: 5.0,
+            out_gain: Curve::default(),
+            in_gain: Curve(vec![(0.0, 0.0), (1.0, 1.0)]),
+            beatmatch: true,
+        };
+        // Even with AI on, the user's times win; their curve replaces the style's.
+        let x = plan_pair(60.0, Some(&a), Some(&b), 8.0, true, true, true, Some(&t));
+        assert_eq!((x.fire_at, x.overlap, x.b_start), (40.0, 5.0, 3.0), "{x:?}");
+        assert_eq!(x.style, Style::EchoOut);
+        assert!(x.auto.echo.is_some());
+        assert_eq!(x.auto.in_gain, t.in_gain);
+        assert!(x.note.starts_with("Custom"), "{}", x.note);
+        // Without DNA the custom transition still plays its times.
+        let plain = plan_pair(60.0, None, None, 8.0, false, false, false, Some(&t));
+        assert_eq!((plain.fire_at, plain.overlap, plain.tempo), (40.0, 5.0, None));
+        // A cut has no overlap; a beat-matched bass swap shares one tempo.
+        t.style = Style::Cut;
+        assert_eq!(plan_pair(60.0, None, None, 8.0, false, false, false, Some(&t)).overlap, 0.0);
+        t.style = Style::BassSwap;
+        let m = plan_pair(60.0, Some(&a), Some(&b), 8.0, true, true, false, Some(&t));
+        assert!(m.tempo.is_some() && m.bass_swap, "{m:?}");
+    }
+
+    #[test]
+    fn phrases_are_every_eight_bars_and_move_to_energy_changes() {
+        let beats: Vec<f64> = (0..200).map(|i| i as f64 * 0.5).collect(); // 120 BPM
+        // Quiet until 18 s: the nominal phrase start (16 s) is a bar early.
+        let energy: Vec<f32> = (0..196).map(|k| if k as f64 * SEG_SEC < 18.0 { 0.2 } else { 1.0 }).collect();
+        let phrases = phrase_points(&beats, Some(0), &energy);
+        assert!(phrases.len() >= 6, "{phrases:?}");
+        assert_eq!(phrases[0], 0.0);
+        assert!((phrases[1] - 18.0).abs() < 1e-9, "{phrases:?}");
+    }
+
+    #[test]
+    fn analysis_measures_energy_and_the_voice_band() {
+        let tone = |hz: f32| -> Vec<f32> { (0..12 * SR).map(|i| (2.0 * PI * hz * i as f32 / SR as f32).sin() * 0.5).collect() };
+        let voice = analyze(&tone(1000.0)).unwrap();
+        let bass = analyze(&tone(60.0)).unwrap();
+        let mid = voice.vocal.len() / 2;
+        assert!(voice.vocal[mid] > bass.vocal[mid] + 0.4, "voice {} vs bass {}", voice.vocal[mid], bass.vocal[mid]);
+        assert!((voice.energy[mid] - 1.0).abs() < 0.05, "{}", voice.energy[mid]);
+        assert!((voice.energy.len() as f64 * SEG_SEC - 12.0).abs() < 0.6, "{}", voice.energy.len());
     }
 
     /// Compares fresh analysis with the cached one of real songs.

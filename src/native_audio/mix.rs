@@ -5,6 +5,7 @@
 //! song's to the new one's (time-stretched, so the key stays), and hand the bass over halfway.
 
 use super::*;
+use crate::dna::{Automation, Echo};
 
 /// The time-stretcher works in segments of `SEG` frames joined by `OVL`-frame overlaps, each
 /// placed within `SEEK` frames of its nominal spot where the waveforms line up best.
@@ -13,6 +14,10 @@ const OVL: usize = 480; // 10 ms
 const SEEK: usize = 600; // 12.5 ms
 /// Below this the bass is handed over in one go instead of being cross-faded.
 const BASS_HZ: f64 = 170.0;
+/// Butterworth Q for the transition filters (high-pass sweep, low-pass opening).
+const BUTTER_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
+/// The longest echo loop, and how much of the outgoing song is kept for it (1.5 s).
+const MAX_ECHO: usize = 72_000;
 
 /// Changes tempo without changing pitch (WSOLA). Only exists while a deck needs it.
 struct Stretch {
@@ -245,6 +250,49 @@ pub(super) struct PendingFade {
     /// Beatmatch: (outgoing BPM, incoming BPM).
     pub(super) tempo: Option<(f64, f64)>,
     pub(super) bass_swap: bool,
+    /// Gain and filter automation of the style (default: a plain fade).
+    pub(super) auto: Automation,
+}
+
+/// Echo out: the outgoing song's last beat loops, each repeat quieter by the feedback.
+struct EchoLine {
+    buf: Vec<f32>,
+    /// Frames in one loop.
+    len: usize,
+    pos: usize,
+    feedback: f32,
+}
+
+impl EchoLine {
+    /// `recent` is the outgoing song's latest output (interleaved), so the loop starts on its
+    /// last beat. `speed` is the playback speed: the delay is in song time.
+    fn new(e: &Echo, ch: usize, recent: &[f32], speed: f64) -> Self {
+        let len = ((e.delay / speed * OUT_RATE_F64).round() as usize).clamp(1, MAX_ECHO);
+        let mut buf = vec![0.0f32; len * ch];
+        let have = (recent.len() / ch).min(len);
+        buf[(len - have) * ch..].copy_from_slice(&recent[recent.len() - have * ch..]);
+        Self { buf, len, pos: 0, feedback: e.feedback.clamp(0.0, 0.95) }
+    }
+
+    /// Adds the next echo frame to `out` (scaled by `wet`) and moves the loop on.
+    fn frame(&mut self, out: &mut [f32], wet: f32) {
+        let at = self.pos * out.len();
+        for (c, o) in out.iter_mut().enumerate() {
+            let e = self.buf[at + c];
+            *o += e * wet;
+            self.buf[at + c] = e * self.feedback;
+        }
+        self.pos = (self.pos + 1) % self.len;
+    }
+}
+
+/// Keeps the last `MAX_ECHO` frames of the playing song, for an echo to repeat from.
+fn remember(recent: &mut Vec<f32>, ch: usize, block: &[f32]) {
+    recent.extend_from_slice(block);
+    let keep = MAX_ECHO * ch;
+    if recent.len() > 2 * keep {
+        recent.drain(..recent.len() - keep);
+    }
 }
 
 /// A running crossfade; the incoming song already is the main deck.
@@ -255,6 +303,21 @@ struct Fade {
     tempo: Option<(f64, f64)>,
     /// A bass shelf per side (old, new), so the bass can be handed over separately.
     bass: Option<[MultiBiquad; 2]>,
+    auto: Automation,
+    /// The outgoing side's high-pass sweep, when the style has one.
+    hp: Option<MultiBiquad>,
+    /// The incoming side's low-pass opening, when the style has one.
+    lp: Option<MultiBiquad>,
+    echo: Option<EchoLine>,
+}
+
+impl Fade {
+    /// (old, new) gain at `t` 0..1 of the overlap: the style's curve, else equal power.
+    fn gains(&self, t: f64) -> (f32, f32) {
+        let (a, b) = blend(t);
+        let t = t as f32;
+        (self.auto.out_gain.at(t, a), self.auto.in_gain.at(t, b))
+    }
 }
 
 /// (old, new) gain of everything but the bass, at `t` 0..1 of the overlap: equal power.
@@ -281,6 +344,8 @@ pub(super) struct Mixer {
     fade: Option<Fade>,
     tail: Vec<f32>,
     scratch: Vec<f32>,
+    /// The playing song's latest output, for an echo out to repeat.
+    recent: Vec<f32>,
 }
 
 impl Mixer {
@@ -321,6 +386,7 @@ impl Mixer {
         let ok = self.current().is_some_and(|d| d.seek(t));
         if ok {
             self.fade = None;
+            self.recent.clear();
             if let Some(p) = self.pending.take() {
                 self.deck = Some(p.deck);
             }
@@ -335,15 +401,25 @@ impl Mixer {
     }
 
     fn start_fade(&mut self, speed: f64) {
-        let Some(p) = self.pending.take() else { return };
-        let bass = p.bass_swap.then(|| [MultiBiquad { active: true, ..MultiBiquad::default() }; 2]);
-        if let Some(old) = self.deck.replace(p.deck) {
+        let Some(PendingFade { deck, overlap, tempo, bass_swap, auto, .. }) = self.pending.take() else {
+            return;
+        };
+        let ch = deck.ch;
+        let bass = bass_swap.then(|| [MultiBiquad { active: true, ..MultiBiquad::default() }; 2]);
+        let hp = (!auto.out_hp.0.is_empty()).then(MultiBiquad::default);
+        let lp = (!auto.in_lp.0.is_empty()).then(MultiBiquad::default);
+        let echo = auto.echo.as_ref().map(|e| EchoLine::new(e, ch, &self.recent, speed));
+        if let Some(old) = self.deck.replace(deck) {
             self.fade = Some(Fade {
                 old,
-                total: (p.overlap / speed * OUT_RATE_F64).max(1.0),
+                total: (overlap / speed * OUT_RATE_F64).max(1.0),
                 done: 0.0,
-                tempo: p.tempo,
+                tempo,
                 bass,
+                auto,
+                hp,
+                lp,
+                echo,
             });
         }
     }
@@ -364,6 +440,7 @@ impl Mixer {
         let Some(deck) = self.deck.as_mut() else { return false };
         let Some(f) = self.fade.as_mut() else {
             if deck.render(speed, 1.0, frames, out, &mut self.scratch) > 0 {
+                remember(&mut self.recent, deck.ch, out);
                 return true;
             }
             // Ended before the cue: the next song starts now.
@@ -394,13 +471,12 @@ impl Mixer {
         self.tail.resize(frames * ch, 0.0);
         out.resize(frames * ch, 0.0);
 
-        let (a0, b0) = blend(t0);
-        let (a1, b1) = blend(t1);
+        let mid = 0.5 * (t0 + t1);
+        let ((a0, b0), (a1, b1)) = (f.gains(t0), f.gains(t1));
+        let ((ga_mid, gb_mid), (la, lb)) = (f.gains(mid), bass_blend(mid));
         if let Some([fa, fb]) = &mut f.bass {
-            let mid = 0.5 * (t0 + t1);
-            let ((ga, gb), (la, lb)) = (blend(mid), bass_blend(mid));
-            set_shelf(fa, ga, la);
-            set_shelf(fb, gb, if t1 >= 1.0 { gb } else { lb });
+            set_shelf(fa, ga_mid, la);
+            set_shelf(fb, gb_mid, if t1 >= 1.0 { gb_mid } else { lb });
             for (filter, buf) in [(fa, &mut self.tail), (fb, &mut *out)] {
                 for s in buf.chunks_exact_mut(ch) {
                     for (x, f) in s.iter_mut().zip(filter.ch.iter_mut()) {
@@ -409,11 +485,31 @@ impl Mixer {
                 }
             }
         }
+        if let Some(hp) = f.hp.as_mut() {
+            hp.set_highpass(f.auto.out_hp.at(mid as f32, 20.0).clamp(20.0, 18_000.0) as f64, OUT_RATE_F64, BUTTER_Q);
+            for s in self.tail.chunks_exact_mut(ch) {
+                for (x, bq) in s.iter_mut().zip(hp.ch.iter_mut()) {
+                    *x = bq.process(*x);
+                }
+            }
+        }
+        if let Some(lp) = f.lp.as_mut() {
+            lp.set_lowpass(f.auto.in_lp.at(mid as f32, 20_000.0).clamp(20.0, 20_000.0) as f64, OUT_RATE_F64, BUTTER_Q);
+            for s in out.chunks_exact_mut(ch) {
+                for (x, bq) in s.iter_mut().zip(lp.ch.iter_mut()) {
+                    *x = bq.process(*x);
+                }
+            }
+        }
         for (i, (o, s)) in out.chunks_exact_mut(ch).zip(self.tail.chunks_exact(ch)).enumerate() {
             let k = i as f32 / frames as f32;
             let (ga, gb) = (a0 + (a1 - a0) * k, b0 + (b1 - b0) * k);
             for c in 0..ch {
                 o[c] = s[c] * ga + o[c] * gb;
+            }
+            // The echo fades out with the overlap, while the outgoing dry signal has already gone.
+            if let Some(e) = f.echo.as_mut() {
+                e.frame(o, blend((f.done + i as f64) / f.total).0);
             }
         }
         f.done += frames as f64;
@@ -433,6 +529,7 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transitions::Curve;
 
     /// Plays a buffer of stereo 48 kHz samples.
     struct Mem {
@@ -533,7 +630,7 @@ mod tests {
     fn plain_crossfade_keeps_level_and_timing() {
         let mut m = Mixer::default();
         m.load(deck(tone(1000.0, 10.0, 0.4), 0.0));
-        m.cue(PendingFade { deck: deck(tone(2000.0, 10.0, 0.4), 1.0), fire_at: 7.0, overlap: 2.0, tempo: None, bass_swap: false });
+        m.cue(PendingFade { deck: deck(tone(2000.0, 10.0, 0.4), 1.0), fire_at: 7.0, overlap: 2.0, tempo: None, bass_swap: false, auto: Automation::default() });
         assert!(m.clock().0 < -5.0 && (m.clock().1 - 10.0).abs() < 1e-6);
         let x = play(&mut m, 1.0);
         // 7 s of A, then B from 1 s on.
@@ -552,7 +649,7 @@ mod tests {
         let (a, b) = (clicks(3000.0, 120.0, 0.0, 30.0), clicks(1500.0, 128.0, 1.0, 30.0));
         let mut m = Mixer::default();
         m.load(deck(a, 0.0));
-        m.cue(PendingFade { deck: deck(b, 1.0), fire_at: 20.0, overlap: 8.0, tempo: Some((120.0, 128.0)), bass_swap: true });
+        m.cue(PendingFade { deck: deck(b, 1.0), fire_at: 20.0, overlap: 8.0, tempo: Some((120.0, 128.0)), bass_swap: true, auto: Automation::default() });
         let x = play(&mut m, 1.0);
         let on = onsets(&x, 0.1);
         let mix: Vec<f64> = on.iter().copied().filter(|t| *t > 19.8 && *t < 28.5).collect();
@@ -596,7 +693,7 @@ mod tests {
     fn bass_is_swapped_not_doubled() {
         let mut m = Mixer::default();
         m.load(deck(tone(50.0, 20.0, 0.4), 0.0));
-        m.cue(PendingFade { deck: deck(tone(70.0, 20.0, 0.4), 0.0), fire_at: 10.0, overlap: 8.0, tempo: None, bass_swap: true });
+        m.cue(PendingFade { deck: deck(tone(70.0, 20.0, 0.4), 0.0), fire_at: 10.0, overlap: 8.0, tempo: None, bass_swap: true, auto: Automation::default() });
         let x = play(&mut m, 1.0);
         assert!(level(&x, 50.0, 12.0) > 0.36 && level(&x, 70.0, 12.0) < 0.06);
         assert!(level(&x, 50.0, 16.0) < 0.06 && level(&x, 70.0, 16.0) > 0.36);
@@ -604,7 +701,7 @@ mod tests {
 
     #[test]
     fn seeking_or_an_early_end_finishes_the_crossfade() {
-        let cue = |fire_at| PendingFade { deck: deck(tone(2000.0, 10.0, 0.4), 0.0), fire_at, overlap: 2.0, tempo: None, bass_swap: false };
+        let cue = |fire_at| PendingFade { deck: deck(tone(2000.0, 10.0, 0.4), 0.0), fire_at, overlap: 2.0, tempo: None, bass_swap: false, auto: Automation::default() };
         let mut m = Mixer::default();
         m.load(deck(tone(1000.0, 10.0, 0.4), 0.0));
         m.cue(cue(8.0));
@@ -616,5 +713,79 @@ mod tests {
         m.cue(cue(8.0));
         let x = play(&mut m, 1.0);
         assert!((x.len() as f64 / OUT_RATE_F64 - 13.0).abs() < 0.001);
+    }
+
+    fn auto_cue(pcm: Vec<f32>, fire_at: f64, overlap: f64, auto: Automation) -> PendingFade {
+        PendingFade { deck: deck(pcm, 0.0), fire_at, overlap, tempo: None, bass_swap: false, auto }
+    }
+
+    #[test]
+    fn automation_curves_set_both_gains() {
+        let mut m = Mixer::default();
+        m.load(deck(tone(1000.0, 10.0, 0.4), 0.0));
+        let auto = Automation {
+            out_gain: Curve(vec![(0.0, 0.5), (1.0, 0.5)]),
+            in_gain: Curve(vec![(0.0, 0.25), (1.0, 0.25)]),
+            ..Automation::default()
+        };
+        m.cue(PendingFade { deck: deck(tone(2000.0, 10.0, 0.4), 1.0), fire_at: 7.0, overlap: 2.0, tempo: None, bass_swap: false, auto });
+        let x = play(&mut m, 1.0);
+        assert!((level(&x, 1000.0, 7.9) - 0.2).abs() < 0.02, "{}", level(&x, 1000.0, 7.9));
+        assert!((level(&x, 2000.0, 7.9) - 0.1).abs() < 0.02, "{}", level(&x, 2000.0, 7.9));
+    }
+
+    #[test]
+    fn high_pass_sweep_thins_the_outgoing_song() {
+        let auto = Automation { out_hp: Curve(vec![(0.0, 2000.0), (1.0, 2000.0)]), ..Automation::default() };
+        let mut m = Mixer::default();
+        m.load(deck(tone(100.0, 20.0, 0.4), 0.0));
+        m.cue(auto_cue(tone(5000.0, 20.0, 0.0), 10.0, 8.0, auto));
+        let x = play(&mut m, 1.0);
+        assert!(level(&x, 100.0, 5.0) > 0.36, "untouched before the overlap");
+        assert!(level(&x, 100.0, 12.0) < 0.02, "{}", level(&x, 100.0, 12.0));
+    }
+
+    #[test]
+    fn low_pass_opening_hides_the_incoming_highs() {
+        // The incoming gain is pinned to 1 so the level read is the filter's alone.
+        let auto = || Automation {
+            in_gain: Curve(vec![(0.0, 1.0), (1.0, 1.0)]),
+            in_lp: Curve(vec![(0.0, 300.0), (1.0, 300.0)]),
+            ..Automation::default()
+        };
+        let mut m = Mixer::default();
+        m.load(deck(tone(100.0, 20.0, 0.0), 0.0));
+        m.cue(auto_cue(tone(3000.0, 20.0, 0.4), 10.0, 8.0, auto()));
+        let x = play(&mut m, 1.0);
+        assert!(level(&x, 3000.0, 12.0) < 0.02, "{}", level(&x, 3000.0, 12.0));
+        let mut m = Mixer::default();
+        m.load(deck(tone(100.0, 20.0, 0.0), 0.0));
+        m.cue(auto_cue(tone(150.0, 20.0, 0.4), 10.0, 8.0, auto()));
+        let x = play(&mut m, 1.0);
+        assert!(level(&x, 150.0, 12.0) > 0.3, "{}", level(&x, 150.0, 12.0));
+    }
+
+    #[test]
+    fn echo_out_repeats_the_last_beat_and_decays() {
+        // Clicks every half second (120 BPM); the outgoing song drops out at the cue (10 s).
+        let style = |echo: Option<Echo>| Automation {
+            out_gain: Curve(vec![(0.0, 1.0), (0.02, 0.0), (1.0, 0.0)]),
+            echo,
+            ..Automation::default()
+        };
+        let run = |auto: Automation| {
+            let mut m = Mixer::default();
+            m.load(deck(clicks(3000.0, 120.0, 0.0, 30.0), 0.0));
+            m.cue(auto_cue(vec![0.0; 30 * OUT_RATE as usize * 2], 10.0, 6.0, auto));
+            let x = play(&mut m, 1.0);
+            onsets(&x, 0.1).into_iter().filter(|t| *t > 10.2 && *t < 15.5).collect::<Vec<f64>>()
+        };
+        let without = run(style(None));
+        let with = run(style(Some(Echo { delay: 0.5, feedback: 0.75 })));
+        assert!(without.is_empty(), "{without:?}");
+        assert!(with.len() >= 3, "{with:?}");
+        for w in with.windows(2) {
+            assert!(((w[1] - w[0]) - 0.5).abs() < 0.03, "{with:?}");
+        }
     }
 }

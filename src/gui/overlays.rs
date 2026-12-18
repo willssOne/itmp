@@ -209,6 +209,10 @@ impl Player {
             layer = layer.child(self.render_genius(cx));
             any = true;
         }
+        if self.mix.is_some() {
+            layer = layer.child(self.render_mix(cx));
+            any = true;
+        }
         if self.ctx_menu.is_some() {
             layer = layer.child(self.render_ctx_menu(cx));
             any = true;
@@ -223,7 +227,7 @@ impl Player {
     // ----- shared chrome -----------------------------------------------------
 
     /// Dimmed full-window backdrop; clicking it runs `on_close`.
-    fn scrim(&self, id: &'static str, cx: &mut Context<Self>, on_close: fn(&mut Player, &mut Context<Player>)) -> Stateful<Div> {
+    pub(super) fn scrim(&self, id: &'static str, cx: &mut Context<Self>, on_close: fn(&mut Player, &mut Context<Player>)) -> Stateful<Div> {
         div()
             .id(id)
             .absolute()
@@ -240,7 +244,7 @@ impl Player {
             }))
     }
 
-    fn sheet(width: f32) -> Div {
+    pub(super) fn sheet(width: f32) -> Div {
         div()
             .w(px(width))
             .max_w(gpui::relative(0.92))
@@ -253,7 +257,7 @@ impl Player {
     }
 
     /// Centers a sheet near the top third of the window and stops clicks from closing it.
-    fn centered(&self, sheet: impl IntoElement, id: &'static str) -> impl IntoElement {
+    pub(super) fn centered(&self, sheet: impl IntoElement, id: &'static str) -> impl IntoElement {
         div()
             .absolute()
             .top_0()
@@ -870,6 +874,24 @@ impl Player {
             }
             cx.notify();
         })));
+        // Paired phones (Settings → Devices) can each be sent a copy of the song.
+        let phones = self.eng.lib.paired_devices.clone();
+        let one_phone = phones.len() == 1;
+        for (i, d) in phones.into_iter().enumerate() {
+            let label = if one_phone { "Send to iPhone".to_string() } else { format!("Send to {}", d.name) };
+            let (pid, pname, song) = (d.id, d.name, file.clone());
+            m = m.child(Self::menu_item(("m-send", i), "arrow-up-top", label, false).on_click(cx.listener(move |this, _, _, cx| {
+                this.ctx_menu = None;
+                this.send_to_phone(&pid, &pname, &song);
+                cx.notify();
+            })));
+        }
+        if let Some(next) = self.next_in_context(&file) {
+            let f = file.clone();
+            m = m.child(Self::menu_item("m-mix", "wave", "Edit transition to next song", false).on_click(cx.listener(move |this, _, _, cx| {
+                this.open_mix(f.clone(), next.clone(), cx);
+            })));
+        }
         m = m.child(Self::menu_sep());
         if let Some(pl) = in_playlist {
             m = m.child(item!("m-rmpl", "minus", "Remove from Playlist", false, |this, f, cx| {

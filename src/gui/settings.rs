@@ -233,6 +233,17 @@ impl Player {
                     .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCrossfadeBeatmatch, cx))),
                 )
             })
+            .when(secs > 0, |d| {
+                d.child(
+                    row_switch(
+                        "xf-ai",
+                        "AI transitions",
+                        Some("Picks a DJ-style transition for each song pair".into()),
+                        self.eng.ai_transitions_on(),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleAiTransitions, cx))),
+                )
+            })
             .child(
                 group_row("Equalizer changes", Some("How long the equalizer glides to new settings".into()))
                     .child(stepper("eq-fade", fade_label(self.eng.eq_fade_ms()), ButtonAction::EqFadeStep, cx)),
