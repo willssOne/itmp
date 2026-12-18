@@ -10,6 +10,7 @@ mod downloader;
 mod dsp;
 mod effects;
 mod eq;
+mod connect;
 mod genius;
 mod proc;
 mod jobs;
@@ -29,6 +30,7 @@ mod stats;
 mod surround;
 mod sync;
 mod tempo;
+mod transitions;
 mod theme;
 mod ui;
 mod update;
@@ -303,6 +305,8 @@ enum WorkerMsg {
     LastFmLoginDone(Result<scrobble::LastFmConfig, String>),
     ListenBrainzLoginDone(Result<scrobble::ListenBrainzConfig, String>),
     ScrobbleDone(scrobble::ScrobbleResult),
+    /// A transport command from a paired phone (Pear Music Connect).
+    Remote(connect::RemoteCmd),
 }
 
 /// One song waiting to be downloaded.
@@ -708,6 +712,13 @@ impl App {
             .unwrap_or(DEFAULT_MAX_MB)
             .clamp(100, 10_000);
         let (tx, rx) = mpsc::channel();
+        {
+            // Starts the phone server unless it's turned off; phone commands arrive as WorkerMsg::Remote.
+            let tx = tx.clone();
+            connect::init(&lib, move |cmd| {
+                let _ = tx.send(WorkerMsg::Remote(cmd));
+            });
+        }
         let mut sidebar_state = ListState::default();
         sidebar_state.select(Some(0)); // All Tracks
         let spotify = load_spotify_session();
@@ -3473,6 +3484,57 @@ impl App {
         }
     }
 
+    /// Applies a phone command (Pear Music Connect) with the same calls the transport buttons use.
+    fn remote_control(&mut self, cmd: connect::RemoteCmd) {
+        use connect::RemoteCmd;
+        match cmd {
+            RemoteCmd::Play => {
+                if !self.pb.active || self.pb.paused {
+                    self.toggle_play_or_start();
+                }
+            }
+            RemoteCmd::Pause => {
+                if self.pb.active && !self.pb.paused {
+                    self.toggle_play_or_start();
+                }
+            }
+            RemoteCmd::Next => self.play_next(false),
+            RemoteCmd::Previous => self.play_prev(),
+            RemoteCmd::Seek(secs) => {
+                let target = if self.pb.dur > 0.0 { secs.min(self.pb.dur) } else { secs };
+                self.player.seek_abs(target);
+                self.smooth_pos = target;
+            }
+            RemoteCmd::Volume(v) => self.set_volume_saved(i32::from(v)),
+        }
+    }
+
+    /// What paired phones see on `/state`. Only called when the snapshot is due (a few times a second).
+    fn connect_now_playing(&self) -> connect::NowPlaying {
+        let file = self.player.current_file.clone();
+        let entry = file.as_deref().and_then(|f| self.lib.entries.get(f));
+        let title = entry
+            .map(|e| e.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| file.as_deref().map(cache::pretty_title_from_filename))
+            .unwrap_or_default();
+        connect::NowPlaying {
+            title,
+            artist: entry.map(|e| e.artist.clone()).unwrap_or_default(),
+            album: entry.map(|e| e.album.clone()).unwrap_or_default(),
+            duration: if self.pb.dur > 0.0 {
+                self.pb.dur
+            } else {
+                entry.map_or(0.0, |e| e.duration_sec as f64)
+            },
+            position: self.smooth_pos,
+            playing: self.pb.active && !self.pb.paused,
+            volume: self.player.volume.clamp(0, 100) as u8,
+            cover: entry.is_some_and(|e| e.cover.is_some()),
+            file,
+        }
+    }
+
     fn tick_playback(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f64();
@@ -3560,6 +3622,7 @@ impl App {
         } else {
             self.smooth_pos += err * 0.35;
         }
+        connect::publish_now_playing(|| self.connect_now_playing());
         if let Some(cur) = self.player.current_file.clone() {
             if self.pb.dur > 1.0 {
                 let unknown = self
@@ -3607,6 +3670,7 @@ impl App {
             any = true;
             match msg {
                 WorkerMsg::Progress(p) => self.set_notice(p),
+                WorkerMsg::Remote(cmd) => self.remote_control(cmd),
                 WorkerMsg::ThumbReady(key, path) => {
                     self.thumbs.insert(key, path);
                 }

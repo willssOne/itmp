@@ -11,6 +11,7 @@ mod browse;
 mod edit;
 mod listens;
 mod cinema;
+mod devices;
 mod glyphs;
 mod imgcache;
 mod input;
@@ -859,6 +860,17 @@ impl Player {
             "settings" => self.act(ButtonAction::Settings, cx),
             "studio" => self.act(ButtonAction::OpenVisualizer, cx),
             "effects" => self.act(ButtonAction::SettingsTab(crate::SettingsTab::Effects), cx),
+            // Devices is the first group on the General tab: open Settings back at the top.
+            "devices" => {
+                self.act(ButtonAction::Settings, cx);
+                self.list.reset();
+            }
+            // Headless screenshots only: opens the pairing code card (no phone needed).
+            "pairdemo" => {
+                self.act(ButtonAction::Settings, cx);
+                self.list.reset();
+                self.start_pairing_ui(cx);
+            }
             "lyrics" => self.set_panel(Panel::Lyrics, cx),
             "lyrsearch" => {
                 self.lyrics_search_open = true;

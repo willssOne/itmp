@@ -2954,14 +2954,18 @@ name = "itmp"
 version = "1.3.0"
 dependencies = [
  "anyhow",
+ "base64",
  "crossterm",
  "futures",
+ "getrandom 0.2.17",
  "gpui",
+ "hmac",
  "image",
  "ratatui",
  "ratatui-image",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "unicode-segmentation",
 ]
 

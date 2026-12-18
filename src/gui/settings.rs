@@ -185,6 +185,7 @@ impl Player {
         div()
             .flex()
             .flex_col()
+            .child(section("Devices", self.settings_devices(cx)))
             .child(section("Storage", storage))
             .child(section("Lyrics & Audio", audio))
             .children(transitions.map(|t| section("Transitions", t)))
