@@ -4529,8 +4529,7 @@ impl App {
             self.play_filename_internal(&t.from, true, true);
             self.player.seek_abs(start);
         }
-        let note = if self.crossfade_secs() == 0 { " (crossfade is off: turn it on to hear the mix)" } else { "" };
-        self.set_notice(format!("Preview: {} → {}{note}", t.from, t.to));
+        self.set_notice(format!("Preview: {} → {}", t.from, t.to));
     }
 
     /// The user's transition for `from` → `to`: the one being previewed, else the saved one.
