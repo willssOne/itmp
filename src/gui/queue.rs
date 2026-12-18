@@ -102,11 +102,28 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
     let vh = p.queue_scroll.viewport.get();
     let qlen = p.eng.queue.len();
 
+    // The song each row hands over to (for the transition chip between two queued songs).
+    let next_track: Vec<Option<String>> = (0..rows.len())
+        .map(|i| match (&rows[i], rows.get(i + 1)) {
+            (Row::Track { .. }, Some(Row::Track { file, .. })) if !history_tab => Some(file.clone()),
+            _ => None,
+        })
+        .collect();
     let mut els: Vec<AnyElement> = Vec::new();
+    let mut chips: Vec<AnyElement> = Vec::new();
     for (ix, r) in rows.into_iter().enumerate() {
         let top = ys[ix] - off;
         if top > vh + 10. || top < -ROW_H - 10. {
             continue;
+        }
+        if let (Row::Track { file, .. }, Some(next)) = (&r, &next_track[ix]) {
+            chips.push(
+                p.transition_chip(file, next, ("qtr", ix), cx)
+                    .absolute()
+                    .right(px(14.))
+                    .top(px(top + ROW_H - 9.))
+                    .into_any_element(),
+            );
         }
         match r {
             Row::Head(label) => els.push(
@@ -271,6 +288,7 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
         }))
         .child(bounds_probe_h(viewport))
         .children(els)
+        .children(chips)
         .when(empty, |d| {
             d.child(
                 div()

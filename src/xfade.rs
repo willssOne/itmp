@@ -128,6 +128,12 @@ impl App {
         self.set_notice(format!("Effect changes: {}", fade_label(ms)));
     }
 
+    /// Forgets the planned transition so the next poll plans it again (after a settings change
+    /// or a preview).
+    pub fn replan_next(&mut self) {
+        self.xf.plan = None;
+    }
+
     /// Song position at which `maybe_crossfade` has to run next, so the app can wake for it.
     pub fn next_cue(&self) -> Option<f64> {
         let (cur, _, tr, _) = self.xf.plan.as_ref()?;
@@ -137,10 +143,12 @@ impl App {
     /// Called after each playback poll: cues the next song when the playing one nears its end.
     pub fn maybe_crossfade(&mut self) {
         let secs = self.crossfade_secs() as f64;
-        if secs <= 0.0
+        // A transition the user designed for this pair plays even with crossfade off.
+        let pair = self.player.current_file.clone().zip(self.queue.front().or_else(|| self.upcoming.front()).cloned());
+        let has_custom = pair.as_ref().is_some_and(|(c, n)| self.active_custom(c, n).is_some());
+        if (!has_custom && (secs <= 0.0 || self.pb.dur < secs * 2.0 + 10.0))
             || !self.pb.active
             || self.pb.paused
-            || self.pb.dur < secs * 2.0 + 10.0
             || self.repeat == RepeatMode::One
             || self.ab_loop.a.is_some()
             || self.sleep_timer.mode == qol::SleepMode::EndOfTrack
@@ -151,31 +159,42 @@ impl App {
         }
         let remaining = self.pb.dur - self.pb.pos;
         // Skipping through songs shouldn't analyze each one.
-        if self.pb.pos < 8.0 && remaining > 60.0 {
+        if self.pb.pos < 8.0 && remaining > 60.0 && !has_custom {
             return;
         }
-        let Some(cur) = self.player.current_file.clone() else { return };
-        let Some(next) = self.queue.front().or_else(|| self.upcoming.front()).cloned() else { return };
+        let Some((cur, next)) = pair else { return };
         if next == cur || !self.player.can_crossfade(&self.playback_path(&next)) {
             self.xf.plan = None;
             return;
         }
         let smart = self.crossfade_smart();
-        let (a, b) = if smart {
+        // The user's own transition for this pair can cue long before the end of the song.
+        let custom = self.active_custom(&cur, &next);
+        let dna_on = smart || self.lib.ai_transitions;
+        let (a, b) = if dna_on {
             (self.xf.dna.get(&self.dir, &cur), self.xf.dna.get(&self.dir, &next))
         } else {
             (None, None)
         };
-        if remaining > secs + 30.0 {
+        if remaining > secs + 30.0 && custom.is_none() {
             return;
         }
-        let ready = !smart || (self.xf.dna.settled(&cur) && self.xf.dna.settled(&next));
+        let ready = !dna_on || (self.xf.dna.settled(&cur) && self.xf.dna.settled(&next));
         if !ready && remaining > secs + 3.0 {
             return;
         }
         let fresh = matches!(&self.xf.plan, Some((c, n, _, full)) if *c == cur && *n == next && *full == ready);
         if !fresh {
-            let t = dna::plan(self.pb.dur, a.as_deref(), b.as_deref(), secs, smart, self.crossfade_beatmatch());
+            let t = dna::plan_pair(
+                self.pb.dur,
+                a.as_deref(),
+                b.as_deref(),
+                secs,
+                smart,
+                self.crossfade_beatmatch(),
+                self.lib.ai_transitions,
+                custom.as_ref(),
+            );
             self.xf.plan = Some((cur, next, t, ready));
         }
         let Some((_, _, tr, _)) = &self.xf.plan else { return };
@@ -205,6 +224,7 @@ impl App {
             b_start: tr.b_start,
             tempo: tr.tempo,
             bass_swap: tr.bass_swap,
+            auto: tr.auto.clone(),
         });
         self.play_next(false);
         // Taken when the crossfade was started.

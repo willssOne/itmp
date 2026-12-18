@@ -238,6 +238,8 @@ pub struct CrossfadeJob {
     pub tempo: Option<(f64, f64)>,
     /// Hand the bass over halfway instead of fading it.
     pub bass_swap: bool,
+    /// Gain and filter automation over the overlap (a plain fade when empty).
+    pub auto: crate::dna::Automation,
 }
 
 pub struct MpvPlayer {

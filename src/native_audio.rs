@@ -4380,6 +4380,7 @@ impl NativeAudio {
             overlap: job.overlap,
             tempo: job.tempo,
             bass_swap: job.bass_swap,
+            auto: job.auto.clone(),
         }), map));
         Ok(())
     }

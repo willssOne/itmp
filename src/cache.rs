@@ -110,6 +110,18 @@ pub struct Library {
     /// How long an Audio FX / vibe change takes to fade in, in ms (0 = instant); `None` = default.
     #[serde(default)]
     pub fx_fade_ms: Option<u16>,
+    /// Let the song DNA pick a transition style per song pair (echo out, filter sweep, rise...).
+    #[serde(default)]
+    pub ai_transitions: bool,
+    /// Transitions the user designed for a song pair (Mix editor); these win over the planner.
+    #[serde(default)]
+    pub transitions: Vec<crate::transitions::CustomTransition>,
+    /// Phones paired with this PC (Settings → Devices).
+    #[serde(default)]
+    pub paired_devices: Vec<crate::connect::PairedDevice>,
+    /// Let paired phones reach this PC over the local network (on unless turned off).
+    #[serde(default)]
+    pub connect_off: bool,
     /// Desktop app preferences.
     #[serde(default)]
     pub ui: UiPrefs,

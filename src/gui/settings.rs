@@ -185,6 +185,7 @@ impl Player {
         div()
             .flex()
             .flex_col()
+            .child(section("Devices", self.settings_devices(cx)))
             .child(section("Storage", storage))
             .child(section("Lyrics & Audio", audio))
             .children(transitions.map(|t| section("Transitions", t)))
@@ -230,6 +231,17 @@ impl Player {
                         self.eng.crossfade_beatmatch(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCrossfadeBeatmatch, cx))),
+                )
+            })
+            .when(secs > 0, |d| {
+                d.child(
+                    row_switch(
+                        "xf-ai",
+                        "AI transitions",
+                        Some("Picks a DJ-style transition for each song pair".into()),
+                        self.eng.ai_transitions_on(),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleAiTransitions, cx))),
                 )
             })
             .child(
