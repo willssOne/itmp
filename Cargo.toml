@@ -1,6 +1,6 @@
 [package]
 name = "itmp"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Pear Music — fast GPU-rendered Rust music player (GPUI) with word-by-word synced lyrics, album art, Spotify import & 500 MB LRU cache"
 license = "MIT"
