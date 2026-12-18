@@ -771,7 +771,7 @@ final class Devices: ObservableObject {
               let request = signed(pc, "GET", "/audio/current", body: Data(), timeout: 105),
               let url = request.url,
               let headers = request.allHTTPHeaderFields else { return }
-        let asset = AVURLAsset(url: url, options: [AVURLAssetHTTPHeaderFieldsKey: headers])
+        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         listener.pause()
         listenFile = file
         buffering = true
