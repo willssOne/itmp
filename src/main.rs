@@ -27,6 +27,7 @@ mod sync;
 mod tempo;
 mod theme;
 mod ui;
+mod update;
 mod visualizer;
 mod xfade;
 
@@ -711,6 +712,15 @@ impl App {
             let tx = tx.clone();
             thread::spawn(move || {
                 let _ = tx.send(WorkerMsg::Repaired(repair::repair_library(&dir)));
+            });
+        }
+        {
+            // Best-effort auto-update; the install message shows up as the on-screen notice.
+            let tx = tx.clone();
+            thread::spawn(move || {
+                update::run(move |msg| {
+                    let _ = tx.send(WorkerMsg::Progress(msg));
+                })
             });
         }
         let base_theme = theme::Theme::for_preset(lib.theme_preset);
