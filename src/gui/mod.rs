@@ -205,6 +205,12 @@ pub struct Player {
     prompt: Entity<TextInput>,
     palette_q: Entity<TextInput>,
     filter_q: Entity<TextInput>,
+    /// Lyric search box (see `render_lyric_search`).
+    lyrics_q: Entity<TextInput>,
+    /// The lyric search is open over the song's lyrics (it's always shown when there are none).
+    lyrics_search_open: bool,
+    /// The song the lyric search box was last prefilled for.
+    lyrics_q_file: Option<String>,
     /// Bumped to replay the entrance animation of views/panels/modals.
     view_epoch: usize,
     panel_epoch: usize,
@@ -323,6 +329,7 @@ impl Player {
         let prompt = cx.new(|cx| TextInput::new("", cx));
         let palette_q = cx.new(|cx| TextInput::new("Search actions, views, effects, themes…", cx));
         let filter_q = cx.new(|cx| TextInput::new("Filter", cx));
+        let lyrics_q = cx.new(|cx| TextInput::new("Artist and song name", cx));
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&search, window, |this, input, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit(q) => this.run_search(q.clone(), cx),
@@ -384,6 +391,14 @@ impl Player {
             InputEvent::Down => window.focus(&this.focus),
             InputEvent::Up => {}
         }));
+        subs.push(cx.subscribe_in(&lyrics_q, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Submit(q) => this.start_lyric_search(q, cx),
+            InputEvent::Cancel => {
+                this.close_lyric_search(cx);
+                window.focus(&this.focus);
+            }
+            _ => {}
+        }));
         // Save the listening session and stop mpv however the app exits.
         // Closing the window drops this entity before `quit` runs, so do the same work on release.
         // Both paths are safe to run twice: the session is taken on the first flush.
@@ -419,6 +434,9 @@ impl Player {
             prompt,
             palette_q,
             filter_q,
+            lyrics_q,
+            lyrics_search_open: false,
+            lyrics_q_file: None,
             view_epoch: 0,
             panel_epoch: 0,
             modal_epoch: 0,
@@ -835,6 +853,16 @@ impl Player {
             "studio" => self.act(ButtonAction::OpenVisualizer, cx),
             "effects" => self.act(ButtonAction::SettingsTab(crate::SettingsTab::Effects), cx),
             "lyrics" => self.set_panel(Panel::Lyrics, cx),
+            "lyrsearch" => {
+                self.lyrics_search_open = true;
+                self.eng.search_lyrics_manual(arg.to_string());
+            }
+            "lyrpick" => {
+                if let (Some(f), Ok(i)) = (self.eng.player.current_file.clone(), arg.parse::<usize>()) {
+                    self.eng.import_lyric_candidate(&f, i);
+                    self.lyrics_search_open = false;
+                }
+            }
             "queue" => self.set_panel(Panel::Queue, cx),
             "menu" => {
                 if let Some(f) = self.eng.track_list.get(2).cloned() {
@@ -1015,6 +1043,9 @@ impl Player {
         e.active_job.is_some().hash(&mut h);
         e.jobs.len().hash(&mut h);
         e.search_results.len().hash(&mut h);
+        e.lyric_search_busy.hash(&mut h);
+        e.lyric_results.len().hash(&mut h);
+        e.lyric_search_error.is_some().hash(&mut h);
         e.artist_loading_name.hash(&mut h);
         e.album_loading_name.hash(&mut h);
         if e.view == View::Album {

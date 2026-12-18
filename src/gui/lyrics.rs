@@ -508,19 +508,222 @@ impl Player {
         self.genius_marks = Some((file, have, marks));
     }
 
+    /// Starts an LRCLIB search for the box's text (Enter or the Search button).
+    pub(super) fn start_lyric_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        let q = query.trim();
+        if q.is_empty() {
+            self.eng.set_notice("Type an artist and song name to search lyrics");
+        } else {
+            self.eng.search_lyrics_manual(q.to_string());
+        }
+        cx.notify();
+    }
+
+    /// Leaves the lyric search (Close, Escape) and drops its results.
+    pub(super) fn close_lyric_search(&mut self, cx: &mut Context<Self>) {
+        self.lyrics_search_open = false;
+        self.eng.clear_lyric_search();
+        cx.notify();
+    }
+
+    /// The lyric search: a box that searches LRCLIB, its matches (a click imports one into the
+    /// song) and the .lrc file import. Shown while the song has no lyrics, or when it was opened
+    /// over them.
+    fn render_lyric_search(&mut self, file: String, full: bool, cx: &mut Context<Self>) -> AnyElement {
+        // The box is prefilled once per song. A search left over from another song no longer applies.
+        if self.lyrics_q_file.as_deref() != Some(file.as_str()) {
+            if self.lyrics_q_file.replace(file.clone()).is_some() {
+                self.eng.clear_lyric_search();
+            }
+            let q = self
+                .eng
+                .current_track_entry()
+                .map(|e| format!("{} {}", e.artist, e.title).trim().to_string())
+                .unwrap_or_default();
+            self.lyrics_q.update(cx, |i, cx| i.set_text(q, cx));
+        }
+        let has_lyrics = !self.eng.lrc_lines.is_empty();
+        let pad = if full { 28. } else { 18. };
+        let results = &self.eng.lyric_results;
+        let busy = self.eng.lyric_search_busy;
+        let error = self.eng.lyric_search_error.clone();
+
+        let header = if has_lyrics {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_none()
+                .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(white(0.75)).child("Search lyrics"))
+                .child(
+                    soft_button("lyrics-search-close", None, "Close")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_lyric_search(cx))),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.))
+                .flex_none()
+                .child(icon("lyrics").size(px(30.)).text_color(white(0.3)))
+                .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(white(0.75)).child("Lyrics aren't available"))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(white(0.4))
+                        .text_center()
+                        .child("Search for synced lyrics below, or import an .lrc file."),
+                )
+                .into_any_element()
+        };
+
+        // The full player draws the same box, and one entity can't be drawn twice: the panel
+        // beneath the full player shows a plain field instead.
+        let box_text: AnyElement = if !full && self.full_player {
+            div().text_color(text3()).child("Search in the full player").into_any_element()
+        } else {
+            self.lyrics_q.clone().into_any_element()
+        };
+        let field = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .h(px(36.))
+            .px(px(12.))
+            .rounded(px(8.))
+            .bg(hsla(0., 0., 1., 0.07))
+            .border_1()
+            .border_color(separator())
+            .child(div().flex_1().min_w_0().text_size(px(14.)).child(box_text));
+        let input_row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .flex_none()
+            .child(field)
+            .child(pill_button("lyrics-search-go", "search", "Search", true).on_click(cx.listener(|this, _, _, cx| {
+                let q = this.lyrics_q.read(cx).text();
+                this.start_lyric_search(&q, cx);
+            })));
+
+        let body: AnyElement = if busy {
+            div().flex_none().text_size(px(12.5)).text_color(text2()).child("Searching…").into_any_element()
+        } else if let Some(err) = error {
+            div().flex_none().text_size(px(12.5)).text_color(text2()).child(SharedString::from(err)).into_any_element()
+        } else if results.is_empty() {
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(text3())
+                .child("Search LRCLIB for synced lyrics, then click a match to use it.")
+                .into_any_element()
+        } else {
+            let mut list = div().id("lyrics-results").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.));
+            // Only synced matches are listed; `i` stays the index `import_lyric_candidate` takes.
+            for (i, c) in results.iter().enumerate().filter(|(_, c)| c.synced) {
+                let file = file.clone();
+                // Album and length on one line; the lyrics' first lines in a dimmer third.
+                let mut meta = c.album.trim().to_string();
+                if c.duration > 0. {
+                    if !meta.is_empty() {
+                        meta.push_str(" · ");
+                    }
+                    meta.push_str(&fmt_time(c.duration));
+                }
+                list = list.child(
+                    div()
+                        .id(("lyr-cand", i))
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hover()))
+                        .child(
+                            div()
+                                .flex()
+                                .min_w_0()
+                                .text_size(px(13.5))
+                                .child(
+                                    div()
+                                        .flex_shrink()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(white(0.92))
+                                        .child(SharedString::from(c.title.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(text2())
+                                        .child(SharedString::from(format!("  —  {}", c.artist))),
+                                ),
+                        )
+                        .when(!meta.is_empty(), |d| {
+                            d.child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(meta)))
+                        })
+                        .when(!c.preview.is_empty(), |d| {
+                            d.child(div().truncate().text_size(px(11.5)).text_color(text3()).child(SharedString::from(c.preview.clone())))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.eng.import_lyric_candidate(&file, i);
+                            this.lyrics_search_open = false;
+                            cx.notify();
+                        })),
+                );
+            }
+            list.into_any_element()
+        };
+
+        let song = file.clone();
+        let mut footer = div().flex().items_center().gap(px(8.)).flex_none();
+        if !has_lyrics {
+            footer = footer.child(soft_button("lyrics-wider", Some("search"), "Search more lyrics").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.eng.manual_lyrics(&song, false);
+                    cx.notify();
+                },
+            )));
+        }
+        footer = footer.child(soft_button("lyrics-import", Some("plus"), "Import .lrc file…").on_click(cx.listener(
+            move |this, _, _, cx| {
+                this.eng.manual_lyrics(&file, true);
+                cx.notify();
+            },
+        )));
+
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(pad))
+            .pt(px(if has_lyrics { 14. } else { 22. }))
+            .pb(px(16.))
+            .child(header)
+            .child(input_row)
+            .child(body)
+            .child(footer)
+            .into_any_element()
+    }
+
     pub(super) fn render_lyrics_body(&mut self, full: bool, cx: &mut Context<Self>) -> AnyElement {
-        let pos = self.eng.lyric_position();
-        let nudge = self
-            .eng
-            .current_track_entry()
-            .map(|e| e.lrc_offset_ms as f64 / 1000.)
-            .unwrap_or(0.);
+        // The search stands in for the lyric lines when the song has none, and when it was opened over them.
+        let searching = self.lyrics_search_open || self.eng.lrc_lines.is_empty();
+        if let Some(file) = self.eng.player.current_file.clone().filter(|_| searching) {
+            return self.render_lyric_search(file, full, cx);
+        }
         if self.eng.lrc_lines.is_empty() {
-            let (head, sub) = if self.eng.player.current_file.is_some() {
-                ("Lyrics aren't available", "Synced lyrics are fetched automatically when they exist.")
-            } else {
-                ("Nothing playing", "Play a song to see its lyrics here.")
-            };
+            // Nothing is playing.
             return div()
                 .size_full()
                 .flex()
@@ -530,21 +733,16 @@ impl Player {
                 .gap(px(6.))
                 .px(px(24.))
                 .child(icon("lyrics").size(px(34.)).text_color(white(0.3)))
-                .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(white(0.75)).child(head))
-                .child(div().text_size(px(12.5)).text_color(white(0.4)).text_center().child(sub))
-                .when_some(self.eng.player.current_file.clone(), |d, file| {
-                    let song = file.clone();
-                    d.child(soft_button("lyrics-wider", Some("search"), "Search more lyrics").on_click(cx.listener(move |this, _, _, cx| {
-                        this.eng.manual_lyrics(&song, false);
-                        cx.notify();
-                    })))
-                    .child(soft_button("lyrics-import", Some("plus"), "Import .lrc file…").on_click(cx.listener(move |this, _, _, cx| {
-                        this.eng.manual_lyrics(&file, true);
-                        cx.notify();
-                    })))
-                })
+                .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(white(0.75)).child("Nothing playing"))
+                .child(div().text_size(px(12.5)).text_color(white(0.4)).text_center().child("Play a song to see its lyrics here."))
                 .into_any_element();
         }
+        let pos = self.eng.lyric_position();
+        let nudge = self
+            .eng
+            .current_track_entry()
+            .map(|e| e.lrc_offset_ms as f64 / 1000.)
+            .unwrap_or(0.);
 
         self.refresh_genius_marks();
         let marks = self.genius_marks.as_ref().map(|m| m.2.clone()).unwrap_or_default();

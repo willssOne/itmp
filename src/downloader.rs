@@ -2038,6 +2038,48 @@ mod tests {
         assert_eq!(parse_play_count("898K plays"), 898_000);
         assert_eq!(parse_play_count("674 plays"), 674);
     }
+
+    #[test]
+    fn lrc_preview_strips_timestamps_and_metadata() {
+        let lrc = "[ar: Lana Del Rey]\n[00:01.00]\n[00:12.34][00:40.00] Hello there\n[00:15.00]   \n[00:20.00] General Kenobi\n[00:25.00] Third line";
+        assert_eq!(lrc_preview(lrc), "Hello there / General Kenobi");
+        assert_eq!(lrc_preview("just words\n[ti: Title]"), "just words");
+        assert_eq!(lrc_preview("[offset:0]\n"), "");
+    }
+
+    #[test]
+    fn lyric_candidates_keep_synced_dedupe_and_skip_empty() {
+        let found = vec![
+            json!({"trackName": "Song", "artistName": "A", "albumName": "L", "duration": 200.2, "syncedLyrics": "[00:01.00] one\n[00:02.00] two", "plainLyrics": "one\ntwo"}),
+            json!({"trackName": "song", "artistName": "A", "albumName": "L2", "duration": 199.8, "syncedLyrics": "[00:01.00] one", "plainLyrics": null}),
+            json!({"trackName": "Song", "artistName": "A", "albumName": "L", "duration": 200.0, "syncedLyrics": null, "plainLyrics": "x"}),
+            json!({"trackName": "Song", "artistName": "A", "albumName": "L", "duration": 200.0, "syncedLyrics": "  ", "plainLyrics": "x"}),
+            json!({"trackName": "Other", "artistName": "B", "albumName": "", "duration": 0, "syncedLyrics": "[00:03.00] three", "plainLyrics": null}),
+        ];
+        let out = lyric_candidates(&found);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].title, "Song");
+        assert_eq!(out[0].album, "L");
+        assert_eq!(out[0].preview, "one / two");
+        assert!(out[0].synced);
+        assert_eq!(out[1].title, "Other");
+        assert_eq!(out[1].duration, 0.0);
+    }
+
+    #[test]
+    fn blank_lyric_query_returns_nothing_without_network() {
+        assert!(search_lyrics("   ").unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "hits LRCLIB over the network"]
+    fn live_lyric_search() {
+        let out = search_lyrics("lana del rey boarding school").expect("LRCLIB reachable");
+        println!("live lyric candidates: {}", out.len());
+        for c in out.iter().take(5) {
+            println!("  {} - {} [{}] {:.0}s | {}", c.title, c.artist, c.album, c.duration, c.preview);
+        }
+    }
 }
 
 /// Manual fallback: search without artist filters, including alternate album metadata.
@@ -2063,4 +2105,89 @@ pub fn wider_lyrics(title: &str, artist: &str, album: &str, duration: u64) -> Op
             rescale_lrc(&raw, duration as f64 / len as f64)
         } else { raw }
     })
+}
+
+/// One synced-lyrics match from LRCLIB's search, shown so the user can pick the right one.
+#[derive(Debug, Clone)]
+pub struct LyricCandidate {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: f64,   // seconds, 0 if unknown
+    pub synced: bool,    // true when LRCLIB has syncedLyrics
+    pub lrc: String,     // syncedLyrics text (only synced candidates are returned)
+    pub preview: String, // first 2 non-empty lyric lines without timestamps, joined with " / "
+}
+
+/// First lyric lines of an LRC body, with timestamps and `[tag:value]` metadata removed.
+fn lrc_preview(lrc: &str) -> String {
+    lrc.lines()
+        .filter_map(|line| {
+            let mut rest = line.trim();
+            let mut stamped = false;
+            while let Some(after) = rest.strip_prefix('[') {
+                let Some(end) = after.find(']') else { break };
+                if !after[..end].starts_with(|c: char| c.is_ascii_digit()) {
+                    break;
+                }
+                stamped = true;
+                rest = after[end + 1..].trim_start();
+            }
+            // Untimed bracket lines are metadata ([ar:...], [offset:...]), not lyrics.
+            if !stamped && rest.starts_with('[') {
+                return None;
+            }
+            (!rest.is_empty()).then_some(rest)
+        })
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// Keeps the LRCLIB hits that have synced lyrics, de-duplicated, at most 40.
+fn lyric_candidates(found: &[Value]) -> Vec<LyricCandidate> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in found {
+        let lrc = item.get("syncedLyrics").and_then(|v| v.as_str()).unwrap_or("");
+        if lrc.trim().is_empty() {
+            continue;
+        }
+        let text = |key: &str| item.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let (title, artist, album) = (text("trackName"), text("artistName"), text("albumName"));
+        let duration = item
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0);
+        if !seen.insert((title.to_lowercase(), artist.clone(), duration.round() as i64)) {
+            continue;
+        }
+        out.push(LyricCandidate {
+            preview: lrc_preview(lrc),
+            lrc: lrc.to_string(),
+            title,
+            artist,
+            album,
+            duration,
+            synced: true,
+        });
+        if out.len() == 40 {
+            break;
+        }
+    }
+    out
+}
+
+/// Manual lyric search: LRCLIB matches that carry synced lyrics, for the user to pick from.
+/// `Ok(vec![])` for a blank query; `Err` when LRCLIB cannot be reached or answers oddly.
+pub fn search_lyrics(query: &str) -> Result<Vec<LyricCandidate>, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unreachable = || "Couldn't reach LRCLIB".to_string();
+    let found = lrclib("search", &[("q", query)]).ok_or_else(unreachable)?;
+    let items = found.as_array().ok_or_else(unreachable)?;
+    Ok(lyric_candidates(items))
 }

@@ -851,6 +851,22 @@ impl Player {
         m = m.child(item!("m-import-lrc", "plus", "Import Lyrics…", false, |this, f, cx| {
             this.eng.manual_lyrics(&f, true);
         }));
+        // Written out rather than with `item!`, which has no window to focus the search box with.
+        let song = file.clone();
+        m = m.child(Self::menu_item("m-lyr-search", "search", "Search Lyrics…", false).on_click(cx.listener(move |this, _, window, cx| {
+            this.ctx_menu = None;
+            if this.eng.player.current_file.as_deref() == Some(song.as_str()) {
+                this.lyrics_search_open = true;
+                if this.panel() != Panel::Lyrics {
+                    // `set_panel` toggles, so only open it when it's closed.
+                    this.set_panel(Panel::Lyrics, cx);
+                }
+                window.focus(&this.lyrics_q.focus_handle(cx));
+            } else {
+                this.eng.set_notice("Play the song first to search its lyrics");
+            }
+            cx.notify();
+        })));
         m = m.child(Self::menu_sep());
         if let Some(pl) = in_playlist {
             m = m.child(item!("m-rmpl", "minus", "Remove from Playlist", false, |this, f, cx| {

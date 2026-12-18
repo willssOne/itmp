@@ -272,6 +272,7 @@ enum WorkerMsg {
     Synced(String, Result<(u64, u64), String>),
     LyricsFetched(String, bool),
     ManualLyrics(String, Result<String, String>, bool),
+    LyricSearchDone(u64, Result<Vec<downloader::LyricCandidate>, String>),
     LyricsAligned(String, Vec<LrcLine>),
     SyncSetupDone(Result<(), String>),
     SurroundDone(String, Result<surround::EncodeInfo, String>),
@@ -670,6 +671,12 @@ struct App {
     scrobble: scrobble::ScrobbleConfig,
     last_scrobble_note: String,
 
+    // Manual lyric search (LRCLIB candidates the user picks from)
+    pub lyric_results: Vec<downloader::LyricCandidate>,
+    pub lyric_search_busy: bool,
+    pub lyric_search_error: Option<String>,
+    lyric_search_req: u64,
+
     status: String,
     status_at: Instant,
     busy: bool,
@@ -824,6 +831,10 @@ impl App {
             album_return_view: View::AllTracks,
             album_req_id: 0,
             search_req_id: 0,
+            lyric_results: Vec::new(),
+            lyric_search_busy: false,
+            lyric_search_error: None,
+            lyric_search_req: 0,
             hits: HitAreas::default(),
             mouse_pos: (0, 0),
             last_click: None,
@@ -1054,6 +1065,35 @@ impl App {
             };
             let _ = tx.send(WorkerMsg::ManualLyrics(e.filename, result, import));
         });
+    }
+
+    /// Starts an LRCLIB lyric search; the reply arrives as `WorkerMsg::LyricSearchDone`.
+    pub fn search_lyrics_manual(&mut self, query: String) {
+        self.lyric_search_req += 1;
+        let req = self.lyric_search_req;
+        self.lyric_search_busy = true;
+        self.lyric_search_error = None;
+        self.lyric_results.clear();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = downloader::search_lyrics(&query);
+            let _ = tx.send(WorkerMsg::LyricSearchDone(req, res));
+        });
+    }
+
+    /// Installs candidate `idx` of the last lyric search as `file`'s synced lyrics.
+    pub fn import_lyric_candidate(&mut self, file: &str, idx: usize) {
+        let Some(c) = self.lyric_results.get(idx) else { return };
+        let _ = self.tx.send(WorkerMsg::ManualLyrics(file.to_string(), Ok(c.lrc.clone()), true));
+        self.lyric_results.clear();
+    }
+
+    /// Drops the current lyric search and ignores any reply still in flight.
+    pub fn clear_lyric_search(&mut self) {
+        self.lyric_search_req += 1;
+        self.lyric_results.clear();
+        self.lyric_search_error = None;
+        self.lyric_search_busy = false;
     }
 
     fn resync_lyrics(&mut self) {
@@ -3641,6 +3681,21 @@ impl App {
                             self.set_notice("Synced lyrics saved");
                         }
                         Err(err) => self.set_notice(err),
+                    }
+                }
+                WorkerMsg::LyricSearchDone(req, res) => {
+                    if req != self.lyric_search_req {
+                        continue;
+                    }
+                    self.lyric_search_busy = false;
+                    match res {
+                        Ok(list) => {
+                            if list.is_empty() {
+                                self.lyric_search_error = Some("No synced lyrics found for that search".into());
+                            }
+                            self.lyric_results = list;
+                        }
+                        Err(e) => self.lyric_search_error = Some(e),
                     }
                 }
                 WorkerMsg::LyricsFetched(file, found) => {
