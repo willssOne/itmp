@@ -8,8 +8,11 @@ use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, MouseMoveEvent,
 use super::{style::*, Player};
 use crate::{ButtonAction, View};
 
-/// The pointer in this strip (px from the top of the window) brings the Cinema bar back.
-const BAR_ZONE: f32 = 56.;
+/// The pointer at the very top edge (px from the top of the window) brings the Cinema bar back.
+/// Kept thin so reaching for Cinema's own top row (Exit, Letter rise) doesn't pull the bar over it.
+const BAR_EDGE: f32 = 8.;
+/// Height of the bar; while it's showing, the pointer anywhere over it keeps it up.
+pub(super) const BAR_H: f32 = 64.;
 /// How long the Cinema bar stays up after the pointer leaves that strip.
 const BAR_HOLD: Duration = Duration::from_millis(1500);
 
@@ -84,7 +87,8 @@ impl Player {
         if !matches!(self.eng.view, View::Cinema) {
             return;
         }
-        let in_zone = ev.position.y < px(BAR_ZONE);
+        let zone = if self.cine_bar_reveal() > 0.01 { BAR_H + BAR_EDGE } else { BAR_EDGE };
+        let in_zone = ev.position.y < px(zone);
         if in_zone == self.cine_in_zone {
             return;
         }

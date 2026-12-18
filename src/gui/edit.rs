@@ -717,10 +717,12 @@ impl Player {
         // ---- chrome: shows on hover (always with the HUD on) -------------------------
         let hud = self.eng.cinema.show_hud;
         let title = self.eng.current_track_entry().map(|e| format!("{} — {}", e.title, e.artist)).unwrap_or_default();
+        // When the app bar slides down over Cinema, this row slides down below it so Exit stays reachable.
+        let below_bar = super::cinema::BAR_H * self.cine_bar_reveal();
         let chrome = div()
             .id("edit-chrome")
             .absolute()
-            .top_0()
+            .top(px(below_bar))
             .left_0()
             .right_0()
             .h(px(56.))
