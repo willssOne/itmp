@@ -165,6 +165,17 @@ pub struct UiPrefs {
     /// Latest searches, newest first (shown when the search field is empty).
     #[serde(default)]
     pub recent_searches: Vec<String>,
+    /// Artwork of what each recent search found, by lowercase query.
+    #[serde(default)]
+    pub recent_art: std::collections::BTreeMap<String, SearchArt>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SearchArt {
+    pub url: String,
+    /// An artist photo, drawn as a circle.
+    #[serde(default)]
+    pub artist: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

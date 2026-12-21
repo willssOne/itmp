@@ -8,7 +8,7 @@ use gpui::{
     ObjectFit, ScrollWheelEvent, SharedString, Window,
 };
 
-use super::{bar::bounds_probe_h, fade_up, overlays::PopKind, style::*, Player};
+use super::{bar::bounds_probe_h, fade_up, overlays::PopKind, style::*, CompletionKind, Player};
 use crate::{ButtonAction, View};
 
 pub(super) const ROW_H: f32 = 54.;
@@ -149,7 +149,7 @@ impl Player {
 
         let suggestions = focused.then(|| {
             let rows = self.completions(cx);
-            let mut menu = div().flex().flex_col().px(px(12.)).text_size(px(12.));
+            let mut menu = div().flex().flex_col().gap(px(2.)).px(px(12.)).text_size(px(12.));
             if !rows.is_empty() && self.search.read(cx).text().trim().is_empty() {
                 menu = menu.child(div().flex().justify_between().py(px(6.)).text_color(text3())
                     .child("Recent searches")
@@ -160,14 +160,68 @@ impl Player {
                             cx.notify();
                         }))));
             }
-            for (i, q) in rows.into_iter().enumerate() {
-                menu = menu.child(div().id(("completion", i)).rounded(px(6.)).p(px(6.))
-                    .cursor_pointer().truncate().child(q.clone())
-                    .when(self.suggestion_index == Some(i), |d| d.bg(selected_bg()))
-                    .hover(|d| d.bg(hover()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.submit_completion(q.clone(), window, cx);
-                    })));
+            // The sidebar without the paddings, the artwork and the gap next to it.
+            let label_w = (self.sidebar_w() - 24. - 10. - 30. - 9.).max(0.);
+            for (i, c) in rows.into_iter().enumerate() {
+                let q = c.query.clone();
+                let thumb = c
+                    .thumb
+                    .as_deref()
+                    .filter(|u| !u.is_empty())
+                    .and_then(|u| self.eng.thumbs.get(&format!("url:{u}")).cloned());
+                let art: AnyElement = match thumb {
+                    Some(p) => img(p)
+                        .size(px(30.))
+                        .flex_none()
+                        .when(c.round, |i| i.rounded_full())
+                        .when(!c.round, |i| i.rounded(px(5.)))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                    None => match c.kind {
+                        CompletionKind::Recent => div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.))
+                            .rounded(px(5.))
+                            .bg(hsla(0., 0., 1., 0.06))
+                            .child(icon("search").size(px(13.)).text_color(text3()))
+                            .into_any_element(),
+                        CompletionKind::Artist => art_placeholder_icon(30., 15., "mic-artist").into_any_element(),
+                        CompletionKind::Song => art_placeholder_icon(30., 5., "note").into_any_element(),
+                        CompletionKind::Album => art_placeholder_icon(30., 5., "disc").into_any_element(),
+                    },
+                };
+                menu = menu.child(
+                    div()
+                        .id(("completion", i))
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .rounded(px(6.))
+                        .px(px(5.))
+                        .py(px(4.))
+                        .cursor_pointer()
+                        .when(self.suggestion_index == Some(i), |d| d.bg(selected_bg()))
+                        .hover(|d| d.bg(hover()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.submit_completion(q.clone(), window, cx);
+                        }))
+                        .child(art)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .child(div().text_size(px(12.)).child(ellipsize(&c.label, label_w, 12., cx)))
+                                .when(!c.meta.is_empty(), |d| {
+                                    d.child(div().text_size(px(10.5)).text_color(text3()).child(ellipsize(&c.meta, label_w, 10.5, cx)))
+                                }),
+                        ),
+                );
             }
             menu
         });
@@ -620,6 +674,13 @@ impl Player {
                 .when(ix % 2 == 1, |d| d.bg(hsla(0., 0., 1., 0.022)))
                 .when(selected == Some(ix), |d| d.bg(selected_bg()))
                 .hover(|s| s.bg(hover()))
+                .when(e.stream.is_some(), |d| {
+                    let f = SharedString::from(fname.clone());
+                    d.on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                        let file = f.clone();
+                        this.hover_warm(f.clone(), *on, move |eng| eng.warm_file(&file), cx);
+                    }))
+                })
                 .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                     this.row_picked = true;
                     if ev.modifiers().shift {

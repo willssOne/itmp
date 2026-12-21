@@ -2266,8 +2266,9 @@ impl App {
 
     fn prime_thumbs(&mut self, jobs: Vec<(String, String)>) {
         let mut missing = Vec::new();
+        let mut queued = HashSet::new();
         for (key, url) in jobs {
-            if self.thumbs.contains_key(&key) {
+            if !queued.insert(key.clone()) || self.thumbs.contains_key(&key) {
                 continue;
             }
             if let Some(path) = cached_remote_image(&key) {
@@ -3859,8 +3860,12 @@ impl App {
                     match result {
                         Ok((songs, cursor)) => {
                             self.song_cursor = cursor;
-                            self.prime_thumbs(songs.iter().filter(|r| !r.thumbnail.is_empty())
-                                .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone())).collect());
+                            let jobs = songs
+                                .iter()
+                                .filter(|r| !r.thumbnail.is_empty())
+                                .map(|r| (format!("url:{}", r.thumbnail), r.thumbnail.clone()))
+                                .collect();
+                            self.prime_thumbs(jobs);
                             self.search_results.extend(songs.iter().filter(|r| self.song_filter.matches(r)).cloned());
                             self.song_pool.extend(songs);
                             if self.search_state.selected().is_none() && !self.search_results.is_empty() {
@@ -3900,7 +3905,20 @@ impl App {
                 WorkerMsg::Suggested(req, input, suggestions) => {
                     if req != self.suggest_req { continue; }
                     self.suggest_for = input;
+                    let jobs = suggestions
+                        .entities
+                        .iter()
+                        .filter_map(|e| {
+                            let thumb = match e {
+                                search::SuggestEntity::Artist { thumb, .. } => thumb.as_str(),
+                                search::SuggestEntity::Song(r) => r.thumbnail.as_str(),
+                                search::SuggestEntity::Album { thumb, .. } => thumb.as_str(),
+                            };
+                            (!thumb.trim().is_empty()).then(|| (format!("url:{thumb}"), thumb.to_string()))
+                        })
+                        .collect();
                     self.suggestions = suggestions;
+                    self.prime_thumbs(jobs);
                 }
                 WorkerMsg::DownloadDone(job, res) => {
                     let active = self.active_job.take().unwrap_or_else(|| (*job).clone());
@@ -4892,12 +4910,29 @@ impl App {
 
     /// Shows a finished (or cached) first page of results.
     fn apply_search_page(&mut self, page: search::SearchPage) {
-        let mut jobs: Vec<(String, String)> = page
-            .songs
-            .iter()
-            .filter(|r| !r.thumbnail.is_empty())
-            .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone()))
-            .collect();
+        let mut jobs: Vec<(String, String)> = Vec::new();
+        for r in &page.songs {
+            if r.thumbnail.is_empty() {
+                continue;
+            }
+            jobs.push((format!("url:{}", r.thumbnail), r.thumbnail.clone()));
+        }
+        let art = page
+            .top
+            .as_ref()
+            .and_then(|t| t.art())
+            .or_else(|| page.songs.iter().find(|r| !r.thumbnail.is_empty()).map(|r| (r.thumbnail.as_str(), false)))
+            .map(|(url, artist)| cache::SearchArt { url: url.to_string(), artist });
+        if let Some(art) = art {
+            self.remember_search_art(art);
+        }
+        // The best match is the likeliest click: have it ready to play.
+        if let Some(r) = match &page.top {
+            Some(search::TopHit::Song(r)) => Some(r),
+            _ => page.songs.first(),
+        } {
+            self.warm_job(&Job::from_upload(r));
+        }
         let remote = page
             .albums
             .iter()
@@ -4968,6 +5003,12 @@ impl App {
     }
 
     /// Asks for typeahead suggestions; the answer arrives as `WorkerMsg::Suggested`.
+    /// The input changed: ignore the answer to an older request, but keep its suggestions
+    /// until the next one arrives (see `Suggestions::fitting`).
+    pub fn outdate_suggestions(&mut self) {
+        self.suggest_req += 1;
+    }
+
     pub fn request_suggestions(&mut self, input: &str) {
         self.suggest_req += 1;
         let req = self.suggest_req;
@@ -4998,11 +5039,34 @@ impl App {
             recent.retain(|r| !r.eq_ignore_ascii_case(&q));
             recent.insert(0, q);
             recent.truncate(12);
+            let kept: HashSet<String> = recent.iter().map(|r| r.to_lowercase()).collect();
+            lib.ui.recent_art.retain(|q, _| kept.contains(q));
         });
     }
 
+    /// Keeps the artwork of what the current search found, for its row under Recent searches.
+    fn remember_search_art(&mut self, art: cache::SearchArt) {
+        let q = self.last_search_query.trim().to_lowercase();
+        let ui = &self.lib.ui;
+        if ui.recent_art.get(&q) == Some(&art) || !ui.recent_searches.iter().any(|r| r.to_lowercase() == q) {
+            return;
+        }
+        self.edit(|lib| {
+            lib.ui.recent_art.insert(q, art);
+        });
+    }
+
+    /// Loads the artwork of recent searches, so it's there when the search field gets focus.
+    pub fn prime_recent_art(&mut self) {
+        let jobs = self.lib.ui.recent_art.values().map(|a| (format!("url:{}", a.url), a.url.clone())).collect();
+        self.prime_thumbs(jobs);
+    }
+
     pub fn forget_searches(&mut self) {
-        self.edit(|lib| lib.ui.recent_searches.clear());
+        self.edit(|lib| {
+            lib.ui.recent_searches.clear();
+            lib.ui.recent_art.clear();
+        });
     }
 
     fn more_available(&self) -> bool {

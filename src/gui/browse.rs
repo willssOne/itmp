@@ -659,6 +659,13 @@ impl Player {
             .rounded(px(8.))
             .cursor_pointer()
             .hover(|s| s.bg(hover()))
+            .when(e.stream.is_some(), |d| {
+                let f = SharedString::from(fname.to_string());
+                d.on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                    let file = f.clone();
+                    this.hover_warm(f.clone(), *on, move |eng| eng.warm_file(&file), cx);
+                }))
+            })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.play_ctx(&f_play, &ctx, src.clone(), cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                 cx.stop_propagation();

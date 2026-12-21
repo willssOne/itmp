@@ -2683,7 +2683,10 @@ fn search_view(f: &mut Frame, app: &mut App, area: Rect) {
                 let (title, artist) = r.song_name();
                 let saved = app.saved_ids.contains(&r.id);
                 let mut row = Row::new(&t, title);
-                row.thumb = app.thumbs.get(&format!("yt:{}", r.id)).cloned();
+                row.thumb = (!r.thumbnail.is_empty())
+                    .then(|| app.thumbs.get(&format!("url:{}", r.thumbnail)).cloned())
+                    .flatten()
+                    .or_else(|| app.thumbs.get(&format!("yt:{}", r.id)).cloned());
                 row.artist = if artist.is_empty() { r.uploader.clone() } else { artist };
                 row.album = r.album.clone();
                 if let Some(src) = r.source_label() {

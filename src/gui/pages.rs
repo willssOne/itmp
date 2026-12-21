@@ -262,10 +262,15 @@ impl Player {
             None => art_placeholder(40., 5.).into_any_element(),
         });
         let job = Job::from_spec(tr, None);
+        let warm = job.clone();
         div()
             .id(("spec", ix))
             .when(self.selected_download(&job).is_some(), |d| d.bg(selected_bg()))
             .on_mouse_down(gpui::MouseButton::Right, self.remote_click(Job::from_spec(tr, None), cx))
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                let job = warm.clone();
+                this.hover_warm(SharedString::from(format!("spec:{ix}:{}", job.title)), *on, move |eng| eng.warm_job(&job), cx);
+            }))
             .group(group)
             .flex()
             .items_center()
@@ -345,7 +350,8 @@ impl Player {
         let saved = self.eng.saved_ids.contains(&r.id) || self.eng.is_saved(&title, &artist, r.seconds());
         let add_job = row.clone();
         let play = row.clone();
-        let thumb = self.eng.thumbs.get(&format!("yt:{}", r.id)).cloned();
+        let thumb = self.remote_thumb((!r.thumbnail.is_empty()).then_some(r.thumbnail.as_str()))
+            .or_else(|| self.eng.thumbs.get(&format!("yt:{}", r.id)).cloned());
         let downloading = self.eng.active_job.as_ref().is_some_and(|j| j.same_recording(&row));
         let queued = self.eng.jobs.iter().any(|j| j.same_recording(&row));
         // Single songs are saved from the right-click menu; the cell only reports state.
@@ -360,6 +366,7 @@ impl Player {
         };
         let streams = self.search_streams(r);
         let source = r.source_label();
+        let (warm, warm_key) = (row.clone(), SharedString::from(format!("sr:{}", r.id)));
         let group = SharedString::from(format!("sr-g{ix}-{compact}"));
         let key = if compact { "sr-top" } else { "sr" };
         div()
@@ -367,6 +374,10 @@ impl Player {
             .group(group.clone())
             .when(self.selected_download(&row).is_some(), |d| d.bg(selected_bg()))
             .on_mouse_down(gpui::MouseButton::Right, self.remote_click(row, cx))
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                let job = warm.clone();
+                this.hover_warm(warm_key.clone(), *on, move |eng| eng.warm_job(&job), cx);
+            }))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -474,7 +485,9 @@ impl Player {
             ),
             TopHit::Song(r) => {
                 let (t, artist) = r.song_name();
-                (self.eng.thumbs.get(&format!("yt:{}", r.id)).cloned(), false, t, "Song", artist)
+                let thumb = self.remote_thumb((!r.thumbnail.is_empty()).then_some(r.thumbnail.as_str()))
+                    .or_else(|| self.eng.thumbs.get(&format!("yt:{}", r.id)).cloned());
+                (thumb, false, t, "Song", artist)
             }
             TopHit::Album(a) => (
                 self.remote_thumb(a.cover_url.as_deref()),

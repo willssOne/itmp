@@ -8,8 +8,8 @@
 //! * **Intent.** A query that names an artist ("drake") shows that artist as the top result and
 //!   their most popular songs first, instead of whatever happens to contain the word. A query
 //!   that names an album shows the album. Otherwise the best matching song is the top result.
-//! * **Typeahead.** [`suggest`] returns query completions plus artists, songs and albums while
-//!   the user types (YouTube Music's suggestion endpoint).
+//! * **Typeahead.** [`suggest`] returns music-only artists, songs and albums from Deezer's
+//!   catalog while the user types, complete with artwork for the dropdown.
 
 use std::collections::HashSet;
 
@@ -19,10 +19,9 @@ use serde_json::Value;
 use crate::{
     artist::{self, curl_get_text, url_encode_query, AlbumSummary},
     downloader::{
-        edit_distance_le_one, extract_url_tracks, folded_words, has_strong_match, parse_play_count,
+        edit_distance_le_one, extract_url_tracks, folded_words, has_strong_match,
         query_token_matches, rank_and_dedupe_songs, search_soundcloud, soundcloud_page,
-        unrequested_variant_penalty, upgrade_ytm_thumb, ytm_page, SearchResult, SongCursor,
-        SongFilter, SongPage,
+        unrequested_variant_penalty, ytm_page, SearchResult, SongCursor, SongFilter, SongPage,
     },
     names,
 };
@@ -502,129 +501,191 @@ pub enum SuggestEntity {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Suggestions {
-    /// Completed queries ("lana del rey young and beautiful").
-    pub queries: Vec<String>,
     pub entities: Vec<SuggestEntity>,
 }
 
-fn runs_text(v: Option<&Value>) -> String {
-    v.and_then(|v| v.get("runs"))
-        .and_then(Value::as_array)
-        .map(|runs| runs.iter().filter_map(|r| r.get("text").and_then(Value::as_str)).collect())
-        .unwrap_or_default()
+impl Suggestions {
+    /// The suggestions that still fit `input`, so the list stays up while newer ones load.
+    pub fn fitting<'a>(&'a self, input: &str) -> impl Iterator<Item = &'a SuggestEntity> {
+        let tokens = folded_words(input);
+        self.entities.iter().filter(move |e| {
+            !tokens.is_empty()
+                && match e {
+                    SuggestEntity::Artist { name, .. } => suggest_matches(&tokens, name),
+                    SuggestEntity::Song(r) => {
+                        let (title, artist) = r.song_name();
+                        suggest_matches(&tokens, &format!("{title} {artist}"))
+                    }
+                    SuggestEntity::Album { title, artist, .. } => suggest_matches(&tokens, &format!("{title} {artist}")),
+                }
+        })
+    }
 }
 
-fn parse_suggest_item(r: &Value) -> Option<SuggestEntity> {
-    let cols = r.get("flexColumns")?.as_array()?;
-    let col = |i: usize| runs_text(cols.get(i).and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text")));
-    let title = col(0).trim().to_string();
+impl TopHit {
+    /// Artwork of the hit, and whether it is an artist photo.
+    pub fn art(&self) -> Option<(&str, bool)> {
+        match self {
+            TopHit::Artist(a) => a.picture.as_deref().map(|u| (u, true)),
+            TopHit::Song(r) => Some((r.thumbnail.as_str(), false)),
+            TopHit::Album(a) => a.cover_url.as_deref().map(|u| (u, false)),
+        }
+        .filter(|(u, _)| !u.is_empty())
+    }
+}
+
+/// Typeahead match: partial words ("wee" → "weeknd") and one-letter typos ("rapsody" → "rhapsody").
+fn suggest_token_matches(token: &str, words: &[String], norm: &str) -> bool {
+    !token.is_empty()
+        && (words.iter().any(|w| w.starts_with(token)) || query_token_matches(token, words, norm))
+}
+
+fn suggest_matches(tokens: &[String], text: &str) -> bool {
+    let words = folded_words(text);
+    let norm = names::norm(text);
+    tokens.iter().all(|t| suggest_token_matches(t, &words, &norm))
+}
+
+fn deezer_suggest_artist(a: &Value) -> Option<ArtistHit> {
+    let name = a.get("name")?.as_str()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    Some(ArtistHit {
+        name,
+        picture: a
+            .get("picture_medium")
+            .or_else(|| a.get("picture_big"))
+            .and_then(Value::as_str)
+            .filter(|u| !u.contains("/artist//"))
+            .map(str::to_string),
+        fans: a.get("nb_fan").and_then(Value::as_u64).unwrap_or(0),
+        id: a.get("id").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
+fn deezer_suggest_album(a: &Value) -> Option<AlbumSummary> {
+    let id = a.get("id")?.as_u64()?;
+    let title = a.get("title")?.as_str()?.trim().to_string();
     if title.is_empty() {
         return None;
     }
-    let subtitle = col(1);
-    let parts: Vec<String> = subtitle.split(" • ").map(|p| p.trim().to_string()).collect();
-    let thumb = r
-        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
-        .and_then(Value::as_array)
-        .and_then(|a| a.last())
-        .and_then(|t| t.get("url"))
-        .and_then(Value::as_str)
-        .map(upgrade_ytm_thumb)
-        .unwrap_or_default();
-    let page_type = r
-        .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
-        .and_then(Value::as_str);
-    match page_type {
-        Some("MUSIC_PAGE_TYPE_ARTIST") => return Some(SuggestEntity::Artist { name: title, thumb }),
-        Some("MUSIC_PAGE_TYPE_ALBUM") => {
-            // "Album • Lana Del Rey • 2012", "EP • …", "Single • …"
-            let artist = parts.get(1).cloned().unwrap_or_default();
-            let year = parts.get(2).cloned().unwrap_or_default();
-            return Some(SuggestEntity::Album { title, artist, year, thumb });
-        }
-        Some(_) => return None,
-        None => {}
-    }
-    let watch = r.pointer("/navigationEndpoint/watchEndpoint")?;
-    let kind = watch
-        .pointer("/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
-        .and_then(Value::as_str)?;
-    // Official audio only, like the rest of search.
-    if kind != "MUSIC_VIDEO_TYPE_ATV" {
-        return None;
-    }
-    let id = watch.get("videoId")?.as_str()?.to_string();
-    // "Song • Lana Del Rey • 649M plays"
-    let artist = parts.get(1).cloned().unwrap_or_default();
-    let plays = parts.iter().map(|p| parse_play_count(p)).max().unwrap_or(0);
-    Some(SuggestEntity::Song(SearchResult {
-        url: format!("https://music.youtube.com/watch?v={id}"),
+    Some(AlbumSummary {
         id,
-        duration: String::new(),
-        uploader: crate::cache::clean_artist_name(&artist),
-        channel: artist,
         title,
-        thumbnail: thumb,
-        album: String::new(),
-        plays,
-        official_audio: true,
-        rank: 0,
-    }))
+        artist: a.pointer("/artist/name").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+        record_type: a.get("record_type").and_then(Value::as_str).unwrap_or("album").to_ascii_lowercase(),
+        release_year: a.get("release_date").and_then(Value::as_str).unwrap_or("").chars().take(4).collect(),
+        track_count: a.get("nb_tracks").and_then(Value::as_u64).unwrap_or(0) as usize,
+        cover_url: a
+            .get("cover_medium")
+            .or_else(|| a.get("cover_big"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
 }
 
-pub(crate) fn parse_suggestions(doc: &Value) -> Suggestions {
-    let mut out = Suggestions::default();
-    let sections = doc.get("contents").and_then(Value::as_array).cloned().unwrap_or_default();
-    for section in &sections {
-        let Some(items) = section.pointer("/searchSuggestionsSectionRenderer/contents").and_then(Value::as_array) else {
-            continue;
-        };
-        for item in items {
-            if let Some(s) = item.get("searchSuggestionRenderer") {
-                let q = runs_text(s.get("suggestion")).trim().to_string();
-                if !q.is_empty() && !out.queries.contains(&q) {
-                    out.queries.push(q);
-                }
-            } else if let Some(entity) = item.get("musicResponsiveListItemRenderer").and_then(parse_suggest_item) {
-                out.entities.push(entity);
-            }
+/// Turns Deezer typeahead results into music-only suggestions relevant to `query`.
+fn suggestions_from(query: &str, tracks: Vec<SearchResult>, artists: Vec<ArtistHit>, albums: Vec<AlbumSummary>) -> Suggestions {
+    let tokens = folded_words(query);
+    if tokens.is_empty() {
+        return Suggestions::default();
+    }
+    let q_norm = names::norm(query);
+
+    let mut artist_names = HashSet::new();
+    let mut artists: Vec<ArtistHit> = artists
+        .into_iter()
+        .filter(|a| suggest_matches(&tokens, &a.name))
+        .filter(|a| artist_names.insert(names::norm(&a.name)))
+        .collect();
+    // Deezer's artist search can surface tiny tracks/namesakes; prefer the biggest match.
+    artists.sort_by(|a, b| b.fans.cmp(&a.fans));
+
+    let mut track_ids = HashSet::new();
+    let mut track_keys = HashSet::new();
+    let mut songs: Vec<SearchResult> = tracks
+        .into_iter()
+        .filter(|r| {
+            let (title, artist) = r.song_name();
+            suggest_matches(&tokens, &format!("{title} {artist}"))
+        })
+        .filter(|r| track_ids.insert(r.id.clone()) && track_keys.insert(song_key(r)))
+        .collect();
+    songs.truncate(3);
+
+    let mut album_keys = HashSet::new();
+    let mut albums: Vec<AlbumSummary> = albums
+        .into_iter()
+        .filter(|a| suggest_matches(&tokens, &format!("{} {}", a.title, a.artist)))
+        .filter(|a| album_keys.insert(format!("{}|{}", names::norm(&a.artist), names::norm(&a.title))))
+        .collect();
+    albums.truncate(2);
+
+    // An artist only headlines when it is a substantial match; otherwise songs answer the query.
+    let has_other = !songs.is_empty() || !albums.is_empty();
+    let artist = artists.into_iter().next().filter(|a| {
+        a.fans >= 10_000 || (!has_other && names::norm(&a.name) == q_norm)
+    });
+    let leading = artist.as_ref().is_some_and(|a| a.fans >= 50_000 && query.trim().chars().count() >= 2);
+
+    let mut entities = Vec::new();
+    if leading {
+        if let Some(a) = &artist {
+            entities.push(SuggestEntity::Artist { name: a.name.clone(), thumb: a.picture.clone().unwrap_or_default() });
         }
     }
-    out
+    entities.extend(songs.into_iter().map(SuggestEntity::Song));
+    entities.extend(albums.into_iter().map(|a| SuggestEntity::Album {
+        title: a.title,
+        artist: a.artist,
+        year: a.release_year,
+        thumb: a.cover_url.unwrap_or_default(),
+    }));
+    if !leading {
+        if let Some(a) = artist {
+            entities.push(SuggestEntity::Artist { name: a.name, thumb: a.picture.unwrap_or_default() });
+        }
+    }
+    Suggestions { entities }
 }
 
-/// Typeahead for a partial query. Network: one small request (~100–300 ms).
+/// Typeahead for a partial query. Network: three small Deezer catalog queries in parallel.
 pub fn suggest(input: &str) -> Suggestions {
     let q = input.trim();
-    if q.is_empty() || q.starts_with("http") {
+    if q.is_empty() || q.starts_with("http") || q.starts_with("spotify:") {
         return Suggestions::default();
     }
-    let body = serde_json::json!({
-        "context": {"client": {"clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en", "gl": "US"}},
-        "input": q,
-    })
-    .to_string();
-    let Ok(out) = crate::proc::cmd("curl")
-        .args([
-            "-sL", "--max-time", "5", "-X", "POST",
-            "-H", "Content-Type: application/json",
-            "-H", "Origin: https://music.youtube.com",
-            "-H", "Referer: https://music.youtube.com/",
-            "-A", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-            "--data-raw", &body,
-            "https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false",
-        ])
-        .output()
-    else {
-        return Suggestions::default();
-    };
-    serde_json::from_slice::<Value>(&out.stdout).map(|d| parse_suggestions(&d)).unwrap_or_default()
+    let (tracks, artists, albums) = std::thread::scope(|s| {
+        let tracks = s.spawn(|| {
+            deezer_get("search", q, "&limit=10")
+                .map(|v| deezer_tracks_from(&v))
+                .unwrap_or_default()
+        });
+        let artists = s.spawn(|| {
+            deezer_get("search/artist", q, "&limit=6")
+                .and_then(|v| v.get("data").and_then(Value::as_array).cloned())
+                .map(|arr| arr.iter().filter_map(deezer_suggest_artist).collect())
+                .unwrap_or_default()
+        });
+        let albums = s.spawn(|| {
+            deezer_get("search/album", q, "&limit=6")
+                .and_then(|v| v.get("data").and_then(Value::as_array).cloned())
+                .map(|arr| arr.iter().filter_map(deezer_suggest_album).collect())
+                .unwrap_or_default()
+        });
+        (
+            tracks.join().unwrap_or_default(),
+            artists.join().unwrap_or_default(),
+            albums.join().unwrap_or_default(),
+        )
+    });
+    suggestions_from(q, tracks, artists, albums)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn song(id: &str, title: &str, artist: &str, secs: u64, rank: u64) -> SearchResult {
         SearchResult {
@@ -754,47 +815,116 @@ mod tests {
         assert_eq!(titles, ["Summertime Sadness", "Crazy For You", "Lies (feat. Lana Del Rey)"]);
     }
 
+    fn artist(name: &str, fans: u64, picture: &str) -> ArtistHit {
+        ArtistHit { name: name.into(), picture: (!picture.is_empty()).then(|| picture.into()), fans, id: 0 }
+    }
+
+    fn album(title: &str, artist: &str, year: &str, cover: &str) -> AlbumSummary {
+        AlbumSummary {
+            id: 1,
+            title: title.into(),
+            artist: artist.into(),
+            record_type: "album".into(),
+            release_year: year.into(),
+            track_count: 10,
+            cover_url: (!cover.is_empty()).then(|| cover.into()),
+        }
+    }
+
     #[test]
-    fn parses_typeahead() {
-        let doc = json!({"contents": [
-            {"searchSuggestionsSectionRenderer": {"contents": [
-                {"searchSuggestionRenderer": {"suggestion": {"runs": [{"text": "lana del"}, {"text": " rey"}]}}},
-                {"searchSuggestionRenderer": {"suggestion": {"runs": [{"text": "lana del rey born to die"}]}}}
-            ]}},
-            {"searchSuggestionsSectionRenderer": {"contents": [
-                {"musicResponsiveListItemRenderer": {
-                    "flexColumns": [
-                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Lana Del Rey"}]}}},
-                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "274M monthly audience"}]}}}
-                    ],
-                    "navigationEndpoint": {"browseEndpoint": {"browseId": "UC1", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}
-                }},
-                {"musicResponsiveListItemRenderer": {
-                    "flexColumns": [
-                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Young And Beautiful"}]}}},
-                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song"}, {"text": " • "}, {"text": "Lana Del Rey"}, {"text": " • "}, {"text": "649M plays"}]}}}
-                    ],
-                    "navigationEndpoint": {"watchEndpoint": {"videoId": "mjcX-5lKdeg", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}
-                }},
-                {"musicResponsiveListItemRenderer": {
-                    "flexColumns": [
-                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Video Games (Official Video)"}]}}},
-                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Video • Lana Del Rey"}]}}}
-                    ],
-                    "navigationEndpoint": {"watchEndpoint": {"videoId": "v", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}
-                }}
-            ]}}
-        ]});
-        let s = parse_suggestions(&doc);
-        assert_eq!(s.queries, ["lana del rey", "lana del rey born to die"]);
-        assert_eq!(s.entities.len(), 2);
-        assert!(matches!(&s.entities[0], SuggestEntity::Artist { name, .. } if name == "Lana Del Rey"));
+    fn typeahead_returns_music_entities_with_artwork() {
+        let tracks = vec![
+            SearchResult { thumbnail: "https://cdn/after-hours.jpg".into(), album: "After Hours".into(), ..song("dz:1", "Blinding Lights", "The Weeknd", 200, 984_833) },
+            SearchResult { thumbnail: "https://cdn/after-hours.jpg".into(), album: "After Hours".into(), ..song("dz:2", "Save Your Tears", "The Weeknd", 215, 955_918) },
+            SearchResult { thumbnail: "https://cdn/gta.jpg".into(), album: "Grand Theft Auto VI: The Album".into(), ..song("dz:3", "Only One", "Fcukers", 145, 681_779) },
+            song("dz:4", "Blinding Lights", "The Weeknd", 200, 900_000),
+        ];
+        let artists = vec![
+            artist("The Weeknd", 14_890_369, "https://cdn/weeknd.jpg"),
+            artist("Rihanna", 18_255_514, "https://cdn/rihanna.jpg"),
+        ];
+        let albums = vec![
+            album("After Hours", "The Weeknd", "2020", "https://cdn/after-hours-art.jpg"),
+            album("Grand Theft Auto VI", "Grand Theft Auto VI", "", ""),
+        ];
+        let s = suggestions_from("the weeknd", tracks.clone(), artists.clone(), albums.clone());
+        assert!(matches!(&s.entities[0], SuggestEntity::Artist { name, thumb } if name == "The Weeknd" && thumb == "https://cdn/weeknd.jpg"));
         match &s.entities[1] {
             SuggestEntity::Song(r) => {
-                assert_eq!((r.title.as_str(), r.uploader.as_str(), r.plays), ("Young And Beautiful", "Lana Del Rey", 649_000_000));
-                assert_eq!(r.id, "mjcX-5lKdeg");
+                assert_eq!((r.title.as_str(), r.uploader.as_str()), ("Blinding Lights", "The Weeknd"));
+                assert_eq!(r.thumbnail, "https://cdn/after-hours.jpg");
             }
             other => panic!("{other:?}"),
+        }
+        assert_eq!(s.entities.iter().filter(|e| matches!(e, SuggestEntity::Song(_))).count(), 2);
+        assert!(matches!(&s.entities[3], SuggestEntity::Album { title, artist, year, thumb }
+            if title == "After Hours" && artist == "The Weeknd" && year == "2020" && thumb == "https://cdn/after-hours-art.jpg"));
+
+        // Typing on keeps what still fits while the next request runs.
+        assert_eq!(s.fitting("the weeknd bl").count(), 1);
+        assert_eq!(s.fitting("the weeknd blinding").count(), 1);
+        assert_eq!(s.fitting("the beatles").count(), 0);
+        assert_eq!(s.fitting("  ").count(), 0);
+
+        // Unrelated general completions like "the weeknd gta 6" never enter the dropdown.
+        assert!(suggestions_from("the weeknd gta 6", tracks.clone(), artists.clone(), albums.clone()).entities.is_empty());
+        assert!(suggestions_from("the weeknd hong kong", tracks, artists, albums).entities.is_empty());
+    }
+
+    #[test]
+    fn typeahead_ranks_songs_before_minor_namesake_artists() {
+        let tracks = vec![
+            song("dz:1", "Bohemian Rhapsody", "Queen", 354, 958_949),
+            song("dz:2", "Bohemian Rhapsody", "Queen", 354, 702_227),
+            song("dz:3", "Get Lucky", "Daft Punk", 248, 954_234),
+            song("dz:4", "Young And Beautiful", "Lana Del Rey", 236, 800_000),
+        ];
+        let artists = vec![
+            artist("Lana Del Rey", 5_884_248, "https://cdn/lana.jpg"),
+            artist("Get Lucky", 4_894, ""),
+            artist("BOHEMIAN RAPSODY", 16, ""),
+        ];
+        let s = suggestions_from("bohemian rapsody", tracks.clone(), artists.clone(), vec![]);
+        assert!(matches!(&s.entities[0], SuggestEntity::Song(r) if r.title == "Bohemian Rhapsody" && r.uploader == "Queen"));
+        // Same recording from another Deezer release is deduped.
+        assert_eq!(s.entities.len(), 1);
+
+        let s = suggestions_from("get lucky", tracks.clone(), artists.clone(), vec![]);
+        assert!(matches!(&s.entities[0], SuggestEntity::Song(r) if r.title == "Get Lucky"));
+        // A tiny namesake artist doesn't crowd out the song.
+        assert_eq!(s.entities.len(), 1);
+
+        let s = suggestions_from("lana", tracks.clone(), artists.clone(), vec![]);
+        assert!(matches!(&s.entities[0], SuggestEntity::Artist { name, thumb } if name == "Lana Del Rey" && thumb == "https://cdn/lana.jpg"));
+        // Full query matches even when the query includes the song title.
+        let s = suggestions_from("lana del rey young and beautiful", tracks, artists, vec![]);
+        assert!(matches!(&s.entities[0], SuggestEntity::Song(r) if r.title == "Young And Beautiful"));
+    }
+
+    /// Hits the network: `cargo test -- --ignored suggest_live --nocapture`.
+    #[test]
+    #[ignore]
+    fn suggest_live() {
+        for q in ["the weeknd", "lana", "blinding lights", "bohemian rapsody", "daft punk", "the weeknd gta 6", "the weeknd hong kong"] {
+            let s = suggest(q);
+            println!("== {q}: {} suggestions", s.entities.len());
+            for e in &s.entities {
+                match e {
+                    SuggestEntity::Artist { name, thumb } => println!("   artist {name} [{thumb}]"),
+                    SuggestEntity::Song(r) => println!("   song {} — {} [{}] {}", r.title, r.uploader, r.duration, r.thumbnail),
+                    SuggestEntity::Album { title, artist, year, thumb } => println!("   album {title} — {artist} {year} [{thumb}]"),
+                }
+            }
+            assert!(s.entities.iter().all(|e| match e {
+                SuggestEntity::Song(r) => !r.thumbnail.is_empty(),
+                SuggestEntity::Artist { thumb, .. } | SuggestEntity::Album { thumb, .. } => !thumb.is_empty(),
+            }), "a suggestion is missing artwork for {q}");
+            if q == "the weeknd" {
+                assert!(matches!(&s.entities[0], SuggestEntity::Artist { name, .. } if name == "The Weeknd"));
+            }
+            if q.contains("gta") || q.contains("hong kong") {
+                assert!(s.entities.is_empty(), "unexpected suggestions for {q}");
+            }
         }
     }
 

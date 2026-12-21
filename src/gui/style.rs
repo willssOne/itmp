@@ -526,6 +526,13 @@ pub fn set_sole_hover_ticker(id: gpui::EntityId) {
     SOLE_HOVER_TICKER.with(|t| t.set(Some(id)));
 }
 
+/// `text` in the UI font, shortened with "…" to fit `width`. GPUI's own `truncate()` only cuts
+/// text off when it sits inside a flex row, because it is measured without a width first.
+pub fn ellipsize(text: &str, width: f32, size: f32, cx: &gpui::App) -> SharedString {
+    let mut wrapper = cx.text_system().line_wrapper(gpui::font(font()), px(size));
+    wrapper.truncate_line(SharedString::from(text.to_string()), px(width), "…", &mut Vec::new())
+}
+
 /// Forgets the hovered menu item (call when a menu opens).
 pub fn clear_sole_hover() {
     SOLE_HOVER.with(|h| *h.borrow_mut() = None);

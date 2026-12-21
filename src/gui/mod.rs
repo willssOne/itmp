@@ -210,12 +210,32 @@ fn is_prompt(m: &InputMode) -> bool {
     (2..=7).contains(&mode_key(m))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompletionKind {
+    Recent,
+    Artist,
+    Song,
+    Album,
+}
+
+pub(super) struct Completion {
+    pub(super) label: String,
+    pub(super) meta: String,
+    pub(super) query: String,
+    pub(super) thumb: Option<String>,
+    /// Draw the artwork as a circle (artist photos).
+    pub(super) round: bool,
+    pub(super) kind: CompletionKind,
+}
+
 pub struct Player {
     eng: Engine,
     focus: FocusHandle,
     search: Entity<TextInput>,
     suggestion_index: Option<usize>,
     suggestion_timer: Option<gpui::Task<()>>,
+    /// The online song under the pointer, warmed after a short rest there.
+    warm_timer: Option<(SharedString, gpui::Task<()>)>,
     /// Text field of the modal prompts (import, new playlist, logins).
     prompt: Entity<TextInput>,
     palette_q: Entity<TextInput>,
@@ -384,7 +404,7 @@ impl Player {
         }));
         subs.push(cx.subscribe_in(&search, window, |this, input, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit(q) => {
-                let choice = this.suggestion_index.and_then(|i| this.completions(cx).get(i).cloned());
+                let choice = this.suggestion_index.and_then(|i| this.completions(cx).get(i).map(|c| c.query.clone()));
                 this.submit_completion(choice.unwrap_or_else(|| q.clone()), window, cx);
             }
             InputEvent::Cancel => {
@@ -397,7 +417,7 @@ impl Player {
             }
             InputEvent::Changed(q) => {
                 this.suggestion_index = None;
-                this.eng.request_suggestions("");
+                this.eng.outdate_suggestions();
                 let q = q.clone();
                 this.suggestion_timer = Some(cx.spawn(async move |player, cx| {
                     cx.background_executor().timer(Duration::from_millis(180)).await;
@@ -503,6 +523,7 @@ impl Player {
         focus.focus(window);
         let now = Instant::now();
         let mut eng = eng;
+        eng.prime_recent_art();
         eng.gui_mode = true;
         let last_view = eng.view.clone();
         let eng_dir = eng.dir.clone();
@@ -512,6 +533,7 @@ impl Player {
             search,
             suggestion_index: None,
             suggestion_timer: None,
+            warm_timer: None,
             prompt,
             palette_q,
             filter_q,
@@ -707,33 +729,74 @@ impl Player {
         cx.notify();
     }
 
-    fn completions(&self, cx: &Context<Self>) -> Vec<String> {
+    fn completions(&self, cx: &Context<Self>) -> Vec<Completion> {
         use crate::search::SuggestEntity;
         let input = self.search.read(cx).text();
-        let q = input.trim().to_lowercase();
-        let mut rows = Vec::new();
-        let mut add = |value: String| {
-            if rows.len() < 7 && !value.is_empty() && !rows.iter().any(|r: &String| r.eq_ignore_ascii_case(&value)) {
-                rows.push(value);
+        let raw = input.trim().to_string();
+        let q = raw.to_lowercase();
+        let cap = if q.is_empty() { 7 } else { 8 };
+        let mut rows: Vec<Completion> = Vec::new();
+        let mut add = |c: Completion| {
+            if rows.len() >= cap || c.query.trim().is_empty() {
+                return;
             }
+            if let Some(existing) = rows.iter_mut().find(|r| r.query.eq_ignore_ascii_case(&c.query)) {
+                // A catalog row upgrades a matching recent-search row with its artwork.
+                if existing.kind == CompletionKind::Recent && c.kind != CompletionKind::Recent {
+                    *existing = c;
+                }
+                return;
+            }
+            rows.push(c);
         };
         for recent in self.eng.lib.ui.recent_searches.iter()
             .filter(|r| r.to_lowercase().starts_with(&q)).take(if q.is_empty() { 7 } else { 2 }) {
-            add(recent.clone());
+            let art = self.eng.lib.ui.recent_art.get(&recent.to_lowercase());
+            add(Completion {
+                label: recent.clone(),
+                meta: if q.is_empty() { String::new() } else { "Recent search".into() },
+                query: recent.clone(),
+                thumb: art.map(|a| a.url.clone()),
+                round: art.is_some_and(|a| a.artist),
+                kind: CompletionKind::Recent,
+            });
         }
-        if !q.is_empty() && self.eng.suggest_for == input.trim() {
-            for e in self.eng.suggestions.entities.iter().take(3) {
-                add(match e {
-                    SuggestEntity::Artist { name, .. } => name.clone(),
+        if !q.is_empty() {
+            for e in self.eng.suggestions.fitting(&raw) {
+                let c = match e {
+                    SuggestEntity::Artist { name, thumb } => Completion {
+                        label: name.clone(),
+                        meta: "Artist".into(),
+                        query: name.clone(),
+                        thumb: (!thumb.is_empty()).then(|| thumb.clone()),
+                        round: true,
+                        kind: CompletionKind::Artist,
+                    },
                     SuggestEntity::Song(r) => {
                         let (title, artist) = r.song_name();
-                        format!("{title} {artist}")
+                        Completion {
+                            label: title.clone(),
+                            meta: format!("Song · {artist}"),
+                            query: format!("{title} {artist}"),
+                            thumb: (!r.thumbnail.is_empty()).then(|| r.thumbnail.clone()),
+                            round: false,
+                            kind: CompletionKind::Song,
+                        }
                     }
-                    SuggestEntity::Album { title, artist, .. } => format!("{title} {artist}"),
-                });
-            }
-            for query in &self.eng.suggestions.queries {
-                add(query.clone());
+                    SuggestEntity::Album { title, artist, year, thumb } => Completion {
+                        label: title.clone(),
+                        meta: ["Album".to_string(), artist.clone(), year.clone()]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                        query: format!("{title} {artist}"),
+                        thumb: (!thumb.is_empty()).then(|| thumb.clone()),
+                        round: false,
+                        kind: CompletionKind::Album,
+                    },
+                };
+                add(c);
             }
         }
         rows
@@ -967,6 +1030,20 @@ impl Player {
         }
     }
 
+    /// Hover handler of an online song: resting on it gets it ready to play, so the click that
+    /// often follows starts at once. Passing over rows (or scrolling under the pointer) doesn't.
+    pub(super) fn hover_warm(&mut self, key: SharedString, on: bool, warm: impl FnOnce(&Engine) + 'static, cx: &mut Context<Self>) {
+        if on {
+            let task = cx.spawn(async move |player, cx| {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let _ = player.update(cx, |this, _| warm(&this.eng));
+            });
+            self.warm_timer = Some((key, task));
+        } else if self.warm_timer.as_ref().is_some_and(|(k, _)| *k == key) {
+            self.warm_timer = None;
+        }
+    }
+
     fn run_test_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use browse::Page;
         let Some(step) = self.test_steps.pop_front() else { return };
@@ -1015,13 +1092,35 @@ impl Player {
             "say" => eprintln!("  {:?} at {:.2}/{:.2}: {}", self.eng.player.current_file, self.eng.smooth_pos, self.eng.pb.dur, self.eng.status),
             "pause" => self.act(ButtonAction::PlayPause, cx),
             "search" => self.run_search(arg.to_string(), cx),
+            // Types into the search field, as the keyboard would (`type:` shows recent searches).
+            "type" => {
+                window.focus(&self.search.focus_handle(cx));
+                self.search.update(cx, |i, cx| {
+                    i.set_text(arg.to_string(), cx);
+                    cx.emit(InputEvent::Changed(arg.to_string()));
+                });
+            }
+            // Plays search result number `arg`, as a click would.
+            "hit" => {
+                if let Some(r) = self.eng.search_results.get(arg.parse().unwrap_or(0)) {
+                    let mut job = crate::Job::from_upload(r);
+                    job.play = true;
+                    self.eng.request_track(job);
+                }
+            }
             // Which search results have artwork on disk, per source (`thumbs:soundcloud`).
             "thumbs" => {
                 let rows: Vec<_> = self.eng.search_results.iter().filter(|r| r.url.contains(arg)).collect();
-                let ready = rows.iter().filter(|r| self.eng.thumbs.contains_key(&format!("yt:{}", r.id))).count();
+                let thumb_of = |r: &crate::downloader::SearchResult| {
+                    (!r.thumbnail.is_empty())
+                        .then(|| self.eng.thumbs.get(&format!("url:{}", r.thumbnail)).cloned())
+                        .flatten()
+                        .or_else(|| self.eng.thumbs.get(&format!("yt:{}", r.id)).cloned())
+                };
+                let ready = rows.iter().filter(|r| thumb_of(r).is_some()).count();
                 eprintln!("  thumbs {arg:?}: {ready}/{} loaded", rows.len());
                 for r in rows {
-                    let path = self.eng.thumbs.get(&format!("yt:{}", r.id));
+                    let path = thumb_of(r);
                     eprintln!("    {} | {:?} | {:?}", r.title, r.thumbnail, path);
                 }
             }
