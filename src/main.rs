@@ -5,6 +5,7 @@ mod artist;
 mod cache;
 mod censor;
 mod cinema;
+mod deps;
 mod dna;
 mod downloader;
 mod dsp;
@@ -776,6 +777,15 @@ impl App {
             let tx = tx.clone();
             thread::spawn(move || {
                 let _ = tx.send(WorkerMsg::Repaired(repair::repair_library(&dir)));
+            });
+        }
+        {
+            // First run: download yt-dlp/ffmpeg (and mpv on Windows) if they are missing.
+            let tx = tx.clone();
+            thread::spawn(move || {
+                deps::ensure(move |msg| {
+                    let _ = tx.send(WorkerMsg::Progress(msg));
+                })
             });
         }
         {
@@ -7074,6 +7084,8 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
 }
 
 fn main() {
+    // Before any thread starts: children find our own yt-dlp/ffmpeg/mpv if the user has none.
+    deps::add_to_path();
     mem::tune();
     let args: Vec<String> = env::args().skip(1).collect();
     let env_max_mb: Option<u64> = env::var("ITMP_CACHE_MB").ok().and_then(|v| v.parse().ok());
@@ -7100,6 +7112,12 @@ fn main() {
     let max_bytes = max_mb * 1_048_576;
 
     match args[0].as_str() {
+        "setup-tools" => {
+            if let Err(e) = deps::setup_cli() {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
         "setup-sync" => {
             if let Err(e) = sync::setup() {
                 eprintln!("error: {e}");

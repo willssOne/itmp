@@ -92,7 +92,7 @@ Windows and Linux check for updates automatically.
 <summary>Requirements</summary>
 
 - Rust toolchain (`cargo`) to build, or grab a prebuilt Linux or Windows binary from [Releases](https://github.com/willssOne/itmp/releases)
-- Runtime tools:
+- Runtime tools (Pear Music downloads yt-dlp and ffmpeg, plus mpv on Windows, into `itmp-tools` next to its library on first launch if they are missing; `pear-music setup-tools` does it from the terminal):
   - [`mpv`](https://mpv.io/) 0.40+ (playback on macOS and Windows; on Linux for streaming, previews, unlinked speed / pitch and formats the built-in engine can't play)
   - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (song search & download)
   - [`ffmpeg`](https://ffmpeg.org/) (lyric envelope extraction & visualizer)
@@ -192,6 +192,7 @@ pear-music prune                           # Prune cache to <= ITMP_CACHE_MB
 Maintenance and optional extras:
 
 ```bash
+pear-music setup-tools      # download any missing yt-dlp / ffmpeg (and mpv on Windows) now
 pear-music setup-sync       # install word-level lyric sync (venv in ~/.local/share/itmp-align)
 pear-music sync             # sync every downloaded song now
 pear-music setup-surround   # install the AI 5.1 surround upmixer
