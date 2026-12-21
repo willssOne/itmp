@@ -78,7 +78,8 @@ pub struct LibIndex {
 /// names can be drawn as separate links.
 pub fn split_artists(s: &str) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
-    let lower = s.to_lowercase();
+    // ASCII only: full lower-casing can change a letter's length ("İ") and shift every offset.
+    let lower = s.to_ascii_lowercase();
     let seps = [", ", " & ", " feat. ", " feat ", " ft. ", " ft ", " x ", " with ", " and ", "; ", " / "];
     let mut i = 0;
     let mut start = 0;
@@ -1985,5 +1986,7 @@ mod tests {
         assert_eq!(links, ["Yeat", "Drake", "Future", "Kodak"]);
         assert_eq!(p.iter().map(|(t, _)| t.as_str()).collect::<String>(), "Yeat, Drake & Future feat. Kodak");
         assert_eq!(split_artists("Lil Uzi Vert").len(), 1);
+        // Letters whose lower case is longer must not shift the cuts.
+        assert_eq!(split_artists("İİ Feat. Ünal").len(), 3);
     }
 }
