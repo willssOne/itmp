@@ -46,3 +46,92 @@ precondition(Recording.match(wrong, for: recording, seconds: 129) == nil)
 precondition(Recording.match(wrong + [candidate("Yeat", "Other", 129, "[00:01] Mix"), correct], for: recording, seconds: 129) == correct.syncedLyrics)
 precondition(Recording.match([correct, candidate("Yeat", "Up 2 Me", 130, "[00:01] Other")], for: recording, seconds: 129) == nil)
 print("Pear Music catalog checks passed")
+
+var playlists = ["Road": ["a", "missing"], "Other": ["b"]]
+var draft = PlaylistDraft(original: "Road", name: " Other ", keys: playlists["Road"]!)
+draft.add(["a", "c", "c", "b"])
+precondition(!draft.commit(to: &playlists) && playlists["Other"] == ["b"])
+draft.name = "  "
+precondition(!draft.commit(to: &playlists))
+draft.name = " Drive "
+precondition(draft.commit(to: &playlists))
+precondition(playlists == ["Drive": ["a", "missing", "c", "b"], "Other": ["b"]])
+
+let shortMix = SongMix(length: 12, skipOutro: 80, skipIntro: 20).bounded(outgoing: 9, incoming: 6)
+precondition(shortMix.length == 3 && shortMix.skipIntro == 3 && shortMix.skipOutro == 6)
+var mixHistory = restored
+mixHistory.setMix(shortMix, from: "a", to: "b")
+let mixData = try JSONEncoder().encode(mixHistory)
+let loadedMix = try JSONDecoder().decode(History.self, from: mixData)
+precondition(loadedMix.mixes?["a"]?["b"] == shortMix && loadedMix.mixes?["b"] == nil)
+mixHistory.setMix(nil, from: "a", to: "b")
+precondition(mixHistory.mixes?.isEmpty == true)
+for curve in SongMix.Curve.allCases {
+    precondition(curve.gain(0) == 0 && abs(curve.gain(1) - 1) < 0.001)
+}
+
+func pulseWindow(_ interval: Int) -> DJWindow {
+    DJWindow((0..<1200).map { $0 % interval == 10 ? 0.6 : 0 }, tail: false)
+}
+let pulse = pulseWindow(50)
+precondition(pulse.beat == 0.5 && pulse.phase == 0.1)
+let matched = DJPlan(.auto, from: pulse, to: pulse, seconds: 5.9)
+precondition(matched.style == .bass && matched.mix.length == 6)
+precondition(DJPlan(.auto, from: pulse, to: pulseWindow(70), seconds: 6).style == .echo)
+let quietDJ = DJWindow(Array(repeating: 0.01, count: 500), tail: true)
+let loudDJ = DJWindow(Array(repeating: 0.3, count: 500), tail: false)
+precondition(DJPlan(.auto, from: quietDJ, to: loudDJ, seconds: 6).style == .rise)
+precondition(DJPlan(.auto, from: loudDJ, to: loudDJ, seconds: 6).style == .cut)
+precondition(DJPlan(.auto, from: quietDJ, to: quietDJ, seconds: 6).style == .sweep)
+
+// Exercise the actual two-deck AVAudioEngine graph without an output device.
+import AVFoundation
+
+func renderDJChecks() throws {
+    let engine = AVAudioEngine()
+    let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
+    let bus = AVAudioMixerNode()
+    engine.attach(bus)
+    let decks = [DJDeck(), DJDeck()]
+    let players = [AVAudioPlayerNode(), AVAudioPlayerNode()]
+    for i in players.indices {
+        decks[i].install(engine, bus: bus, format: format)
+        engine.attach(players[i])
+        engine.connect(players[i], to: decks[i].input, format: format)
+    }
+    engine.connect(bus, to: engine.mainMixerNode, format: format)
+    try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 1024)
+    try engine.start()
+    defer { engine.stop() }
+    let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)!
+    let tone = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4410)!
+    tone.frameLength = 4410
+    for channel in 0..<2 {
+        for frame in 0..<4410 {
+            tone.floatChannelData![channel][frame] = 0.1 * sin(Float(frame) * 2 * .pi * 80 / 44100)
+        }
+    }
+    for player in players {
+        player.scheduleBuffer(tone, at: nil, options: .loops)
+        player.play()
+    }
+    for style in [DJStyle.bass, .sweep, .rise, .echo, .cut, .off] {
+        if style == .echo { decks[0].echo.bypass = false }
+        var peak: Float = 0
+        for step in 0...48 {
+            let t = Float(step) / 48
+            decks[0].render(style, incoming: false, t: t, gain: 1 - t)
+            decks[1].render(style, incoming: true, t: t, gain: t)
+            let status = try engine.renderOffline(1024, to: output)
+            precondition(status == .success)
+            for i in 0..<Int(output.frameLength) {
+                let sample = output.floatChannelData![0][i]
+                precondition(sample.isFinite)
+                peak = max(peak, abs(sample))
+            }
+        }
+        precondition(peak > 0.001 && peak < 1)
+        for deck in decks { deck.clear() }
+    }
+}
+try renderDJChecks()

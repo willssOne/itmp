@@ -119,6 +119,15 @@ final class Player: NSObject, ObservableObject {
     /// Two player nodes feed `deckMix` so the next track can start under the current one.
     /// `live` is the deck carrying the current track; `connected` remembers each deck's input format.
     private let decks = [AVAudioPlayerNode(), AVAudioPlayerNode()]
+    private let djDecks = [DJDeck(), DJDeck()]
+    @Published var djStyle = DJStyle(rawValue: UserDefaults.standard.string(forKey: "dj.style") ?? "") ?? .off {
+        didSet { UserDefaults.standard.set(djStyle.rawValue, forKey: "dj.style") }
+    }
+    @Published private(set) var djActive: DJStyle?
+    @Published private(set) var djReady: DJStyle?
+    private var analyzing: [URL] = []
+    private var analysis: Task<Void, Never>?
+    private var windows: (DJWindow, DJWindow)?
     private let deckMix = AVAudioMixerNode()
     private var live = 0
     private var connected = [AVAudioFormat?](repeating: nil, count: 2)
@@ -163,6 +172,7 @@ final class Player: NSObject, ObservableObject {
         engine.attach(delay)
         engine.attach(pitch)
         let graph = Player.graph
+        for rack in djDecks { rack.install(engine, bus: deckMix, format: graph) }
         engine.connect(deckMix, to: eq, format: graph)
         engine.connect(eq, to: tone, format: graph)
         engine.connect(tone, to: reverb, format: graph)
@@ -401,7 +411,7 @@ final class Player: NSObject, ObservableObject {
         if let known = connected[index], known.sampleRate == format.sampleRate,
            known.channelCount == format.channelCount { return }
         engine.disconnectNodeOutput(decks[index])
-        engine.connect(decks[index], to: deckMix, format: format)
+        engine.connect(decks[index], to: djDecks[index].input, format: format)
         connected[index] = format
     }
 
@@ -491,19 +501,24 @@ final class Player: NSObject, ObservableObject {
 
     /// Ends any fade in progress. The outgoing deck is stopped and the live deck returns to full volume.
     private func cancelFade() {
+        immediateMix = nil
         fader.cancel()
         if fading {
             fading = false
             decks[1 - live].stop()
+            decks[1 - live].volume = 1
+            for rack in djDecks { rack.clear() }
+            djActive = nil
         }
         decks[live].volume = 1
     }
 
-    /// Polls ten times a second. Starts the next track once the current one is within `crossfade` seconds of its end.
+    /// Use a tighter poll near DJ cues, especially the short cut transition.
     private func watchCrossfade() {
         watchdog = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                let precise = self?.nearDJCue == true
+                try? await Task.sleep(nanoseconds: precise ? 15_000_000 : 100_000_000)
                 guard let self else { return }
                 self.scrobbleCheck()
                 self.crossfadeTick()
@@ -517,26 +532,86 @@ final class Player: NSObject, ObservableObject {
         scrobbler.check(extra: live)
     }
 
+    private var nearDJCue: Bool {
+        djStyle != .off && playing && !fading && duration - position < 17
+    }
+
+    private func prepareDJ(_ pair: [URL]) {
+        guard analyzing != pair else { return }
+        analyzing = pair
+        windows = nil
+        djReady = nil
+        analysis?.cancel()
+        analysis = Task.detached(priority: .utility) { [weak self] in
+            let a = DJAnalysis.read(pair[0], tail: true)
+            guard !Task.isCancelled else { return }
+            let b = DJAnalysis.read(pair[1], tail: false)
+            guard !Task.isCancelled else { return }
+            await self?.receiveDJ(pair, a, b)
+        }
+    }
+
+    private func receiveDJ(_ pair: [URL], _ a: DJWindow, _ b: DJWindow) {
+        if analyzing == pair { windows = (a, b) }
+    }
+
+    private var immediateMix: [URL]?
+
+    var canMix: Bool {
+        playing && !fading && devices.active == nil && activeLoop == nil && !sleepAtSongEnd &&
+        file != nil && upcomingURL() != nil && upcomingURL() != current
+    }
+
+    func mixNow() {
+        guard canMix, let current, let next = upcomingURL() else { return }
+        immediateMix = [current, next]
+        crossfadeTick()
+    }
+
     private func crossfadeTick() {
-        // A-B loops and end-of-song sleep timers both need the current track to stay put, so no overlap.
-        guard crossfade > 0, playing, !fading, file != nil, duration > 0, devices.active == nil,
-              activeLoop == nil, !sleepAtSongEnd, let url = upcomingURL(), url != attempted else { return }
-        guard duration - position <= min(crossfade, duration / 2) else { return }
-        if !beginCrossfade(url) { attempted = url }
+        guard canMix, let current, let url = upcomingURL(), immediateMix != nil || url != attempted else {
+            immediateMix = nil
+            if djReady != nil { djReady = nil }
+            return
+        }
+        let now = immediateMix == [current, url]
+        if !now { immediateMix = nil }
+        let custom = state.mixes?[current.key]?[url.key]
+        var dj: DJPlan?
+        if custom == nil && (djStyle != .off || now) {
+            prepareDJ([current, url])
+            if now && windows == nil && duration - position > 1 { return }
+            let empty = DJWindow([], tail: false)
+            dj = DJPlan(djStyle == .off ? .auto : djStyle, from: windows?.0 ?? empty,
+                        to: windows?.1 ?? empty, seconds: crossfade > 0 ? max(2, crossfade) : 6)
+        }
+        let ready = windows == nil ? nil : dj?.style
+        if djReady != ready { djReady = ready }
+        guard custom != nil || dj != nil || crossfade > 0 else { return }
+        let mix = custom ?? dj?.mix ?? SongMix(length: crossfade, fadeOut: .linear, fadeIn: .linear)
+        let overlap = min(mix.length, duration / 2)
+        let remaining = duration - position
+        let tail = min(mix.skipOutro, duration - overlap)
+        guard now || remaining <= overlap + tail, remaining > 0 else { return }
+        immediateMix = nil
+        if !beginCrossfade(url, mix: mix, remaining: remaining, dj: dj) { attempted = url }
     }
 
     /// The track that follows the current one, or nil when playback would stop or repeat the same song.
-    private func upcomingURL() -> URL? {
+    func upcomingURL() -> URL? {
         guard repeatMode != 2, let current, let index = queue.firstIndex(of: current), !queue.isEmpty else { return nil }
         if repeatMode == 0 && index == queue.count - 1 { return nil }
         return queue[(index + 1) % queue.count]
     }
 
     /// Starts `url` on the idle deck and ramps the two decks' volumes over the overlap.
-    private func beginCrossfade(_ url: URL) -> Bool {
+    private func beginCrossfade(_ url: URL, mix: SongMix, remaining: Double, dj: DJPlan?) -> Bool {
         guard let next = try? AVAudioFile(forReading: url), next.length > 0,
               next.length <= Int64(UInt32.max) else { return false }
-        let overlap = min(crossfade, duration / 2)
+        let hz = next.processingFormat.sampleRate
+        let plan = mix.bounded(outgoing: duration, incoming: Double(next.length) / hz)
+        let offset = AVAudioFramePosition(plan.skipIntro * hz)
+        let overlap = min(plan.length, remaining)
         let seconds = overlap / Double(max(rate, 0.25))
         let outgoing = live
         let incoming = 1 - live
@@ -547,8 +622,17 @@ final class Player: NSObject, ObservableObject {
         let deck = decks[incoming]
         deck.stop()
         connect(incoming, format: next.processingFormat)
-        deck.volume = 0
-        deck.scheduleSegment(next, startingFrame: 0, frameCount: AVAudioFrameCount(next.length),
+        let style = dj?.style ?? .off
+        let oldRack = djDecks[outgoing]
+        let newRack = djDecks[incoming]
+        if let dj, style == .echo {
+            oldRack.echo.reset()
+            oldRack.echo.delayTime = min(2, dj.beat / Double(max(rate, 0.25)))
+            oldRack.echo.bypass = false
+        }
+        newRack.render(style, incoming: true, t: 0, gain: 0)
+        deck.volume = 1
+        deck.scheduleSegment(next, startingFrame: offset, frameCount: AVAudioFrameCount(next.length - offset),
                              at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.generation == token, self.playing else { return }
@@ -558,18 +642,27 @@ final class Player: NSObject, ObservableObject {
         deck.play()
         file = next
         current = url
-        base = 0
+        base = Double(offset) / hz
         started = Date()
         fading = true
+        djActive = dj?.style
+        djReady = nil
+        attempted = nil
         startedTrack(url)
-        fader.run(from: [decks[outgoing].volume, 0], to: [0, 1], seconds: seconds,
+        fader.run(from: [0], to: [1], seconds: seconds,
                   apply: { [weak self] levels in
-                      self?.decks[outgoing].volume = levels[0]
-                      self?.decks[incoming].volume = levels[1]
+                      let t = levels[0]
+                      oldRack.render(style, incoming: false, t: t, gain: plan.fadeOut.gain(1 - t))
+                      newRack.render(style, incoming: true, t: t, gain: plan.fadeIn.gain(t))
+                      if style == .echo { self?.decks[outgoing].volume = max(0, 1 - t * 1.8) }
                   },
                   done: { [weak self] in
-                      self?.fading = false
                       self?.decks[outgoing].stop()
+                      self?.decks[outgoing].volume = 1
+                      oldRack.clear()
+                      newRack.clear()
+                      self?.fading = false
+                      self?.djActive = nil
                   })
         publish()
         return true

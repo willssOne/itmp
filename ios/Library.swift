@@ -28,9 +28,9 @@ struct Library: View {
     @State private var browse: BrowseTarget?
     @State private var usb = false
     @State private var query = ""
-    @State private var listName = ""
+    @State private var draft: PlaylistDraft?
+    @State private var pendingDelete: String?
     @State private var importingList = false
-    @State private var creating = false
     @State private var range = StatsRange.week
     @AppStorage("appearance") private var appearance = 0
     @AppStorage("accent") private var accent = 0
@@ -79,18 +79,13 @@ struct Library: View {
         } message: {
             Text("Connect and unlock your iPhone. On Linux, launch Pear Music USB, check your songs and click Send to iPhone. Your library refreshes automatically.")
         }
-        .alert("New playlist", isPresented: $creating) {
-            TextField("Playlist name", text: $listName)
-            Button("Create") {
-                let name = listName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !name.isEmpty && player.state.lists[name] == nil {
-                    player.state.lists[name] = []
-                    player.save()
-                }
-                listName = ""
-            }
+        .sheet(item: $draft) { PlaylistEditor(player: player, draft: $0) }
+        .alert("Delete “\(pendingDelete ?? "")”?", isPresented: Binding(
+            get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }
+        ), presenting: pendingDelete) { name in
+            Button("Delete playlist", role: .destructive) { player.state.lists[name] = nil; player.save() }
             Button("Cancel", role: .cancel) {}
-        }
+        } message: { _ in Text("Songs will stay on your iPhone.") }
         .alert("Pear Music", isPresented: Binding(get: { player.error != nil }, set: { if !$0 { player.error = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(player.error ?? "") }
@@ -195,6 +190,10 @@ struct Library: View {
         }
     }
 
+    private func editPlaylist(_ name: String) {
+        draft = PlaylistDraft(original: name, name: name, keys: player.state.lists[name] ?? [])
+    }
+
     var collections: some View {
         List {
             Section {
@@ -213,8 +212,15 @@ struct Library: View {
                     Label("Find duplicates", systemImage: "square.on.square")
                 }
             }
+            Section("Smart playlists") {
+                ForEach(SmartList.allCases, id: \.self) { list in
+                    NavigationLink { Songs(player: player, title: list.rawValue, smart: list) } label: {
+                        Label(list.rawValue, systemImage: list.icon)
+                    }
+                }
+            }
             Section("Playlists") {
-                Button("New playlist", systemImage: "plus") { creating = true }
+                Button("New playlist", systemImage: "plus") { draft = PlaylistDraft() }
                 Button("Import CSV or Spotify JSON", systemImage: "square.and.arrow.down") { importingList = true }
                     .fileImporter(isPresented: $importingList, allowedContentTypes: [.commaSeparatedText, .json]) { result in
                         do { player.importList(try result.get()) }
@@ -223,8 +229,16 @@ struct Library: View {
                 ForEach(player.state.lists.keys.sorted(), id: \.self) { name in
                     NavigationLink { Songs(player: player, title: name, playlist: name) } label: {
                         Label(name, systemImage: "music.note.list")
-                    }.swipeActions {
-                        Button("Delete", role: .destructive) { player.state.lists[name] = nil; player.save() }
+                        Spacer()
+                        Text(String(player.state.lists[name]?.count ?? 0)).foregroundStyle(.secondary)
+                    }.swipeActions(allowsFullSwipe: false) {
+                        Button("Delete", role: .destructive) { pendingDelete = name }
+                        Button("Edit") { editPlaylist(name) }.tint(.blue)
+                    }.contextMenu {
+                        Button("Edit playlist", systemImage: "pencil") { editPlaylist(name) }
+                        Button("Duplicate", systemImage: "doc.on.doc") {
+                            draft = PlaylistDraft(name: name + " copy", keys: player.state.lists[name] ?? [])
+                        }
                     }
                 }
             }
@@ -383,6 +397,20 @@ struct Library: View {
     }
 }
 
+enum SmartList: String, CaseIterable {
+    case unplayed = "Never Played"
+    case favorites = "Most Played"
+    case hidden = "Hidden from Shuffle"
+
+    var icon: String {
+        switch self {
+        case .unplayed: "sparkles"
+        case .favorites: "chart.bar.fill"
+        case .hidden: "eye.slash"
+        }
+    }
+}
+
 struct Songs: View {
     @ObservedObject var player: Player
     let title: String
@@ -391,12 +419,21 @@ struct Songs: View {
     var loved = false
     var newest = false
     var duplicates = false
+    var smart: SmartList?
+    @State private var draft: PlaylistDraft?
     @State private var query = ""
     @Environment(\.openPlayer) private var open
 
     var songs: [URL] {
         var items = names.map(player.resolve) ?? player.tracks
         if let playlist { items = player.resolve(player.state.lists[playlist] ?? []) }
+        switch smart {
+        case .unplayed: items = items.filter { player.count($0) == 0 }
+        case .favorites:
+            items = items.filter { player.count($0) > 0 }.sorted { player.count($0) > player.count($1) }
+        case .hidden: items = items.filter { player.state.hidden.contains($0.key) }
+        case nil: break
+        }
         if loved { items = items.filter { player.liked($0) } }
         if newest {
             let dated = items.map { ($0, (try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) }
@@ -418,12 +455,27 @@ struct Songs: View {
         let urls = songs
         List {
             if !urls.isEmpty {
-                Button("Shuffle", systemImage: "shuffle") { player.randomize(urls) }
+                Section {
+                    Button("Play all", systemImage: "play.fill") {
+                        if let first = urls.first { player.shuffle = false; player.play(first, in: urls) }
+                    }
+                    if urls.contains(where: { !player.state.hidden.contains($0.key) }) {
+                        Button("Shuffle", systemImage: "shuffle") { player.randomize(urls) }
+                    }
+                    Menu("More actions", systemImage: "ellipsis.circle") {
+                        Button("Play next", systemImage: "text.insert") { player.enqueueAll(urls) }
+                        Button("Play last", systemImage: "text.append") { player.enqueueAll(urls, last: true) }
+                        Button("Save as playlist", systemImage: "plus") {
+                            draft = PlaylistDraft(keys: urls.map(\.key))
+                        }
+                    }
+                } header: { Text("\(urls.count) songs") }
                 TrackRows(player: player, urls: urls, playlist: playlist)
             }
         }.overlay {
             if urls.isEmpty { ContentUnavailableView("No songs here", systemImage: "music.note") }
-        }.navigationTitle(title).searchable(text: $query, prompt: "Songs, artists or albums")
+        }.sheet(item: $draft) { PlaylistEditor(player: player, draft: $0) }
+        .navigationTitle(title).searchable(text: $query, prompt: "Songs, artists or albums")
             .safeAreaInset(edge: .bottom) { Mini(player: player, open: open) }
     }
 }
@@ -452,6 +504,7 @@ struct TrackRows: View {
                 Menu {
                     Button(player.liked(url) ? "Unlove" : "Love", systemImage: "heart") { player.love(url) }
                     Button("Play next", systemImage: "text.insert") { player.enqueue(url) }
+                    Button("Play last", systemImage: "text.append") { player.enqueueAll([url], last: true) }
                     Button("Edit Song", systemImage: "pencil") { editing = url }
                     Menu("Add to playlist") {
                         if player.state.lists.isEmpty { Text("Create a playlist in Library first") }
@@ -570,5 +623,109 @@ private struct SongEditor: View {
             player.reload()
             dismiss()
         } catch { problem = error.localizedDescription }
+    }
+}
+
+private struct PlaylistEditor: View {
+    @ObservedObject var player: Player
+    @State var draft: PlaylistDraft
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let files = Dictionary(player.tracks.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        NavigationStack {
+            List {
+                Section {
+                    TextField("Playlist name", text: $draft.name)
+                    if !draft.trimmed.isEmpty && !draft.valid(in: player.state.lists) {
+                        Text("That playlist name is taken.").foregroundStyle(.red)
+                    }
+                    NavigationLink {
+                        PlaylistPicker(player: player, draft: $draft)
+                    } label: { Label("Add songs", systemImage: "plus.circle.fill") }
+                }
+                Section("Songs · \(draft.keys.count)") {
+                    ForEach(Array(draft.keys.enumerated()), id: \.offset) { _, key in
+                        if let url = files[key] {
+                            PlaylistSong(player: player, url: url)
+                        } else {
+                            Label(key, systemImage: "icloud.slash").foregroundStyle(.secondary)
+                        }
+                    }
+                    .onMove { draft.keys.move(fromOffsets: $0, toOffset: $1) }
+                    .onDelete { draft.keys.remove(atOffsets: $0) }
+                }
+            }
+            .navigationTitle(draft.original == nil ? "New playlist" : "Edit playlist")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        if draft.commit(to: &player.state.lists) { player.save(); dismiss() }
+                    }.disabled(!draft.valid(in: player.state.lists))
+                }
+                ToolbarItem(placement: .bottomBar) { EditButton() }
+            }
+        }
+        .interactiveDismissDisabled()
+    }
+}
+
+private struct PlaylistSong: View {
+    @ObservedObject var player: Player
+    let url: URL
+
+    var body: some View {
+        let info = player.info(url)
+        HStack {
+            Cover(player: player, url: url, size: 40)
+            VStack(alignment: .leading) {
+                Text(info.title)
+                Text(info.artist).font(.subheadline).foregroundStyle(.secondary)
+            }.lineLimit(1)
+            Spacer()
+        }
+    }
+}
+
+private struct PlaylistPicker: View {
+    @ObservedObject var player: Player
+    @Binding var draft: PlaylistDraft
+    @State private var query = ""
+
+    var body: some View {
+        let selected = Set(draft.keys)
+        let matches = player.tracks.filter { url in
+            guard !query.isEmpty else { return true }
+            let info = player.info(url)
+            return [info.title, info.artist, info.album].joined(separator: " ").localizedStandardContains(query)
+        }
+        List {
+            if !matches.isEmpty {
+                Button(query.isEmpty ? "Add all songs" : "Add all matches") {
+                    draft.add(matches.map(\.key))
+                }.disabled(matches.allSatisfy { selected.contains($0.key) })
+            }
+            ForEach(matches, id: \.self) { url in
+                let included = selected.contains(url.key)
+                Button {
+                    if included { draft.keys.removeAll { $0 == url.key } }
+                    else { draft.keys.append(url.key) }
+                } label: {
+                    HStack {
+                        PlaylistSong(player: player, url: url)
+                        Image(systemName: included ? "checkmark.circle.fill" : "plus.circle")
+                            .foregroundStyle(.tint)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                .accessibilityValue(included ? "Selected" : "Unselected")
+            }
+        }
+        .overlay {
+            if matches.isEmpty { ContentUnavailableView("No songs found", systemImage: "music.note") }
+        }
+        .navigationTitle("Add songs · \(selected.count)")
+        .searchable(text: $query, prompt: "Songs, artists or albums")
     }
 }

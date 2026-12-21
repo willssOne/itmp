@@ -38,6 +38,7 @@ struct History: Codable {
     var offsets = [String:Double]()
     var hidden = Set<String>()
     var queue = [String]()
+    var mixes: [String: [String: SongMix]]?
     var last: String?
     var position = 0.0
     /// Lifetime listening seconds. Player.account() adds to it; the growth is also filed under today in `days`.
@@ -579,5 +580,147 @@ struct Recording: Decodable {
             }
         }
         return tied ? nil : best?.text
+    }
+}
+
+struct PlaylistDraft: Identifiable {
+    let id = UUID()
+    var original: String? = nil
+    var name = ""
+    var keys: [String] = []
+
+    var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func valid(in lists: [String: [String]]) -> Bool {
+        !trimmed.isEmpty && (trimmed == original || lists[trimmed] == nil)
+    }
+
+    mutating func add(_ songs: [String]) {
+        var seen = Set(keys)
+        keys.append(contentsOf: songs.filter { seen.insert($0).inserted })
+    }
+
+    @discardableResult
+    func commit(to lists: inout [String: [String]]) -> Bool {
+        guard valid(in: lists) else { return false }
+        if let original { lists[original] = nil }
+        lists[trimmed] = keys
+        return true
+    }
+}
+
+struct SongMix: Codable, Equatable {
+    enum Curve: String, Codable, CaseIterable {
+        case linear = "Linear"
+        case power = "Equal power"
+        case slow = "Slow start"
+
+        func gain(_ fraction: Float) -> Float {
+            let t = min(1, max(0, fraction))
+            switch self {
+            case .linear: return t
+            case .power: return sin(t * .pi / 2)
+            case .slow: return t * t
+            }
+        }
+    }
+
+    var length = 5.0
+    var skipOutro = 0.0
+    var skipIntro = 0.0
+    var fadeOut = Curve.power
+    var fadeIn = Curve.power
+
+    func bounded(outgoing: Double, incoming: Double) -> SongMix {
+        var mix = self
+        mix.length = min(max(0.1, length), outgoing / 2, incoming / 2)
+        mix.skipOutro = min(max(0, skipOutro), outgoing - mix.length)
+        mix.skipIntro = min(max(0, skipIntro), incoming - mix.length)
+        return mix
+    }
+}
+
+extension History {
+    mutating func setMix(_ mix: SongMix?, from: String, to: String) {
+        var pairs = mixes ?? [:]
+        pairs[from, default: [:]][to] = mix
+        if pairs[from]?.isEmpty == true { pairs[from] = nil }
+        mixes = pairs
+    }
+}
+
+enum DJStyle: String, CaseIterable {
+    case off = "Off", auto = "Automatic", bass = "Bass swap", sweep = "Filter sweep"
+    case echo = "Echo out", rise = "Rise & drop", cut = "Quick cut"
+}
+
+/// RMS envelope sampled every 10 ms. Beat period and phase are estimates, in seconds.
+struct DJWindow {
+    var beat: Double?
+    var phase = 0.0
+    var silence = 0.0
+    var energy = 0.0
+    var span = 0.0
+
+    init(_ levels: [Double], tail: Bool) {
+        span = Double(levels.count) / 100
+        guard let peak = levels.max(), peak > 0.0001 else { return }
+        let edge = tail ? Array(levels.reversed()) : levels
+        silence = min(3, Double(edge.prefix { $0 < peak * 0.025 }.count) / 100)
+        energy = edge.dropFirst(Int(silence * 100)).prefix(150).reduce(0, +) / 150
+        guard levels.count >= 400 else { return }
+        var onset = levels
+        onset[0] = 0
+        for i in 1..<levels.count { onset[i] = max(0, levels[i] - levels[i-1] - peak * 0.03) }
+        let power = onset.reduce(0) { $0 + $1 * $1 }
+        guard power > 0 else { return }
+        var best = power * 0.24
+        var period = 0
+        for lag in 33...85 {
+            var score = 0.0
+            for i in lag..<onset.count { score += onset[i] * onset[i-lag] }
+            if score > best { best = score; period = lag }
+        }
+        guard period > 0 else { return }
+        var bins = Array(repeating: 0.0, count: period)
+        for i in onset.indices { bins[i % period] += onset[i] }
+        beat = Double(period) / 100
+        phase = Double(bins.indices.max { bins[$0] < bins[$1] } ?? 0) / 100
+    }
+}
+
+struct DJPlan {
+    var style: DJStyle
+    var mix: SongMix
+    var beat: Double
+
+    init(_ choice: DJStyle, from a: DJWindow, to b: DJWindow, seconds: Double) {
+        beat = a.beat ?? 0.5
+        style = choice
+        if choice == .auto {
+            if let x = a.beat, let y = b.beat {
+                let difference = abs(x - y) / x
+                if difference < 0.045 { style = .bass }
+                else if difference > 0.16 { style = .echo }
+                else { style = .sweep }
+            } else if b.energy > max(0.03, a.energy * 1.65) { style = .rise }
+            else if a.energy > 0.12 && b.energy > 0.12 { style = .cut }
+            else { style = .sweep }
+        }
+        var length = seconds
+        var tail = a.silence
+        var intro = b.silence
+        if a.beat != nil {
+            length = min(12, max(2, (seconds / beat).rounded() * beat))
+        }
+        if style == .cut { length = 0.16 }
+        if let step = b.beat {
+            let advance = (b.phase - intro + 10 * step).truncatingRemainder(dividingBy: step)
+            intro += advance
+        }
+        if a.beat != nil {
+            tail += max(0, a.span - tail - length - a.phase).truncatingRemainder(dividingBy: beat)
+        }
+        mix = SongMix(length: length, skipOutro: tail, skipIntro: intro)
     }
 }

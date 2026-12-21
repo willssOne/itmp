@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-xcrun swiftc Catalog.swift Tests/main.swift -o "$out/checks"
+xcrun swiftc Catalog.swift DJ.swift Tests/main.swift -o "$out/checks"
 "$out/checks"
 xcodegen generate
 xcodebuild -project PearMusic.xcodeproj -scheme PearMusic -configuration Release \

@@ -40,11 +40,14 @@ final class Ramp {
         let ticks = max(1, Int((seconds / 0.02).rounded()))
         let pause = UInt64(max(0, seconds) / Double(ticks) * 1_000_000_000)
         task = Task { @MainActor in
-            for tick in 1...ticks {
+            let startTime = ProcessInfo.processInfo.systemUptime
+            while true {
                 try? await Task.sleep(nanoseconds: pause)
                 if Task.isCancelled { return }
-                let t = Float(tick) / Float(ticks)
+                let elapsed = ProcessInfo.processInfo.systemUptime - startTime
+                let t = Float(min(1, elapsed / max(0.001, seconds)))
                 apply(zip(start, target).map { pair in pair.0 + (pair.1 - pair.0) * t })
+                if t >= 1 { break }
             }
             self.task = nil
             done?()
@@ -483,10 +486,158 @@ struct CrossfadeRow: View {
             Slider(value: $player.crossfade, in: 0...12, step: 0.5)
                 .accessibilityLabel(Text("Crossfade"))
                 .accessibilityValue(Text(value))
+            Picker("DJ transitions", selection: $player.djStyle) {
+                ForEach(DJStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            if player.djStyle != .off {
+                Text("Automatic listens for tempo and energy changes. DJ mode uses a six-second mix when crossfade is off. Saved mixes take priority.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let style = player.djReady { Label("Up next · " + style.rawValue, systemImage: "waveform") }
+            }
+            Button("Mix now", systemImage: "forward.end.fill") { player.mixNow() }
+                .disabled(!player.canMix)
             Text("Overlaps the end of each song with the start of the next.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
         .padding(.vertical, 6)
+    }
+}
+
+struct MixPair: Identifiable {
+    let id = UUID()
+    let from: URL
+    let to: URL
+}
+
+struct MixEditor: View {
+    @ObservedObject var player: Player
+    let pair: MixPair
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+    @State private var draft = SongMix()
+    @State private var preview: Task<Void, Never>?
+    @State private var message: String?
+    @State private var outgoing = 0.0
+    @State private var incoming = 0.0
+
+    private var saved: SongMix? { player.state.mixes?[pair.from.key]?[pair.to.key] }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("From") {
+                    song(pair.from)
+                    control("Skip outro", $draft.skipOutro, 0...max(0.5, outgoing - draft.length))
+                    curve("Fade out", $draft.fadeOut)
+                }
+                Section("Into") {
+                    song(pair.to)
+                    control("Skip intro", $draft.skipIntro, 0...max(0.5, incoming - draft.length))
+                    curve("Fade in", $draft.fadeIn)
+                }
+                Section {
+                    control("Overlap", $draft.length, 0.5...max(1, min(30, outgoing / 2, incoming / 2)))
+                    Button(preview == nil ? "Preview mix" : "Stop preview",
+                           systemImage: preview == nil ? "play.fill" : "stop.fill") {
+                        if preview != nil { stop() } else { audition() }
+                    }.disabled(outgoing < 2 || incoming < 2 || player.devices.active != nil)
+                    if let message { Text(message).foregroundStyle(.secondary) }
+                } footer: {
+                    Text("Preview pauses playback and uses normal speed. Saved mixes override crossfade for this song order, even when crossfade is off.")
+                }
+                if saved != nil {
+                    Button("Remove mix", role: .destructive) { store(nil) }
+                }
+            }
+            .navigationTitle("Mix editor")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { store(draft) }.disabled(outgoing < 2 || incoming < 2)
+                }
+            }
+        }
+        .onAppear {
+            outgoing = (try? AVAudioPlayer(contentsOf: pair.from).duration) ?? 0
+            incoming = (try? AVAudioPlayer(contentsOf: pair.to).duration) ?? 0
+            guard outgoing >= 2, incoming >= 2 else {
+                message = "Both songs must be readable and at least two seconds long."
+                return
+            }
+            draft = (saved ?? SongMix()).bounded(outgoing: outgoing, incoming: incoming)
+        }
+        .onChange(of: draft) { _, value in
+            stop()
+            draft = value.bounded(outgoing: outgoing, incoming: incoming)
+        }
+        .onChange(of: player.playing) { _, playing in if playing { stop() } }
+        .onChange(of: phase) { _, value in if value != .active { stop() } }
+        .onDisappear { stop() }
+    }
+
+    private func song(_ url: URL) -> some View {
+        HStack {
+            Cover(player: player, url: url, size: 44)
+            VStack(alignment: .leading) {
+                Text(player.info(url).title).font(.headline)
+                Text(player.info(url).artist).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func curve(_ label: String, _ value: Binding<SongMix.Curve>) -> some View {
+        Picker(label, selection: value) {
+            ForEach(SongMix.Curve.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+    }
+
+    private func control(_ label: String, _ value: Binding<Double>, _ range: ClosedRange<Double>) -> some View {
+        VStack {
+            LabeledContent(label, value: String(format: "%.1f s", value.wrappedValue))
+            Slider(value: value, in: range, step: 0.5).accessibilityLabel(label)
+        }
+    }
+
+    private func store(_ mix: SongMix?) {
+        player.state.setMix(mix, from: pair.from.key, to: pair.to.key)
+        player.save()
+        dismiss()
+    }
+
+    private func stop() {
+        preview?.cancel()
+        preview = nil
+    }
+
+    private func audition() {
+        message = nil
+        if player.playing { player.toggle() }
+        preview = Task { @MainActor in
+            defer { if !Task.isCancelled { preview = nil } }
+            do {
+                let a = try AVAudioPlayer(contentsOf: pair.from)
+                let b = try AVAudioPlayer(contentsOf: pair.to)
+                defer { a.stop(); b.stop() }
+                try AVAudioSession.sharedInstance().setActive(true)
+                a.currentTime = max(0, outgoing - draft.skipOutro - draft.length)
+                b.currentTime = draft.skipIntro
+                a.volume = player.volume
+                b.volume = 0
+                a.prepareToPlay()
+                b.prepareToPlay()
+                let start = a.deviceCurrentTime + 0.1
+                guard a.play(atTime: start), b.play(atTime: start) else { throw URLError(.cannotDecodeContentData) }
+                while true {
+                    let t = Float((a.deviceCurrentTime - start) / draft.length)
+                    a.volume = player.volume * draft.fadeOut.gain(1 - t)
+                    b.volume = player.volume * draft.fadeIn.gain(t)
+                    if t >= 1 { break }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+            } catch is CancellationError {
+            } catch { message = error.localizedDescription }
+        }
     }
 }

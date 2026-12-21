@@ -50,6 +50,9 @@ struct Listening: View {
     @State private var mode = 0
     @State private var tuning = false
     @State private var saving = false
+    @State private var pair: MixPair?
+    @State private var clearing = false
+    @State private var history = false
     @State private var playlist = ""
     @State private var browse: BrowseTarget?
     var body: some View {
@@ -71,6 +74,8 @@ struct Listening: View {
             }
         }.preferredColorScheme(.dark).tint(.white)
             .environment(\.openBrowse, { browse = $0 })
+            .sheet(isPresented: $history) { PlaybackHistory(player: player) }
+            .sheet(item: $pair) { MixEditor(player: player, pair: $0) }
             .sheet(isPresented: $tuning) { Sound(player: player) }
             .sheet(item: $browse) { BrowseSheet(player: player, target: $0) }
             .onChange(of: player.current) { _, value in if value == nil { dismiss() } }
@@ -134,7 +139,15 @@ struct Listening: View {
             }
         }.labelStyle(.iconOnly).glassButtons().controlSize(.large).frame(height: 44)
         .overlay {
-            Text(["NOW PLAYING", "LYRICS", "PLAYING NEXT", "CINEMA"][mode]).font(.caption.bold()).tracking(1.6)
+            if let style = player.djActive {
+                Label(style.rawValue, systemImage: "waveform")
+                    .labelStyle(.titleAndIcon).font(.caption.bold())
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .accessibilityLabel("Mixing · " + style.rawValue)
+            } else {
+                Text(["NOW PLAYING", "LYRICS", "PLAYING NEXT", "CINEMA"][mode]).font(.caption.bold()).tracking(1.6)
+            }
         }.buttonBorderShape(.circle)
     }
 
@@ -194,8 +207,22 @@ struct Listening: View {
     var queue: some View {
         VStack {
             HStack {
-                Button("Save playlist") { saving = true }
+                Menu("Queue", systemImage: "ellipsis.circle") {
+                    Button("Recently played", systemImage: "clock") { history = true }
+                    Button("Save playlist", systemImage: "plus") { saving = true }
+                    Picker("DJ transitions", selection: $player.djStyle) {
+                        ForEach(DJStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    Button("Crossfade settings", systemImage: "slider.horizontal.3") { tuning = true }
+                    Button("Clear upcoming songs", role: .destructive) { clearing = true }
+                }
+                if let from = player.current, let to = player.upcomingURL(), from != to {
+                    Button(player.state.mixes?[from.key]?[to.key] == nil ? "Mix" : "Edit mix",
+                           systemImage: "waveform") { pair = MixPair(from: from, to: to) }
+                }
                 Spacer()
+                Button("Mix now", systemImage: "forward.end.fill") { player.mixNow() }
+                    .labelStyle(.iconOnly).disabled(!player.canMix)
                 EditButton()
             }
             List {
@@ -214,7 +241,16 @@ struct Listening: View {
                         player.save()
                     }
             }.listStyle(.plain).scrollContentBackground(.hidden)
-        }.alert("Save queue", isPresented: $saving) {
+        }
+        .confirmationDialog("Clear upcoming songs?", isPresented: $clearing, titleVisibility: .visible) {
+            Button("Clear upcoming songs", role: .destructive) {
+                if let current = player.current, let index = player.queue.firstIndex(of: current) {
+                    player.queue.removeSubrange((index + 1)...)
+                    player.save()
+                }
+            }
+        }
+        .alert("Save queue", isPresented: $saving) {
             TextField("Playlist name", text: $playlist)
             Button("Save") {
                 if !playlist.isEmpty && player.state.lists[playlist] == nil {
@@ -600,5 +636,41 @@ extension Player {
             details[url] = updated
             return ""
         } catch { return error.localizedDescription }
+    }
+}
+
+private struct PlaybackHistory: View {
+    @ObservedObject var player: Player
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirming = false
+
+    var body: some View {
+        let keys = player.state.dates.sorted { $0.value > $1.value }.map(\.key)
+        let songs = player.resolve(keys)
+        NavigationStack {
+            List {
+                TrackRows(player: player, urls: songs)
+            }
+            .overlay {
+                if songs.isEmpty { ContentUnavailableView("No recent songs", systemImage: "clock") }
+            }
+            .navigationTitle("Recently played")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Clear", role: .destructive) { confirming = true }.disabled(keys.isEmpty)
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .alert("Clear recently played?", isPresented: $confirming) {
+                Button("Clear", role: .destructive) {
+                    player.state.dates.removeAll()
+                    player.save()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This also clears Recently Played on Home. Replay statistics and your queue will stay intact.")
+            }
+        }
     }
 }

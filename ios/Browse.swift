@@ -78,14 +78,15 @@ extension Player {
     }
 
     /// Adds songs after the current one, keeping their order.
-    func enqueueAll(_ urls: [URL]) {
+    func enqueueAll(_ urls: [URL], last: Bool = false) {
         guard let current else {
             if let first = urls.first { shuffle = false; play(first, in: urls) }
             return
         }
         let add = urls.filter { $0 != current }
-        queue.removeAll { add.contains($0) }
-        queue.insert(contentsOf: add, at: (queue.firstIndex(of: current) ?? -1) + 1)
+        let selected = Set(add)
+        queue.removeAll { selected.contains($0) }
+        queue.insert(contentsOf: add, at: last ? queue.count : (queue.firstIndex(of: current) ?? -1) + 1)
         save()
     }
 }
@@ -272,7 +273,10 @@ struct ArtistPage: View {
                         }.glassButtons()
                     }.controlSize(.large).font(.headline).padding(.top, 8)
                     HStack(spacing: 10) {
-                        Button { player.enqueueAll(songs) } label: {
+                        Menu {
+                            Button("Play next", systemImage: "text.insert") { player.enqueueAll(songs) }
+                            Button("Play last", systemImage: "text.append") { player.enqueueAll(songs, last: true) }
+                        } label: {
                             Label("Add to Queue", systemImage: "text.badge.plus").frame(maxWidth: .infinity)
                         }
                         Button { player.toggleFollow(artist) } label: {
@@ -393,7 +397,10 @@ struct AlbumPage: View {
                         Button { player.randomize(album.tracks) } label: {
                             Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity)
                         }.glassButtons()
-                        Button { player.enqueueAll(album.tracks) } label: {
+                        Menu {
+                            Button("Play next", systemImage: "text.insert") { player.enqueueAll(album.tracks) }
+                            Button("Play last", systemImage: "text.append") { player.enqueueAll(album.tracks, last: true) }
+                        } label: {
                             Label("Queue", systemImage: "text.badge.plus").frame(maxWidth: .infinity)
                         }.glassButtons()
                     }.controlSize(.large).font(.subheadline.weight(.semibold)).padding(.top, 8)
