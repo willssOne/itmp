@@ -1084,6 +1084,10 @@ impl Player {
         crate::jobs::sig().hash(&mut h);
         e.jobs.len().hash(&mut h);
         e.search_results.len().hash(&mut h);
+        e.song_filter.hash(&mut h);
+        e.more_pending.hash(&mut h);
+        e.more_failed.hash(&mut h);
+        e.more_available().hash(&mut h);
         e.lyric_search_busy.hash(&mut h);
         e.lyric_results.len().hash(&mut h);
         e.lyric_search_error.is_some().hash(&mut h);

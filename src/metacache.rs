@@ -27,7 +27,7 @@ const MAX_CACHED_GENIUS: usize = 40;
 const MAX_CACHED_SPOTIFY: usize = 20;
 /// Bumped whenever the search backend changes so stale entries refresh automatically
 /// (3: SoundCloud results gained artwork).
-const SEARCH_CACHE_VERSION: u8 = 4;
+const SEARCH_CACHE_VERSION: u8 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cached<T> {
@@ -42,6 +42,8 @@ pub struct CachedSearch {
     pub version: u8,
     #[serde(default)]
     pub songs: Vec<SearchResult>,
+    #[serde(default)]
+    pub cursor: crate::downloader::SongCursor,
     #[serde(default)]
     pub albums: Vec<AlbumSummary>,
 }
@@ -306,7 +308,7 @@ impl MetaCache {
         Some(entry)
     }
 
-    pub fn put_search_songs(&mut self, dir: &Path, query: &str, songs: Vec<SearchResult>) {
+    pub fn put_search_songs(&mut self, dir: &Path, query: &str, songs: Vec<SearchResult>, cursor: crate::downloader::SongCursor) {
         let key = search_key(query);
         if key.is_empty() {
             return;
@@ -315,6 +317,7 @@ impl MetaCache {
         entry.fetched_at = now_ts();
         entry.version = SEARCH_CACHE_VERSION;
         entry.songs = songs;
+        entry.cursor = cursor;
         self.trim_searches();
         self.save(dir);
     }

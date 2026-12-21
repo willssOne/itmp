@@ -404,11 +404,23 @@ fn parse_ytm_song_item(item: &Value) -> Option<SearchResult> {
 
 /// Searches YouTube Music's Songs-only catalog (official Art Tracks only, strictly NO YouTube videos).
 fn search_ytmusic_songs(query: &str) -> Result<Vec<SearchResult>, String> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok(Vec::new());
+    ytm_page(query, None).map(|p| p.0)
+}
+
+fn continuation(value: &Value) -> Option<&str> {
+    match value {
+        Value::Object(map) => map.get("nextContinuationData")
+            .and_then(|v| v.get("continuation")).and_then(Value::as_str)
+            .or_else(|| map.get("continuationCommand")?.get("token")?.as_str())
+            .or_else(|| map.values().find_map(continuation)),
+        Value::Array(values) => values.iter().find_map(continuation),
+        _ => None,
     }
-    let body = serde_json::json!({
+}
+
+fn ytm_page(query: &str, token: Option<&str>) -> Result<(Vec<SearchResult>, Option<String>), String> {
+    let q = query.trim();
+    let mut body = serde_json::json!({
         "context": {
             "client": {
                 "clientName": "WEB_REMIX",
@@ -419,8 +431,14 @@ fn search_ytmusic_songs(query: &str) -> Result<Vec<SearchResult>, String> {
         },
         "query": q,
         "params": YTM_SONGS_PARAMS
-    })
-    .to_string();
+    });
+    let mut url = YTM_SEARCH_URL.to_owned();
+    if let Some(token) = token {
+        body = serde_json::json!({"context": body["context"], "continuation": token});
+        let escaped = crate::artist::url_encode_query(token);
+        url.push_str(&format!("&ctoken={escaped}&continuation={escaped}"));
+    }
+    let body = body.to_string();
 
     let out = crate::proc::cmd("curl")
         .args([
@@ -439,7 +457,7 @@ fn search_ytmusic_songs(query: &str) -> Result<Vec<SearchResult>, String> {
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
             "--data-raw",
             &body,
-            YTM_SEARCH_URL,
+            &url,
         ])
         .output()
         .map_err(|e| format!("failed to query YouTube Music: {e}"))?;
@@ -459,7 +477,8 @@ fn search_ytmusic_songs(query: &str) -> Result<Vec<SearchResult>, String> {
             results.push(song);
         }
     }
-    Ok(results)
+    let next = continuation(&doc).filter(|v| !v.is_empty() && Some(*v) != token);
+    Ok((results, next.map(str::to_owned)))
 }
 
 fn parse_flat_ytdlp_lines(stdout: &str, default_yt_thumb: bool) -> Vec<SearchResult> {
@@ -514,7 +533,11 @@ fn parse_flat_ytdlp_lines(stdout: &str, default_yt_thumb: bool) -> Vec<SearchRes
 
 /// Searches SoundCloud (audio-only platform) for unreleased / underground / indie tracks not on streaming.
 fn search_soundcloud(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
-    let target = format!("scsearch{limit}:{}", query.trim());
+    soundcloud_page(query, 0, limit)
+}
+
+fn soundcloud_page(query: &str, offset: usize, limit: usize) -> Result<Vec<SearchResult>, String> {
+    let target = format!("scsearch{}:{}", offset + limit, query.trim());
     let out = crate::proc::cmd("yt-dlp")
         .args([
             "--flat-playlist",
@@ -522,6 +545,8 @@ fn search_soundcloud(query: &str, limit: usize) -> Result<Vec<SearchResult>, Str
             "--no-warnings",
             "--print",
             "%(id)s\t%(duration_string)s\t%(uploader)s\t%(title)s\t%(thumbnail,thumbnails.-1.url)s\t%(webpage_url)s",
+            "--playlist-start", &(offset + 1).to_string(),
+            "--socket-timeout", "10",
             &target,
         ])
         .output()
@@ -724,6 +749,12 @@ fn score_search_candidate(item: &SearchResult, source_rank: usize, query: &str) 
     {
         score += 150;
     }
+    if query_key == names::norm(&title) {
+        score += 100;
+    }
+    if !q_tokens.is_empty() && q_tokens.iter().all(|word| title_words.contains(word) || artist_words.contains(word)) {
+        score += 55;
+    }
     if item.source_label() == Some("SoundCloud") && matches!(item.seconds(), 29..=31 | 89..=91) {
         score -= 95;
     }
@@ -766,18 +797,14 @@ fn rank_and_dedupe_songs(query: &str, items: Vec<(usize, SearchResult)>) -> Vec<
                 return true;
             }
             let (et, ea) = existing.song_name();
-            !key.is_empty()
+            item.source_label() == existing.source_label()
+                && !key.is_empty()
                 && names::title_key(&et, &ea) == key
                 && names::same_lead(&ea, &artist)
                 && existing.seconds() > 0 && dur > 0
                 && crate::cache::duration_matches(existing.seconds(), dur)
         });
-        if !dup {
-            out.push(item);
-            if out.len() >= 16 {
-                break;
-            }
-        }
+        if !dup { out.push(item); }
     }
     out
 }
@@ -786,38 +813,118 @@ fn rank_and_dedupe_songs(query: &str, items: Vec<(usize, SearchResult)>) -> Vec<
 /// Uses YouTube Music Songs-only (official Art Tracks, strictly NO YouTube videos)
 /// and supplements with SoundCloud audio when a song isn't on official streaming catalogs.
 pub fn search_songs(query: &str) -> Result<Vec<SearchResult>, String> {
+    first_page(query).map(|page| page.0)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SongCursor {
+    youtube: Option<String>,
+    soundcloud: Option<usize>,
+}
+
+pub type SongPage = (Vec<SearchResult>, SongCursor);
+
+pub fn first_page(query: &str) -> Result<SongPage, String> {
     let q = query.trim();
-    if q.is_empty() {
-        return Ok(Vec::new());
-    }
+    if q.is_empty() { return Ok(SongPage::default()); }
     if q.starts_with("http://") || q.starts_with("https://") {
-        return extract_url_tracks(q);
+        return Ok((extract_url_tracks(q)?, SongCursor::default()));
     }
-
-    let ytm_res = search_ytmusic_songs(q);
-    let ytm_list = match &ytm_res {
-        Ok(list) => list.clone(),
-        Err(_) => Vec::new(),
-    };
-    let mut combined: Vec<(usize, SearchResult)> = ytm_list
-        .iter()
-        .cloned()
-        .enumerate()
-        .collect();
-
-    if !has_strong_match(q, &ytm_list) {
-        match search_soundcloud(q, 8) {
-            Ok(sc) => combined.extend(sc.into_iter().enumerate()),
-            Err(sc_err) if combined.is_empty() => {
-                if let Err(ytm_err) = ytm_res {
-                    return Err(format!("{ytm_err}; {sc_err}"));
-                }
+    let yt = ytm_page(q, None);
+    let (hits, youtube) = yt.as_ref().cloned().unwrap_or_default();
+    let strong = has_strong_match(q, &hits);
+    let mut combined: Vec<_> = hits.into_iter().enumerate().collect();
+    let mut soundcloud = Some(0);
+    if !strong {
+        match search_soundcloud(q, 12) {
+            Ok(sc) => {
+                soundcloud = (sc.len() >= 12).then_some(12);
+                combined.extend(sc.into_iter().enumerate());
             }
+            Err(err) if combined.is_empty() => return Err(yt.err().unwrap_or(err)),
             Err(_) => {}
         }
     }
+    Ok((rank_and_dedupe_songs(q, combined), SongCursor { youtube, soundcloud }))
+}
 
-    Ok(rank_and_dedupe_songs(q, combined))
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SongFilter {
+    #[default]
+    All, Studio, Live, Remix, YouTube, SoundCloud,
+}
+
+impl SongFilter {
+    pub fn matches(self, song: &SearchResult) -> bool {
+        let version = names::fold_str(&format!("{} {}", song.title, song.album));
+        match self {
+            Self::All => true,
+            Self::YouTube => song.source_label().is_none(),
+            Self::SoundCloud => song.source_label() == Some("SoundCloud"),
+            Self::Live => has_word_phrase(&version, "live"),
+            Self::Remix => ["remix", "mix", "rework", "edit"].iter().any(|w| has_word_phrase(&version, w)),
+            Self::Studio => !DEGRADED_VARIANTS.iter().any(|w| has_word_phrase(&version, w))
+                && !Self::Remix.matches(song)
+                && !(song.source_label() == Some("SoundCloud") && matches!(song.seconds(), 29..=31 | 89..=91)),
+        }
+    }
+
+    pub fn can_fetch(self, cursor: &SongCursor) -> bool {
+        (self != Self::SoundCloud && cursor.youtube.is_some())
+            || (self != Self::YouTube && cursor.soundcloud.is_some())
+    }
+}
+
+/// A page can overlap earlier results or contain no matches for a narrow filter.
+/// Look ahead one extra page at most per scroll, keeping the visible order stable.
+pub fn more_songs(query: &str, mut cursor: SongCursor, filter: SongFilter,
+                  mut seen: std::collections::HashSet<String>) -> Result<SongPage, String> {
+    let mut fresh = Vec::new();
+    for _ in 0..2 {
+        if !filter.can_fetch(&cursor) { break; }
+        match next_page(query, cursor.clone(), filter) {
+            Ok((songs, next)) => {
+                cursor = next;
+                fresh.extend(songs.into_iter().filter(|song| seen.insert(song.id.clone())));
+                if fresh.iter().any(|song| filter.matches(song)) { break; }
+            }
+            Err(_) if !fresh.is_empty() => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((fresh, cursor))
+}
+
+/// Fetch only providers relevant to the active filter. Keep the other cursor intact.
+fn next_page(query: &str, mut cursor: SongCursor, filter: SongFilter) -> Result<SongPage, String> {
+    let mut items = Vec::new();
+    let mut error = None;
+    if filter != SongFilter::SoundCloud {
+        if let Some(token) = &cursor.youtube {
+            match ytm_page(query, Some(token)) {
+                Ok((songs, next)) => {
+                    cursor.youtube = next;
+                    items.extend(songs.into_iter().enumerate());
+                }
+                Err(e) => error = Some(e),
+            }
+        }
+    }
+    if filter != SongFilter::YouTube {
+        if let Some(offset) = cursor.soundcloud {
+            match soundcloud_page(query, offset, 16) {
+                Ok(songs) => {
+                    cursor.soundcloud = (songs.len() >= 16).then_some(offset + 16);
+                    items.extend(songs.into_iter().enumerate());
+                }
+                Err(e) => error = Some(e),
+            }
+        }
+    }
+    if items.is_empty() {
+        if let Some(err) = error { return Err(err); }
+    }
+    Ok((rank_and_dedupe_songs(query, items), cursor))
 }
 
 #[allow(dead_code)]
@@ -1940,6 +2047,36 @@ mod tests {
             plays,
             official_audio,
         }
+    }
+
+    #[test]
+    fn search_pages_filters_and_exact_title_ranking() {
+        let doc = json!({"continuations":[{"nextContinuationData":{"continuation":"A+b/c="}}]});
+        assert_eq!(continuation(&doc), Some("A+b/c="));
+        let next = json!({"continuationEndpoint":{"continuationCommand":{"token":"next"}}});
+        assert_eq!(continuation(&next), Some("next"));
+        let cursor = SongCursor { youtube: None, soundcloud: Some(12) };
+        assert!(SongFilter::All.can_fetch(&cursor));
+        assert!(!SongFilter::YouTube.can_fetch(&cursor));
+        assert!(SongFilter::SoundCloud.can_fetch(&cursor));
+        assert!(!SongFilter::All.can_fetch(&SongCursor::default()));
+        let mut items: Vec<_> = (0..20).map(|i| (i, make_song(&format!("song-{i}"),
+            &format!("Games {i}"), "Band", "", "3:20", 500000, true))).collect();
+        let exact = make_song("studio", "Games", "Band", "", "3:20", 0, true);
+        items.push((20, exact.clone()));
+        let ranked = rank_and_dedupe_songs("games", items);
+        assert_eq!(ranked.len(), 21);
+        assert_eq!(ranked[0].id, "studio");
+        assert!(SongFilter::Studio.matches(&exact));
+        assert!(SongFilter::YouTube.matches(&exact));
+        let live = make_song("live", "Games (Live)", "Band", "", "3:39", 0, true);
+        assert!(SongFilter::Live.matches(&live));
+        assert!(!SongFilter::Studio.matches(&live));
+        let mut remix = make_song("remix", "Games (Club Mix)", "Band", "", "3:02", 0, false);
+        remix.url = "https://soundcloud.com/band/games".into();
+        assert!(SongFilter::Remix.matches(&remix));
+        assert!(SongFilter::SoundCloud.matches(&remix));
+        assert!(!SongFilter::Studio.matches(&remix));
     }
 
     #[test]

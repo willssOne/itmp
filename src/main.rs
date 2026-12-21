@@ -268,7 +268,8 @@ enum InputMode {
 
 enum WorkerMsg {
     Progress(String),
-    SearchDone(u64, String, Result<Vec<SearchResult>, String>),
+    SearchDone(u64, String, Result<downloader::SongPage, String>),
+    MoreSongs(u64, Result<downloader::SongPage, String>),
     SearchAlbumsDone(u64, String, Result<Vec<AlbumSummary>, String>),
     ThumbReady(String, PathBuf),
     DownloadDone(Box<Job>, Result<(String, String), String>), // (filename, msg)
@@ -634,6 +635,11 @@ struct App {
     last_search_query: String,
     search_tab: SearchTab,
     search_results: Vec<SearchResult>,
+    song_pool: Vec<SearchResult>,
+    song_filter: downloader::SongFilter,
+    song_cursor: downloader::SongCursor,
+    more_pending: bool,
+    more_failed: bool,
     search_state: ListState,
     search_albums_list: Vec<AlbumSummary>,
     search_album_state: ListState,
@@ -849,6 +855,11 @@ impl App {
             last_search_query: String::new(),
             search_tab: SearchTab::Songs,
             search_results: Vec::new(),
+            song_pool: Vec::new(),
+            song_filter: Default::default(),
+            song_cursor: Default::default(),
+            more_pending: false,
+            more_failed: false,
             search_state: ListState::default(),
             search_albums_list: Vec::new(),
             search_album_state: ListState::default(),
@@ -3709,12 +3720,31 @@ impl App {
                 WorkerMsg::ThumbReady(key, path) => {
                     self.thumbs.insert(key, path);
                 }
-                WorkerMsg::SearchDone(req_id, query, Ok(list)) => {
-                    if !list.is_empty() {
-                        self.meta_cache.put_search_songs(&self.dir, &query, list.clone());
+                WorkerMsg::MoreSongs(req_id, result) => {
+                    if req_id != self.search_req_id { continue; }
+                    self.more_pending = false;
+                    match result {
+                        Ok((songs, cursor)) => {
+                            self.song_cursor = cursor;
+                            self.prime_thumbs(songs.iter().filter(|r| !r.thumbnail.is_empty())
+                                .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone())).collect());
+                            self.search_results.extend(songs.iter().filter(|r| self.song_filter.matches(r)).cloned());
+                            self.song_pool.extend(songs);
+                            if self.search_state.selected().is_none() && !self.search_results.is_empty() {
+                                self.search_state.select(Some(0));
+                            }
+                        }
+                        Err(err) => {
+                            self.more_failed = true;
+                            self.set_notice(format!("Could not load more songs: {err}"));
+                        }
                     }
-                    if req_id != self.search_req_id {
-                        continue;
+                }
+                WorkerMsg::SearchDone(req_id, query, Ok((list, cursor))) => {
+                    if req_id != self.search_req_id { continue; }
+                    self.song_cursor = cursor;
+                    if !list.is_empty() {
+                        self.meta_cache.put_search_songs(&self.dir, &query, list.clone(), self.song_cursor.clone());
                     }
                     self.busy = false;
                     if list.is_empty() && self.search_albums_list.is_empty() {
@@ -3726,7 +3756,8 @@ impl App {
                             .filter(|r| !r.thumbnail.is_empty())
                             .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone()))
                             .collect();
-                        self.search_results = list;
+                        self.song_pool = list;
+                        self.search_results = self.song_pool.clone();
                         self.prime_thumbs(jobs);
                         if !self.search_results.is_empty() {
                             self.search_state.select(Some(0));
@@ -3774,7 +3805,7 @@ impl App {
                     self.search_album_state
                         .select(if self.search_albums_list.is_empty() { None } else { Some(0) });
                     if !self.search_albums_list.is_empty() && matches!(self.view, View::Search) {
-                        if !self.busy && self.search_results.is_empty() {
+                        if !self.busy && self.song_pool.is_empty() {
                             self.search_tab = SearchTab::AllReleases;
                             self.input_mode = InputMode::SearchResults;
                         }
@@ -4685,6 +4716,11 @@ impl App {
     }
 
     fn run_search(&mut self, q: String, force_refresh: bool) {
+        self.song_pool.clear();
+        self.song_filter = Default::default();
+        self.song_cursor = Default::default();
+        self.more_pending = false;
+        self.more_failed = false;
         self.search_req_id += 1;
         let req_id = self.search_req_id;
         self.last_search_query = q.clone();
@@ -4705,7 +4741,9 @@ impl App {
                     let u = a.cover_url.as_ref()?;
                     Some((format!("url:{u}"), u.clone()))
                 }));
-                self.search_results = cached.songs;
+                self.song_cursor = cached.cursor;
+                self.song_pool = cached.songs;
+                self.search_results = self.song_pool.clone();
                 self.search_albums_list = cached.albums;
                 self.search_state.select(if self.search_results.is_empty() {
                     None
@@ -4742,7 +4780,7 @@ impl App {
         let tx_yt = self.tx.clone();
         let q_yt = q.clone();
         thread::spawn(move || {
-            let res = search_songs(&q_yt);
+            let res = downloader::first_page(&q_yt);
             let _ = tx_yt.send(WorkerMsg::SearchDone(req_id, q_yt, res));
         });
         let tx_al = self.tx.clone();
@@ -4751,6 +4789,32 @@ impl App {
             let res = search_albums(&q_al);
             let _ = tx_al.send(WorkerMsg::SearchAlbumsDone(req_id, q_al, res));
         });
+    }
+
+    fn more_available(&self) -> bool {
+        self.song_filter.can_fetch(&self.song_cursor)
+    }
+
+    fn load_more_songs(&mut self) {
+        if self.more_pending || !self.more_available() || self.search_tab != SearchTab::Songs { return; }
+        self.more_pending = true;
+        self.more_failed = false;
+        let tx = self.tx.clone();
+        let id = self.search_req_id;
+        let query = self.last_search_query.clone();
+        let cursor = self.song_cursor.clone();
+        let filter = self.song_filter;
+        let seen = self.song_pool.iter().map(|r| r.id.clone()).collect();
+        thread::spawn(move || {
+            let _ = tx.send(WorkerMsg::MoreSongs(id, downloader::more_songs(&query, cursor, filter, seen)));
+        });
+    }
+
+    fn filter_songs(&mut self, filter: downloader::SongFilter) {
+        self.song_filter = filter;
+        self.search_results = self.song_pool.iter().filter(|s| filter.matches(s)).cloned().collect();
+        self.search_state.select((!self.search_results.is_empty()).then_some(0));
+        if self.search_results.len() < 8 { self.load_more_songs(); }
     }
 
     fn start_download_search_result(&mut self, auto_play: bool) {
@@ -5857,6 +5921,7 @@ impl App {
                     }
                     let n = self.search_results.len() as isize;
                     let cur = self.search_state.selected().unwrap_or(0) as isize;
+                    if delta > 0 && cur + delta >= n - 4 && !self.more_failed { self.load_more_songs(); }
                     self.search_state
                         .select(Some((cur + delta).rem_euclid(n) as usize));
                 } else {

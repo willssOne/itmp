@@ -155,7 +155,7 @@ pub fn curl_get_text(url: &str, timeout_secs: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn url_encode_query(s: &str) -> String {
+pub(crate) fn url_encode_query(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {

@@ -79,8 +79,13 @@ impl Player {
             .relative()
             .size_full()
             .overflow_hidden()
-            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+            .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
+                let previous = this.list.target;
                 this.list.wheel(ev);
+                if id == "search" && !this.eng.more_failed && this.list.target > previous
+                    && this.list.max() - this.list.target < 270. {
+                    this.eng.load_more_songs();
+                }
                 this.notify_pane(super::panes::PaneKind::Main, cx);
             }))
             .child(bounds_probe_h(viewport))
@@ -354,6 +359,25 @@ impl Player {
 
         let mut page = div().flex().flex_col().gap(px(18.)).px(px(32.)).pt(px(30.)).pb(px(40.)).child(header);
         if tab == SearchTab::Songs {
+            use crate::downloader::SongFilter;
+            if !busy {
+                let mut filters = segmented();
+                for (i, (kind, label)) in [
+                    (SongFilter::All, "All"), (SongFilter::Studio, "Studio"),
+                    (SongFilter::Live, "Live"), (SongFilter::Remix, "Remixes"),
+                    (SongFilter::YouTube, "YouTube"), (SongFilter::SoundCloud, "SoundCloud"),
+                ].into_iter().enumerate() {
+                    filters = filters.child(segment(("song-filter", i), label, self.eng.song_filter == kind)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.eng.filter_songs(kind);
+                            this.list.reset();
+                            this.row_picked = false;
+                            this.download_selection.clear();
+                            cx.notify();
+                        })));
+                }
+                page = page.child(filters);
+            }
             let mut list = div().flex().flex_col().mx(px(-12.));
             for (ix, r) in self.eng.search_results.iter().enumerate() {
                 let (title, artist) = r.song_name();
@@ -431,10 +455,20 @@ impl Player {
                         .child(div().w(px(44.)).flex_none().flex().justify_end().text_size(px(12.)).text_color(text2()).child(SharedString::from(r.duration.clone()))),
                 );
             }
-            if n_songs == 0 && !busy {
-                list = list.child(div().px(px(12.)).py(px(24.)).text_color(text3()).child("No songs found"));
+            if n_songs == 0 && !busy && !self.eng.more_pending {
+                list = list.child(div().px(px(12.)).py(px(24.)).text_color(text3()).child("No matching songs loaded"));
             }
             page = page.child(self.selection_bar(cx)).child(list);
+            if self.eng.more_pending {
+                page = page.child(div().flex().justify_center().child("Finding more songs…"));
+            } else if self.eng.more_available() {
+                let label = if self.eng.more_failed { "Retry loading songs" } else { "Load more songs" };
+                page = page.child(div().flex().justify_center().child(
+                    soft_button("more-songs", Some("plus"), label).on_click(cx.listener(|this, _, _, cx| {
+                        this.eng.load_more_songs();
+                        cx.notify();
+                    }))));
+            }
         } else {
             let albums = self.eng.filtered_search_albums();
             page = page.child(self.album_grid("salb", &albums, cx));
