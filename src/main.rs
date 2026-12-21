@@ -2537,9 +2537,13 @@ impl App {
         let Some(name) = self.lib.playlists.get(pl_idx).map(|p| p.name.clone()) else {
             return;
         };
+        let cover = self.lib.playlists[pl_idx].cover.clone();
         self.edit(|lib| {
             lib.playlists.remove(pl_idx);
         });
+        if let Some(cover) = cover {
+            plcover::remove_files(&cover, &plcover::covers_dir(&self.dir));
+        }
         if let View::Playlist(i) = self.view {
             if i == pl_idx {
                 self.view = View::AllTracks;

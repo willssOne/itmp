@@ -255,6 +255,15 @@ pub fn render(cover: &PlaylistCover, dir: &Path, stem: &str) -> Result<PlaylistC
     Ok(out)
 }
 
+/// Deletes previews left behind when the app was closed with the editor open.
+pub fn remove_previews(dir: &Path) {
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if f.file_name().to_string_lossy().starts_with("preview-") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
 /// Deletes the rendered files of `cover`.
 pub fn remove_files(cover: &PlaylistCover, dir: &Path) {
     for f in [&cover.poster, &cover.anim] {

@@ -108,10 +108,11 @@ impl Player {
         (!c.poster.is_empty()).then(|| self.covers_dir().join(&c.poster))
     }
 
-    /// Loads (or starts loading) a rendered cover image; `None` until it's ready.
+    /// Loads (or starts loading) a rendered cover image; `None` until it's ready. Goes through the
+    /// app's image cache, which frees the frames (up to 95 MB) once the cover isn't shown.
     fn cover_image(&self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let res = gpui::Resource::Path(Arc::from(path));
-        window.use_asset::<gpui::ImgResourceLoader>(&res, cx)?.ok()
+        self.images.update(cx, |images, cx| gpui::ImageCache::load(images, &res, window, cx))?.ok()
     }
 
     /// Asks the root to draw again when the animation reaches its next frame.
@@ -247,6 +248,7 @@ impl Player {
         self.popover = None;
         self.ctx_menu = None;
         self.modal_epoch += 1;
+        plcover::remove_previews(&self.covers_dir());
         let draft = p.cover.clone();
         let duration = None;
         self.cover_ed = Some(CoverEditor {
@@ -317,6 +319,7 @@ impl Player {
         e.duration = None;
         let source = path.to_string_lossy().into_owned();
         // Keep the crop and loop style when swapping one clip for another.
+        let probed = source.clone();
         let mut draft = PlaylistCover::new(source, animated, None);
         if let Some(old) = &e.draft {
             draft.zoom = old.zoom;
@@ -333,6 +336,11 @@ impl Player {
             cx.spawn(async move |this, cx| {
                 let dur = cx.background_executor().spawn(async move { plcover::probe_duration(&path) }).await;
                 let _ = this.update(cx, |p, cx| {
+                    // Another file may have been picked meanwhile.
+                    let picked = p.cover_ed.as_ref().and_then(|e| e.draft.as_ref()).is_some_and(|d| d.source == probed);
+                    if !picked {
+                        return;
+                    }
                     if let Some(e) = p.cover_ed.as_mut() {
                         e.duration = dur;
                         if let Some(d) = e.draft.as_mut() {
