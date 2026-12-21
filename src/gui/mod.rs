@@ -42,7 +42,7 @@ use gpui::{
     SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
-use crate::{App as Engine, ButtonAction, Focus, InputMode, View};
+use crate::{cache::PageLink, App as Engine, ButtonAction, Focus, InputMode, View};
 use input::{InputEvent, TextInput};
 use style::*;
 
@@ -218,6 +218,7 @@ pub(super) enum CompletionKind {
     Album,
 }
 
+#[derive(Clone)]
 pub(super) struct Completion {
     pub(super) label: String,
     pub(super) meta: String,
@@ -225,6 +226,8 @@ pub(super) struct Completion {
     pub(super) thumb: Option<String>,
     /// Draw the artwork as a circle (artist photos).
     pub(super) round: bool,
+    /// Opens this page instead of searching.
+    pub(super) page: Option<PageLink>,
     pub(super) kind: CompletionKind,
 }
 
@@ -404,8 +407,10 @@ impl Player {
         }));
         subs.push(cx.subscribe_in(&search, window, |this, input, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit(q) => {
-                let choice = this.suggestion_index.and_then(|i| this.completions(cx).get(i).map(|c| c.query.clone()));
-                this.submit_completion(choice.unwrap_or_else(|| q.clone()), window, cx);
+                match this.suggestion_index.and_then(|i| this.completions(cx).into_iter().nth(i)) {
+                    Some(c) => this.pick_completion(c, window, cx),
+                    None => this.submit_search(q.clone(), window, cx),
+                }
             }
             InputEvent::Cancel => {
                 this.suggestion_timer = None;
@@ -752,12 +757,19 @@ impl Player {
         for recent in self.eng.lib.ui.recent_searches.iter()
             .filter(|r| r.to_lowercase().starts_with(&q)).take(if q.is_empty() { 7 } else { 2 }) {
             let art = self.eng.lib.ui.recent_art.get(&recent.to_lowercase());
+            let page = art.and_then(|a| a.page.clone());
             add(Completion {
                 label: recent.clone(),
-                meta: if q.is_empty() { String::new() } else { "Recent search".into() },
+                meta: match &page {
+                    Some(PageLink::Artist(_)) => "Artist".into(),
+                    Some(PageLink::Album { .. }) => "Album".into(),
+                    None if q.is_empty() => String::new(),
+                    None => "Recent search".into(),
+                },
                 query: recent.clone(),
                 thumb: art.map(|a| a.url.clone()),
                 round: art.is_some_and(|a| a.artist),
+                page,
                 kind: CompletionKind::Recent,
             });
         }
@@ -770,6 +782,7 @@ impl Player {
                         query: name.clone(),
                         thumb: (!thumb.is_empty()).then(|| thumb.clone()),
                         round: true,
+                        page: Some(PageLink::Artist(name.clone())),
                         kind: CompletionKind::Artist,
                     },
                     SuggestEntity::Song(r) => {
@@ -780,10 +793,11 @@ impl Player {
                             query: format!("{title} {artist}"),
                             thumb: (!r.thumbnail.is_empty()).then(|| r.thumbnail.clone()),
                             round: false,
+                            page: None,
                             kind: CompletionKind::Song,
                         }
                     }
-                    SuggestEntity::Album { title, artist, year, thumb } => Completion {
+                    SuggestEntity::Album { id, title, artist, year, thumb } => Completion {
                         label: title.clone(),
                         meta: ["Album".to_string(), artist.clone(), year.clone()]
                             .into_iter()
@@ -793,6 +807,7 @@ impl Player {
                         query: format!("{title} {artist}"),
                         thumb: (!thumb.is_empty()).then(|| thumb.clone()),
                         round: false,
+                        page: Some(PageLink::Album { id: *id, title: title.clone() }),
                         kind: CompletionKind::Album,
                     },
                 };
@@ -802,7 +817,26 @@ impl Player {
         rows
     }
 
-    fn submit_completion(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// A suggestion was clicked or chosen with Enter: artists and albums open their page,
+    /// everything else is searched for.
+    fn pick_completion(&mut self, c: Completion, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = c.page else {
+            self.submit_search(c.query, window, cx);
+            return;
+        };
+        self.suggestion_timer = None;
+        self.suggestion_index = None;
+        self.search.update(cx, |field, cx| field.set_text("", cx));
+        window.focus(&self.focus);
+        let art = crate::cache::SearchArt { url: c.thumb.unwrap_or_default(), artist: c.round, page: Some(page.clone()) };
+        self.eng.remember_page(&c.query, art);
+        match page {
+            PageLink::Artist(name) => self.goto_artist(&name, cx),
+            PageLink::Album { id, title } => self.goto_album_id(id, &title, cx),
+        }
+    }
+
+    fn submit_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
         if q.trim().is_empty() { return; }
         self.suggestion_timer = None;
         self.suggestion_index = None;
@@ -1099,6 +1133,12 @@ impl Player {
                     i.set_text(arg.to_string(), cx);
                     cx.emit(InputEvent::Changed(arg.to_string()));
                 });
+            }
+            // Picks suggestion number `arg`, as a click would.
+            "pick" => {
+                if let Some(c) = self.completions(cx).into_iter().nth(arg.parse().unwrap_or(0)) {
+                    self.pick_completion(c, window, cx);
+                }
             }
             // Plays search result number `arg`, as a click would.
             "hit" => {

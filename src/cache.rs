@@ -176,6 +176,15 @@ pub struct SearchArt {
     /// An artist photo, drawn as a circle.
     #[serde(default)]
     pub artist: bool,
+    /// The page that was opened straight from the suggestions, to open it again.
+    #[serde(default)]
+    pub page: Option<PageLink>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum PageLink {
+    Artist(String),
+    Album { id: u64, title: String },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

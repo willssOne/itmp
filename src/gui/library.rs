@@ -163,7 +163,7 @@ impl Player {
             // The sidebar without the paddings, the artwork and the gap next to it.
             let label_w = (self.sidebar_w() - 24. - 10. - 30. - 9.).max(0.);
             for (i, c) in rows.into_iter().enumerate() {
-                let q = c.query.clone();
+                let pick = c.clone();
                 let thumb = c
                     .thumb
                     .as_deref()
@@ -206,7 +206,7 @@ impl Player {
                         .when(self.suggestion_index == Some(i), |d| d.bg(selected_bg()))
                         .hover(|d| d.bg(hover()))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.submit_completion(q.clone(), window, cx);
+                            this.pick_completion(pick.clone(), window, cx);
                         }))
                         .child(art)
                         .child(

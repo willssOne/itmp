@@ -496,7 +496,7 @@ fn next_page(query: &str, mut cursor: SongCursor, filter: SongFilter) -> Result<
 pub enum SuggestEntity {
     Artist { name: String, thumb: String },
     Song(SearchResult),
-    Album { title: String, artist: String, year: String, thumb: String },
+    Album { id: u64, title: String, artist: String, year: String, thumb: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -637,6 +637,7 @@ fn suggestions_from(query: &str, tracks: Vec<SearchResult>, artists: Vec<ArtistH
     }
     entities.extend(songs.into_iter().map(SuggestEntity::Song));
     entities.extend(albums.into_iter().map(|a| SuggestEntity::Album {
+        id: a.id,
         title: a.title,
         artist: a.artist,
         year: a.release_year,
@@ -857,7 +858,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(s.entities.iter().filter(|e| matches!(e, SuggestEntity::Song(_))).count(), 2);
-        assert!(matches!(&s.entities[3], SuggestEntity::Album { title, artist, year, thumb }
+        assert!(matches!(&s.entities[3], SuggestEntity::Album { title, artist, year, thumb, .. }
             if title == "After Hours" && artist == "The Weeknd" && year == "2020" && thumb == "https://cdn/after-hours-art.jpg"));
 
         // Typing on keeps what still fits while the next request runs.
@@ -912,7 +913,7 @@ mod tests {
                 match e {
                     SuggestEntity::Artist { name, thumb } => println!("   artist {name} [{thumb}]"),
                     SuggestEntity::Song(r) => println!("   song {} — {} [{}] {}", r.title, r.uploader, r.duration, r.thumbnail),
-                    SuggestEntity::Album { title, artist, year, thumb } => println!("   album {title} — {artist} {year} [{thumb}]"),
+                    SuggestEntity::Album { title, artist, year, thumb, .. } => println!("   album {title} — {artist} {year} [{thumb}]"),
                 }
             }
             assert!(s.entities.iter().all(|e| match e {

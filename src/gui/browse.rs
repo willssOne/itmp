@@ -346,6 +346,16 @@ impl Player {
         cx.notify();
     }
 
+    pub(super) fn goto_album_id(&mut self, id: u64, title: &str, cx: &mut Context<Self>) {
+        self.full_player = false;
+        self.eng.open_album_by_id(id, title);
+        if self.last_view == View::Album {
+            self.page = Page::Engine;
+            self.page_changed();
+        }
+        cx.notify();
+    }
+
     /// Jumps to a song in Songs and highlights it.
     pub(super) fn reveal_song(&mut self, fname: &str, cx: &mut Context<Self>) {
         self.full_player = false;

@@ -4922,9 +4922,10 @@ impl App {
             .as_ref()
             .and_then(|t| t.art())
             .or_else(|| page.songs.iter().find(|r| !r.thumbnail.is_empty()).map(|r| (r.thumbnail.as_str(), false)))
-            .map(|(url, artist)| cache::SearchArt { url: url.to_string(), artist });
+            .map(|(url, artist)| cache::SearchArt { url: url.to_string(), artist, page: None });
         if let Some(art) = art {
-            self.remember_search_art(art);
+            let q = self.last_search_query.clone();
+            self.remember_search_art(&q, art);
         }
         // The best match is the likeliest click: have it ready to play.
         if let Some(r) = match &page.top {
@@ -5044,9 +5045,15 @@ impl App {
         });
     }
 
-    /// Keeps the artwork of what the current search found, for its row under Recent searches.
-    fn remember_search_art(&mut self, art: cache::SearchArt) {
-        let q = self.last_search_query.trim().to_lowercase();
+    /// Remembers a page opened from the suggestions among the recent searches.
+    pub fn remember_page(&mut self, q: &str, art: cache::SearchArt) {
+        self.remember_search(q);
+        self.remember_search_art(q, art);
+    }
+
+    /// Keeps the artwork of what the search `q` found, for its row under Recent searches.
+    fn remember_search_art(&mut self, q: &str, art: cache::SearchArt) {
+        let q = q.trim().to_lowercase();
         let ui = &self.lib.ui;
         if ui.recent_art.get(&q) == Some(&art) || !ui.recent_searches.iter().any(|r| r.to_lowercase() == q) {
             return;
@@ -5058,7 +5065,7 @@ impl App {
 
     /// Loads the artwork of recent searches, so it's there when the search field gets focus.
     pub fn prime_recent_art(&mut self) {
-        let jobs = self.lib.ui.recent_art.values().map(|a| (format!("url:{}", a.url), a.url.clone())).collect();
+        let jobs = self.lib.ui.recent_art.values().filter(|a| !a.url.is_empty()).map(|a| (format!("url:{}", a.url), a.url.clone())).collect();
         self.prime_thumbs(jobs);
     }
 
