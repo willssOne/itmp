@@ -1,6 +1,7 @@
 //! Best-effort self-update: on launch, look for a newer GitHub release and swap the running
 //! binary for it. Like `art.rs`, HTTP goes through `curl`. Every failure just leaves the
-//! installed binary untouched.
+//! installed binary untouched. A system-wide install (root-owned `/usr/local/bin`) is updated
+//! through a `pkexec` password prompt instead; see `install_elevated`.
 
 use std::fs;
 use std::io::{self, Read};
@@ -200,10 +201,13 @@ pub fn run(notify: impl Fn(String)) {
     let Some(url) = asset_url(&release, asset) else {
         return;
     };
-    // A failed download here usually means the exe's directory is not writable.
     let Some(new) = sibling(&exe, ".new") else {
         return;
     };
+    if !dir_writable(&new) {
+        install_elevated(&exe, tag, &url, notify);
+        return;
+    }
     if !download(&url, &new) {
         return;
     }
@@ -213,6 +217,71 @@ pub fn run(notify: impl Fn(String)) {
     }
     notify(format!("Pear Music {tag} installed — restart to use it"));
 }
+
+/// True if a file can be created at `probe` (the `.new` sibling of the exe). The probe is removed.
+fn dir_writable(probe: &Path) -> bool {
+    match fs::OpenOptions::new().write(true).create(true).truncate(true).open(probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// `$XDG_CACHE_HOME/pear-music`, or `~/.cache/pear-music`.
+fn cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("pear-music"))
+}
+
+/// Updates a binary in a directory this user cannot write (a system-wide install): downloads the
+/// release into the user's cache, then asks for a password with `pkexec install`. A dismissed
+/// prompt is remembered per release, so it is not shown again on every launch.
+#[cfg(target_os = "linux")]
+fn install_elevated(exe: &Path, tag: &str, url: &str, notify: impl Fn(String)) {
+    let Some(cache) = cache_dir() else {
+        return;
+    };
+    let declined = cache.join("update-declined");
+    let manual = format!("Pear Music {tag} is available — re-run the installer to update");
+    if fs::read_to_string(&declined).is_ok_and(|t| t.trim() == tag) {
+        notify(manual);
+        return;
+    }
+    if fs::create_dir_all(&cache).is_err() {
+        return;
+    }
+    let new = cache.join(format!("pear-music-{tag}"));
+    if !download(url, &new) {
+        return;
+    }
+    // `setsid` drops the controlling terminal, so pkexec never falls back to a password prompt
+    // on the TTY (which would garble the TUI); without a graphical polkit agent it just fails.
+    let installed = crate::proc::cmd("setsid")
+        .args(["--wait", "pkexec", "install", "-m", "755", "-T"])
+        .arg(&new)
+        .arg(exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let _ = fs::remove_file(&new);
+    if installed {
+        let _ = fs::remove_file(&declined);
+        notify(format!("Pear Music {tag} installed — restart to use it"));
+    } else {
+        let _ = fs::write(&declined, tag);
+        notify(manual);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn install_elevated(_exe: &Path, _tag: &str, _url: &str, _notify: impl Fn(String)) {}
 
 #[cfg(test)]
 mod tests {
@@ -243,6 +312,14 @@ mod tests {
         assert!(should_skip(Path::new("/home/dev/itmp/target/release/pear-music")));
         assert!(should_skip(Path::new(r"C:\dev\itmp\target\release\pear-music.exe")));
         assert!(!is_dev_path(Path::new("/usr/local/bin/pear-music")));
+    }
+
+    #[test]
+    fn detects_unwritable_install_dirs() {
+        assert!(!dir_writable(Path::new("/nonexistent-dir/pear-music.new")));
+        let probe = std::env::temp_dir().join(format!("pear-music-probe-{}.new", std::process::id()));
+        assert!(dir_writable(&probe));
+        assert!(!probe.exists());
     }
 
     #[test]
