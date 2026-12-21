@@ -5007,9 +5007,10 @@ impl App {
                     .all(|t| downloader::query_token_matches(t, &words, &norm))
                     .then(|| {
                         let title = names::norm(&e.title);
-                        let class = if title == q_norm {
+                        // An artist's own songs rank with a song of that name, most played first.
+                        let class = if title == q_norm || names::norm(&e.artist) == q_norm {
                             0
-                        } else if title.starts_with(&q_norm) || names::norm(&e.artist) == q_norm {
+                        } else if title.starts_with(&q_norm) {
                             1
                         } else {
                             2

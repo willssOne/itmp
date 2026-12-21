@@ -667,7 +667,7 @@ impl Player {
                         Some(p) => img(p).size(px(112.)).rounded_full().object_fit(ObjectFit::Cover).into_any_element(),
                         None => art_placeholder_icon(112., 56., "mic-artist").into_any_element(),
                     })
-                    .child(div().w_full().truncate().text_center().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(a.name.clone())))
+                    .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(ellipsize(&a.name, 112., 13., cx)))
                     .child(div().text_size(px(11.5)).text_color(text3()).child(if a.fans > 0 { format!("{} fans", super::listens::compact(a.fans)) } else { "Artist".into() })),
             );
         }

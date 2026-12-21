@@ -371,7 +371,7 @@ pub fn search(query: &str) -> Result<SearchPage, String> {
     }
 
     let mut soundcloud = Some(0);
-    if !has_strong_match(q, &songs) {
+    if !has_strong_match(q, &songs) && !half_typed_match(q, &songs) {
         match search_soundcloud(q, 12) {
             Ok(sc) => {
                 soundcloud = (sc.len() >= 12).then_some(12);
@@ -404,6 +404,20 @@ pub fn search(query: &str) -> Result<SearchPage, String> {
         .take(8)
         .collect();
     Ok(SearchPage { songs, cursor: SongCursor { youtube, soundcloud, deezer }, top, artists, albums })
+}
+
+/// Whether a popular song already answers a query whose last word isn't finished ("blinding li"):
+/// no need for the slow SoundCloud search then.
+fn half_typed_match(query: &str, songs: &[SearchResult]) -> bool {
+    let tokens = folded_words(query);
+    let wanted = names::fold_str(query);
+    !tokens.is_empty()
+        && songs.iter().take(3).any(|r| {
+            let (title, artist) = r.song_name();
+            (r.plays >= 1_000 || r.rank >= 200_000)
+                && unrequested_variant_penalty(r, &wanted) == 0
+                && suggest_matches(&tokens, &format!("{title} {artist}"))
+        })
 }
 
 /// Keys of rows already shown, so later pages don't repeat them (by id and by recording).
@@ -702,6 +716,17 @@ mod tests {
             official_audio: true,
             rank,
         }
+    }
+
+    #[test]
+    fn a_popular_song_answers_a_half_typed_query() {
+        let hit = [song("dz:1", "Blinding Lights", "The Weeknd", 200, 990_000)];
+        assert!(half_typed_match("blinding li", &hit));
+        assert!(half_typed_match("weeknd blin", &hit));
+        assert!(!half_typed_match("blinding li demo", &hit));
+        // Obscure songs still get the SoundCloud search.
+        assert!(!half_typed_match("blinding li", &[song("dz:2", "Blinding Lights", "Someone", 200, 900)]));
+        assert!(!half_typed_match("blinding li", &[song("dz:3", "Blinding Lights (Nightcore)", "Someone", 200, 300_000)]));
     }
 
     #[test]
