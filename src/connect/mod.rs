@@ -301,7 +301,7 @@ pub fn send_to_device(id: &str, files: &[String]) {
     };
     let mut changed = false;
     for file in files {
-        if lib.entries.contains_key(file) && !dev.outbox.contains(file) {
+        if media::is_song(&lib, file) && !dev.outbox.contains(file) {
             dev.outbox.push(file.clone());
             changed = true;
         }

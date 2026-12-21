@@ -967,7 +967,8 @@ impl Player {
         self.apply_theme();
         if let Some((f, at)) = self.pending_seek.clone() {
             if self.eng.player.current_file.as_deref() != Some(f.as_str()) {
-                self.pending_seek = None;
+                // A resumed online song is still resolving until the player receives its URL.
+                if self.eng.play_when_ready.is_none() { self.pending_seek = None; }
             } else if self.eng.pb.active && self.eng.pb.dur > 0. {
                 self.pending_seek = None;
                 self.seek_to(at.min(self.eng.pb.dur - 1.));

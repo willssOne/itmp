@@ -66,7 +66,7 @@ pub fn is_song(lib: &Library, name: &str) -> bool {
         && !name.contains(['/', '\\', '\0'])
         && name != "."
         && name != ".."
-        && lib.entries.contains_key(name)
+        && lib.entries.get(name).is_some_and(|e| e.stream.is_none())
 }
 
 /// Validates the `<file>` segment of a URL: percent-decodes it and checks it's a library
@@ -78,7 +78,7 @@ pub fn song_key(lib: &Library, raw: &str) -> Option<String> {
 
 /// Song list and playlists for `/library`. Sorted by artist, album, title.
 pub(super) fn library_json(lib: &Library) -> Value {
-    let mut songs: Vec<(&String, &TrackEntry)> = lib.entries.iter().collect();
+    let mut songs: Vec<(&String, &TrackEntry)> = lib.entries.iter().filter(|(_, e)| e.stream.is_none()).collect();
     songs.sort_by_cached_key(|(file, e)| {
         (
             e.artist.to_lowercase(),
@@ -112,7 +112,7 @@ pub(super) fn library_json(lib: &Library) -> Value {
             let files: Vec<&String> = p
                 .tracks
                 .iter()
-                .filter(|f| lib.entries.contains_key(*f))
+                .filter(|f| is_song(lib, f))
                 .collect();
             json!({ "name": p.name, "files": files })
         })

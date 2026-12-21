@@ -784,12 +784,15 @@ impl Player {
             }};
         }
         let preview = crate::Job {
-            source: format!("local:{file}"),
+            source: e.stream.clone().unwrap_or_else(|| format!("local:{file}")),
+            duration_sec: e.duration_sec,
+            album: e.album.clone(),
             source_id: e.source_id.clone(),
             title: e.title.clone(),
             artist: e.artist.clone(),
             ..Default::default()
         };
+        let download = preview.clone();
         let preview_label = if self.eng.previewing(&preview) { "Stop preview" } else { "Preview first 10 seconds" };
         let mut m = Self::menu_shell()
             .child(
@@ -825,6 +828,11 @@ impl Player {
             .child(item!("m-like", if e.liked { "heart-fill" } else { "heart" }, if e.liked { "Remove from Loved" } else { "Love" }, false, |this, f, cx| {
                 this.toggle_like_file(&f, cx);
             }));
+        if e.stream.is_some() {
+            m = m.child(item!("m-download", "download", "Download for Offline Listening", false, |this, _f, cx| {
+                this.eng.request_track(download.clone());
+            }));
+        }
         m = m.child(Self::menu_sep());
         if !e.artist.trim().is_empty() {
             let artist = e.artist.clone();
@@ -889,7 +897,7 @@ impl Player {
             cx.notify();
         })));
         // Paired phones (Settings → Devices) can each be sent a copy of the song.
-        let phones = self.eng.lib.paired_devices.clone();
+        let phones = if e.stream.is_none() { self.eng.lib.paired_devices.clone() } else { Vec::new() };
         let one_phone = phones.len() == 1;
         for (i, d) in phones.into_iter().enumerate() {
             let label = if one_phone { "Send to iPhone".to_string() } else { format!("Send to {}", d.name) };
@@ -900,7 +908,7 @@ impl Player {
                 cx.notify();
             })));
         }
-        if let Some(next) = self.next_in_context(&file) {
+        if let Some(next) = self.next_in_context(&file).filter(|n| e.stream.is_none() && !n.ends_with(".stream")) {
             let f = file.clone();
             m = m.child(Self::menu_item("m-mix", "wave", "Edit transition to next song", false).on_click(cx.listener(move |this, _, _, cx| {
                 this.open_mix(f.clone(), next.clone(), cx);

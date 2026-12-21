@@ -1682,6 +1682,7 @@ mod tests {
                 lrc_offset_ms: 0,
                 play_count: 3,
                 source_id: None,
+                stream: None,
             },
         );
         lib.entries.insert(
@@ -1700,6 +1701,7 @@ mod tests {
                 lrc_offset_ms: 0,
                 play_count: 2,
                 source_id: None,
+                stream: None,
             },
         );
 

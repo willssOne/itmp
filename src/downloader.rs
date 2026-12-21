@@ -1110,7 +1110,7 @@ pub fn fetch_spotify_metadata(input: &str) -> Result<SpotifyImportBundle, String
     })
 }
 
-fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
+pub(crate) fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
     let fname = format!("{stem}.jpg");
     let dest = dir.join(&fname);
     if dest.is_file() {
