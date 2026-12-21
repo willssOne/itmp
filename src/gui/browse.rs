@@ -654,6 +654,7 @@ impl Player {
             .when(show_album, |d| {
                 d.child(div().w(gpui::relative(0.28)).flex_none().pr(px(10.)).child(self.album_link(format!("{id}-al{ix}"), &e.artist, &e.album, 12.5, text2(), cx)))
             })
+            .when(e.stream.is_some(), |d| d.child(div().text_size(px(11.)).text_color(text3()).child("Online")))
             .child(listen_cell(stat))
             .child(
                 div()
@@ -1196,7 +1197,7 @@ impl Player {
         }).detach();
     }
 
-    /// A popular song that isn't in the library: click downloads and plays it.
+    /// A popular song that isn't in the library: click streams it.
     fn online_top_row(&self, ix: usize, tr: &crate::downloader::SpotifyTrackSpec, cx: &mut Context<Self>) -> AnyElement {
         let spec = crate::Job::from_spec(tr, None);
         let queued = self.eng.jobs.iter().any(|j| j.same_recording(&spec))
@@ -1236,7 +1237,7 @@ impl Player {
             .child(if queued {
                 div().w(px(60.)).text_size(px(11.)).text_color(text3()).child("Getting…").into_any_element()
             } else {
-                div().w(px(60.)).flex().justify_center().child(icon("download").size(px(14.)).text_color(text3())).into_any_element()
+                div().w(px(60.)).flex().justify_center().child(icon("play").size(px(14.)).text_color(text3())).into_any_element()
             })
             .child(div().w(px(44.)).text_size(px(12.)).text_color(text2()).child(fmt_time(tr.duration_sec as f64)))
             .into_any_element()
@@ -1349,7 +1350,7 @@ impl Player {
             .child(Self::tint_wash(tint, 440.))
             .child(fade_up_delayed(hero, ("lar-hero", epoch), 420, 0, 18.));
         // The artist's popular songs (online top list): ones already saved play from the
-        // library, the rest download and play on click. Offline falls back to your most played.
+        // library, the rest stream on click. Offline falls back to your most played.
         let online = self.top_online.get(&name).cloned().flatten();
         if let Some(online) = online.filter(|t| !t.is_empty()) {
             page = page.child(Self::section("Top Songs"));

@@ -2958,7 +2958,7 @@ fn settings_view(f: &mut Frame, app: &mut App, area: Rect) {
         // Storage
         f.render_widget(panel_fx(app, "Storage", false), rows[0]);
         let body = inner(rows[0]);
-        let used = total_cache_bytes(&app.lib);
+        let used = crate::cache::playback_cache_bytes(&app.lib) + crate::stream::usage();
         let ratio = (used as f64 / app.max_bytes.max(1) as f64).clamp(0.0, 1.0);
         let bar_w = body.width.saturating_sub(2) as usize;
         let filled = (bar_w as f64 * ratio).round() as usize;

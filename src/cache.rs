@@ -36,6 +36,9 @@ pub struct TrackEntry {
     /// YouTube video id the audio came from, for exact "already downloaded" checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
+    /// Stable provider page for an online song. Never store signed media URLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,7 +307,7 @@ fn read_and_sync(dir: &Path) -> (Library, bool) {
     for pl in &lib.playlists {
         for file in &pl.tracks {
             if let Some(e) = lib.entries.get_mut(file) {
-                if !e.downloaded && !e.album.is_empty() && e.album == pl.name {
+                if e.stream.is_none() && !e.downloaded && !e.album.is_empty() && e.album == pl.name {
                     e.downloaded = true;
                     dirty = true;
                 }
@@ -377,12 +380,16 @@ fn read_and_sync(dir: &Path) -> (Library, bool) {
                     lrc_offset_ms: 0,
                     play_count: 0,
                     source_id: None,
+                    stream: None,
                 }
             }
         };
         seen.insert(fname, entry);
     }
 
+    // Online songs have metadata and optional sidecars, but no local audio file.
+    lib.entries.retain(|_, e| e.stream.is_some());
+    seen.extend(lib.entries.drain());
     if seen.len() != prev_count || !lib.entries.is_empty() {
         dirty = true;
     }
@@ -471,19 +478,18 @@ pub fn playback_cache_bytes(lib: &Library) -> u64 {
 
 pub fn prune_lru(dir: &Path, lib: &mut Library, max_bytes: u64) -> (usize, u64) {
     let mut total = playback_cache_bytes(lib);
+    let (mut removed, mut freed, _) = crate::stream::prune(dir, max_bytes.saturating_sub(total));
     if total <= max_bytes {
-        return (0, 0);
+        return (removed, freed);
     }
     let mut candidates: Vec<(u64, String, u64)> = lib
         .entries
         .values()
-        .filter(|e| !e.liked && !e.downloaded)
+        .filter(|e| e.stream.is_none() && !e.liked && !e.downloaded)
         .map(|e| (e.last_used, e.filename.clone(), e.size_bytes))
         .collect();
     candidates.sort_by_key(|c| c.0);
 
-    let mut removed = 0usize;
-    let mut freed = 0u64;
     for (_, fname, sz) in candidates {
         if total <= max_bytes {
             break;
@@ -537,7 +543,7 @@ pub fn find_cached_track(
 ) -> Option<String> {
     if let Some(id) = source_id {
         return lib.entries.values()
-            .filter(|e| !id.is_empty() && e.source_id.as_deref() == Some(id))
+            .filter(|e| e.stream.is_none() && !id.is_empty() && e.source_id.as_deref() == Some(id))
             .map(|e| e.filename.clone()).min();
     }
     let want = crate::names::title_key(title, artist);
@@ -546,7 +552,7 @@ pub fn find_cached_track(
     }
     lib.entries
         .values()
-        .filter(|e| crate::names::title_key(&e.title, &e.artist) == want)
+        .filter(|e| e.stream.is_none() && crate::names::title_key(&e.title, &e.artist) == want)
         .filter(|e| crate::names::same_lead(&e.artist, artist))
         .filter(|e| duration_matches(duration_sec, e.duration_sec))
         .map(|e| {

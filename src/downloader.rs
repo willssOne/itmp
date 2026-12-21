@@ -1110,7 +1110,7 @@ pub fn fetch_spotify_metadata(input: &str) -> Result<SpotifyImportBundle, String
     })
 }
 
-fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
+pub(crate) fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
     let fname = format!("{stem}.jpg");
     let dest = dir.join(&fname);
     if dest.is_file() {
@@ -1408,7 +1408,7 @@ fn score_song_match(hit: &SearchResult, title: &str, artist: &str, dur: u64) -> 
 /// Picks the highest-quality official audio source matching `(title, artist, dur)`.
 /// Searches YouTube Music Songs-only (official Art Tracks, never YouTube videos) first,
 /// then falls back to SoundCloud audio if the track isn't on official streaming catalogs.
-fn pick_best_audio_source(title: &str, artist: &str, dur: u64) -> Result<String, String> {
+pub(crate) fn pick_best_audio_source(title: &str, artist: &str, dur: u64) -> Result<String, String> {
     let mut best: Option<(i64, String)> = None;
     let first_artist = artist.split(',').next().unwrap_or(artist).trim();
     let clean_t = names::clean_title(title, artist);

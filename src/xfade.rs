@@ -163,7 +163,7 @@ impl App {
             return;
         }
         let Some((cur, next)) = pair else { return };
-        if next == cur || !self.player.can_crossfade(&self.playback_path(&next)) {
+        if next == cur || next.ends_with(".stream") || self.play_when_ready.is_some() || !self.player.can_crossfade(&self.playback_path(&next)) {
             self.xf.plan = None;
             return;
         }

@@ -415,11 +415,13 @@ impl Player {
         // Both paths are safe to run twice: the session is taken on the first flush.
         subs.push(cx.on_app_quit(|this, _| {
             this.eng.flush_listening_session(true);
+            this.eng.stop_preview(false);
             this.eng.player.stop();
             async {}
         }));
         cx.on_release(|this, _| {
             this.eng.flush_listening_session(true);
+            this.eng.stop_preview(false);
             this.eng.player.stop();
         })
         .detach();
@@ -965,7 +967,8 @@ impl Player {
         self.apply_theme();
         if let Some((f, at)) = self.pending_seek.clone() {
             if self.eng.player.current_file.as_deref() != Some(f.as_str()) {
-                self.pending_seek = None;
+                // A resumed online song is still resolving until the player receives its URL.
+                if self.eng.play_when_ready.is_none() { self.pending_seek = None; }
             } else if self.eng.pb.active && self.eng.pb.dur > 0. {
                 self.pending_seek = None;
                 self.seek_to(at.min(self.eng.pb.dur - 1.));
@@ -1080,6 +1083,7 @@ impl Player {
         e.queue.front().hash(&mut h);
         e.lib.entries.len().hash(&mut h);
         e.busy.hash(&mut h);
+        e.preview.as_ref().map(|p| p.token).hash(&mut h);
         e.active_job.as_ref().map(|j| j.id).hash(&mut h);
         crate::jobs::sig().hash(&mut h);
         e.jobs.len().hash(&mut h);

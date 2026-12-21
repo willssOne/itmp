@@ -458,6 +458,8 @@ impl MpvPlayer {
             "--audio-display=no",
             "--idle=yes",
             "--cache=no",
+            "--stream-buffer-size=64KiB",
+            "--demuxer-readahead-secs=0",
             "--demuxer-max-bytes=2MiB",
             "--demuxer-max-back-bytes=512KiB",
             #[cfg(target_os = "linux")]
@@ -465,7 +467,7 @@ impl MpvPlayer {
             "--audio-channels=auto-safe",
             &format!("--volume={}", self.volume),
             &format!("--input-ipc-server={}", self.sock_path.display()),
-            // Only local files are played and nothing is shown or typed into mpv: skip its
+            // Local files and our loopback audio endpoint are played and nothing is shown or typed into mpv: skip its
             // scripts (each built-in one is a Lua thread), key bindings and the yt-dlp hook.
             "--load-scripts=no",
             "--osc=no",
@@ -620,16 +622,17 @@ impl MpvPlayer {
 
     pub fn play_file(&mut self, full_path: &Path, filename: &str) -> Result<(), String> {
         self.hold_censor = false;
-        let is_ac3 = full_path
+        let online = filename.ends_with(".stream");
+        let is_ac3 = !online && (full_path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("ac3"))
-            || crate::surround::flac_positions(full_path).is_some();
+            || crate::surround::flac_positions(full_path).is_some());
         self.playing_surround = is_ac3;
         self.current_path = Some(full_path.to_path_buf());
 
         #[cfg(target_os = "linux")]
-        if crate::native_audio::NativeAudio::is_available()
+        if !online && crate::native_audio::NativeAudio::is_available()
             && crate::native_audio::supports_path(full_path)
             && std::env::var_os("PEAR_FORCE_MPV").is_none()
         {

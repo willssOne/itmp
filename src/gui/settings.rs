@@ -42,7 +42,7 @@ impl Player {
     }
 
     fn settings_general(&mut self, cx: &mut Context<Self>) -> Div {
-        let used = crate::cache::playback_cache_bytes(&self.eng.lib);
+        let used = crate::cache::playback_cache_bytes(&self.eng.lib) + crate::stream::usage();
         let max = self.eng.max_bytes.max(1);
         let ratio = (used as f64 / max as f64).clamp(0., 1.) as f32;
         let liked = self.eng.lib.entries.values().filter(|e| e.liked).count();
@@ -76,10 +76,10 @@ impl Player {
                             .bg(hsla(0., 0., 1., 0.08))
                             .child(div().h_full().w(gpui::relative(ratio.max(0.01))).rounded_full().bg(if ratio > 0.92 { danger() } else { accent_h() })),
                     )
-                    .child(div().text_size(px(11.)).text_color(text3()).child(SharedString::from("Downloads and loved songs are stored separately from this limit."))),
+                    .child(div().text_size(px(11.)).text_color(text3()).child(SharedString::from("Streamed audio shares this limit. Download songs to keep them offline."))),
             )
             .child(
-                group_row("Cache limit", Some("Oldest songs are pruned past this size".into()))
+                group_row("Cache limit", Some("Least recently used audio is removed first".into()))
                     .child(icon_button("cache-dec", "minus", 12., text()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::CacheDec, cx))))
                     .child(div().w(px(76.)).text_center().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(crate::cache::fmt_mb(self.eng.max_bytes)))
                     .child(icon_button("cache-inc", "plus", 12., text()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::CacheInc, cx)))),

@@ -13,6 +13,8 @@ mod eq;
 mod connect;
 mod genius;
 mod proc;
+mod preview;
+mod stream;
 mod jobs;
 mod gui;
 mod lyrics;
@@ -267,6 +269,9 @@ enum InputMode {
 }
 
 enum WorkerMsg {
+    StreamReady(u64, String, bool, bool, Result<stream::Stream, String>),
+    StreamCover(String, String),
+    PreviewSource(u64, Result<String, String>),
     Progress(String),
     SearchDone(u64, String, Result<downloader::SongPage, String>),
     MoreSongs(u64, Result<downloader::SongPage, String>),
@@ -588,6 +593,8 @@ struct App {
 
     jobs: VecDeque<Job>,
     active_job: Option<Job>,
+    preview: Option<preview::Preview>,
+    stream: Option<stream::Stream>,
     import_groups: Vec<ImportGroup>,
     next_job_id: u64,
     /// The download that should start playing when it lands (the latest click wins).
@@ -795,6 +802,7 @@ impl App {
                 let _ = tx.send(WorkerMsg::ScrobbleDone(res));
             });
         }
+        stream::prune(&dir, u64::MAX);
         let mut app = Self {
             dir,
             max_bytes: max_mb * 1_048_576,
@@ -816,6 +824,8 @@ impl App {
             cover_accent_file: None,
             jobs: VecDeque::new(),
             active_job: None,
+            preview: None,
+            stream: None,
             import_groups: Vec::new(),
             next_job_id: 0,
             play_when_ready: None,
@@ -948,6 +958,7 @@ impl App {
         self.saved.clear();
         self.saved_ids.clear();
         for e in self.lib.entries.values() {
+            if e.stream.is_some() { continue; }
             self.saved
                 .entry(names::title_key(&e.title, &e.artist))
                 .or_default()
@@ -986,9 +997,10 @@ impl App {
         out
     }
 
-    /// Plays a song if we have it, otherwise queues its download.
+    /// Play or queue online songs without scheduling an offline download.
     fn request_track(&mut self, mut job: Job) {
-        job.keep |= !job.play;
+        if job.play || self.previewing(&job) { self.stop_preview(true); }
+        job.keep |= !job.play && job.enqueue.is_none();
         if let Some(file) = self.find_saved(&job) {
             if job.playlist.is_some() || job.liked || job.keep {
                 self.edit(|lib| {
@@ -1011,6 +1023,10 @@ impl App {
             } else {
                 self.set_notice(format!("'{}' is already downloaded", job.title));
             }
+            return;
+        }
+        if !job.keep && (job.play || job.enqueue.is_some()) {
+            self.request_stream(job);
             return;
         }
         self.next_job_id += 1;
@@ -1999,13 +2015,33 @@ impl App {
     }
 
     fn play_filename_internal(&mut self, fname: &str, record_history: bool, rebuild_up: bool) {
+        self.stop_preview(false);
+        self.play_when_ready = None;
+        if let Some(entry) = self.lib.entries.get(fname).filter(|e| e.stream.is_some()).cloned() {
+            self.next_job_id += 1;
+            let token = self.next_job_id;
+            self.play_when_ready = Some(token);
+            self.set_notice(format!("Buffering · {}", entry.title));
+            let (tx, dir) = (self.tx.clone(), self.dir.clone());
+            let limit = self.max_bytes.saturating_sub(cache::playback_cache_bytes(&self.lib));
+            thread::spawn(move || {
+                let result = stream::Stream::open(&entry, dir, limit);
+                let _ = tx.send(WorkerMsg::StreamReady(token, entry.filename, record_history, rebuild_up, result));
+            });
+            return;
+        }
+        self.start_playback(fname, record_history, rebuild_up, None);
+    }
+
+    fn start_playback(&mut self, fname: &str, record_history: bool, rebuild_up: bool, stream: Option<stream::Stream>) {
+        let online = stream.is_some();
         let fade = self.xf.pending.take();
         // A previewed transition has played its pass once its incoming song starts.
         if self.preview_override.as_ref().is_some_and(|p| p.to == fname) {
             self.preview_override = None;
         }
         let full = self.dir.join(fname);
-        if !full.is_file() {
+        if !online && !full.is_file() {
             self.set_notice(format!("File missing: {fname}"));
             return;
         }
@@ -2025,9 +2061,9 @@ impl App {
         // Lyrics first, so the filter is in place before the first sample plays.
         self.refresh_lyrics_for(fname);
         self.refresh_cover_accent(Some(fname));
-        let play_path = self.playback_path(fname);
+        let play_path = stream.as_ref().map(|s| s.url.clone()).unwrap_or_else(|| self.playback_path(fname));
         let surround_layout = surround::target_layout();
-        let encoding_51 = if self.lib.surround_51
+        let encoding_51 = if !online && self.lib.surround_51
             && surround::output_is_surround()
             && surround::available()
             && surround::needs_encode(&self.dir, fname, &surround_layout)
@@ -2043,12 +2079,13 @@ impl App {
         };
         match started {
             Ok(()) => {
+                self.stream = stream;
                 // Only run offline ffmpeg spectrum extraction when we don't have a live native FFT
                 // tap or when TUI needs the full-track waveform skyline/BPM.
                 if self.viz.spectrum_file.as_deref() != Some(fname) {
                     self.viz.spectrum = None;
                     self.viz.spectrum_file = Some(fname.to_string());
-                    if !self.player.has_live_spectrum() || !self.gui_mode {
+                    if !online && (!self.player.has_live_spectrum() || !self.gui_mode) {
                         let spec_path = full.clone();
                         let spec_name = fname.to_string();
                         let tx = self.tx.clone();
@@ -2107,6 +2144,7 @@ impl App {
     }
 
     fn toggle_play_or_start(&mut self) {
+        if self.preview.is_some() { self.stop_preview(true); return; }
         if self.pb.active {
             self.player.toggle_pause();
         } else if let Some(cur) = self.player.current_file.clone() {
@@ -2369,6 +2407,7 @@ impl App {
             .unwrap_or_else(|| fname.to_string());
         if self.player.current_file.as_deref() == Some(fname) {
             self.player.stop();
+            self.stream = None;
             self.was_playing_file = false;
         }
         remove_track_files(&self.dir, fname);
@@ -2782,6 +2821,7 @@ impl App {
             }
             return;
         }
+        if fname.ends_with(".stream") { return; }
         let already_aligned = self.lrc_lines.iter().any(|l| l.aligned);
         if !already_aligned && sync::available() {
             self.aligner.request(fname);
@@ -2828,6 +2868,9 @@ impl App {
         let next_mb = (cur_mb + delta_mb).clamp(100, 10_000) as u64;
         self.max_bytes = next_mb * 1_048_576;
         self.edit(|lib| lib.max_cache_mb = Some(next_mb));
+        let limit = self.max_bytes.saturating_sub(cache::playback_cache_bytes(&self.lib));
+        if let Some(stream) = &self.stream { stream.set_limit(limit); }
+        stream::prune(&self.dir, limit);
         self.status = format!("Cache limit set to {} MB (saved)", next_mb);
     }
 
@@ -2955,6 +2998,7 @@ impl App {
     fn prepare_next(&mut self) {
         let next = self.queue.front().or_else(|| self.upcoming.front());
         if let Some(file) = next {
+            if file.ends_with(".stream") { return; }
             if sync::available() && sync::needs_alignment(&self.dir, file) {
                 self.aligner.request_later(file);
             }
@@ -3482,6 +3526,8 @@ impl App {
 
     /// `ended` is true when the song finished by itself.
     fn play_next(&mut self, ended: bool) {
+        self.play_when_ready = None;
+        self.stop_preview(true);
         if let Some(q) = self.queue.pop_front() {
             self.play_filename_internal(&q, true, false);
             if matches!(self.view, View::Queue) {
@@ -3513,6 +3559,7 @@ impl App {
     }
 
     fn play_prev(&mut self) {
+        self.stop_preview(true);
         if self.pb.pos > 4.0 {
             self.player.seek_rel(-self.pb.pos);
             self.smooth_pos = 0.0;
@@ -3640,6 +3687,7 @@ impl App {
                 self.player.set_volume(v);
             }
             qol::SleepAction::PauseAndRestore(restore) => {
+                self.stop_preview(false);
                 self.player.set_pause(true);
                 if let Some(v) = restore {
                     self.player.set_volume(v);
@@ -3660,6 +3708,7 @@ impl App {
         }
         self.last_pb_poll = now;
         self.pb = self.player.poll_state();
+        if let Some(stream) = &self.stream { stream.set_paused(self.pb.paused); }
         // Phase-locked clock: the frame clock runs freely between polls and is steered gently
         // toward mpv's position, so lyrics move smoothly instead of snapping back and forth on
         // every ~45 ms of IPC jitter. Real jumps (seek, track change, stalls) still snap.
@@ -3692,9 +3741,11 @@ impl App {
             self.seen_active = true;
         }
         // mpv can still report "idle" right after a load; don't skip the song for that.
-        let settled = self.seen_active || self.loaded_at.elapsed() > Duration::from_secs(3);
+        let timeout = if self.stream.is_some() { 25 } else { 3 };
+        let settled = self.seen_active || self.loaded_at.elapsed() > Duration::from_secs(timeout);
         if self.was_playing_file && self.pb.idle && settled {
             self.was_playing_file = false;
+            self.stream = None;
             self.flush_listening_session(true);
             if self.sleep_timer.mode == qol::SleepMode::EndOfTrack {
                 let restore = self.sleep_timer.cancel();
@@ -3702,7 +3753,7 @@ impl App {
                     self.player.set_volume(v);
                 }
                 self.set_notice("Sleep timer: stopped at end of track");
-            } else {
+            } else if self.play_when_ready.is_none() {
                 self.play_next(true);
             }
         } else {
@@ -3712,10 +3763,30 @@ impl App {
 
     /// Applies finished background work; true if anything arrived.
     fn poll_worker(&mut self) -> bool {
-        let mut any = false;
+        let mut any = self.poll_preview();
         while let Ok(msg) = self.rx.try_recv() {
             any = true;
             match msg {
+                WorkerMsg::StreamReady(token, file, history, rebuild, result) => {
+                    if self.play_when_ready != Some(token) { continue; }
+                    self.play_when_ready = None;
+                    match result {
+                        Ok(stream) if self.lib.entries.contains_key(&file) =>
+                            self.start_playback(&file, history, rebuild, Some(stream)),
+                        Ok(_) => {}
+                        Err(e) => self.set_notice(format!("Streaming failed: {e}")),
+                    }
+                }
+                WorkerMsg::StreamCover(file, cover) => {
+                    if !self.lib.entries.contains_key(&file) { continue; }
+                    self.edit(|lib| {
+                        if let Some(e) = lib.entries.get_mut(&file) { e.cover = Some(cover); }
+                    });
+                    if self.player.current_file.as_ref() == Some(&file) {
+                        self.refresh_cover_accent(Some(&file));
+                    }
+                }
+                WorkerMsg::PreviewSource(token, source) => self.start_sample(token, source.map(Into::into)),
                 WorkerMsg::Progress(p) => self.set_notice(p),
                 WorkerMsg::Remote(cmd) => self.remote_control(cmd),
                 WorkerMsg::ThumbReady(key, path) => {
@@ -3826,6 +3897,7 @@ impl App {
                                     }
                                 });
                             }
+                            self.stream_downloaded(&active, &fname);
                             self.reload_library();
                             self.set_notice(info);
                             if let Some(next) = active.enqueue { self.enqueue(&fname, next); }
@@ -5028,12 +5100,12 @@ impl App {
                 let (n, freed) = self.edit(|lib| prune_lru(&dir, lib, max));
                 self.rebuild_track_list();
                 self.set_notice(if n > 0 {
-                    format!("Pruned {n} tracks (freed {})", fmt_mb(freed))
+                    format!("Pruned {n} cache files (freed {})", fmt_mb(freed))
                 } else {
                     format!(
                         "Cache under {} ({})",
                         fmt_mb(self.max_bytes),
-                        fmt_mb(total_cache_bytes(&self.lib))
+                        fmt_mb(cache::playback_cache_bytes(&self.lib) + stream::usage())
                     )
                 });
             }
@@ -7468,9 +7540,9 @@ fn main() {
             let mut lib = load_and_sync_library(&dir);
             let (n, freed) = prune_lru(&dir, &mut lib, max_bytes);
             println!(
-                "Pruned {n} tracks, freed {} (now {})",
+                "Pruned {n} cache files, freed {} (now {})",
                 fmt_mb(freed),
-                fmt_mb(total_cache_bytes(&lib))
+                fmt_mb(cache::playback_cache_bytes(&lib) + stream::usage())
             );
         }
         _ => {

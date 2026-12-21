@@ -28,6 +28,8 @@ base64 = "0.22"
 getrandom = "0.2"
 hmac = "0.12"
 sha2 = "0.10"
+socket2 = "0.6"
+url = "2"
 
 [profile.release]
 # Keep hot app code (DSP, FFT, UI layout) at -O3 while optimizing heavy dependencies for size

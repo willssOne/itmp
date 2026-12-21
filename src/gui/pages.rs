@@ -351,7 +351,7 @@ impl Player {
             .child(div().text_size(px(13.)).text_color(text2()).child(if busy {
                 "Searching…".to_string()
             } else if tab == SearchTab::Songs {
-                "Click to play · songs download automatically".to_string()
+                "Click to play · Right-click to preview 10 seconds".to_string()
             } else {
                 "Open a release to see its songs".to_string()
             }))
