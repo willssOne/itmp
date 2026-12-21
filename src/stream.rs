@@ -134,7 +134,10 @@ impl Playlist {
 #[derive(Clone)]
 struct Media {
     playlist: Option<Playlist>,
-    url: String,
+    /// Shared by every clone, so a renewed URL reaches all of them (see `renew`).
+    url: Arc<Mutex<String>>,
+    origin: Option<Arc<Origin>>,
+    renewals: Arc<AtomicU64>,
     headers: Vec<String>,
     length: u64,
     prefix: String,
@@ -142,7 +145,31 @@ struct Media {
     limit: Arc<AtomicU64>,
     paused: Arc<AtomicBool>,
     bytes_per_sec: u64,
+    /// Pause before each attempt at a range (see `fetch`).
+    retry_ms: &'static [u64],
     format: String,
+}
+
+/// What a URL was resolved from, to ask for another one.
+struct Origin {
+    entry: cache::TrackEntry,
+    source: String,
+    client: Option<&'static str>,
+}
+
+/// Fresh URLs one song may ask for while it plays.
+const MAX_RENEWALS: u64 = 3;
+
+/// yt-dlp arguments that make YouTube hand out a direct audio URL in half the usual time: the
+/// iOS producer client needs neither the web page nor the player script, and its URLs serve
+/// every byte range at once. Videos it rejects go through yt-dlp's default clients.
+const FAST_CLIENT: &str = "youtube:player_client=ios_producer;player_skip=webpage,configs,js,initial_data";
+
+fn is_youtube(source: &str) -> bool {
+    source.starts_with("ytsearch")
+        || url::Url::parse(source).ok().and_then(|u| u.host_str().map(str::to_owned)).is_some_and(|h| {
+            h == "youtu.be" || h == "youtube.com" || h.ends_with(".youtube.com")
+        })
 }
 
 /// Recently fetched blocks, shared by every stream: a replayed or warmed song starts from memory.
@@ -204,21 +231,63 @@ fn resolve_key(entry: &cache::TrackEntry) -> String {
     }
 }
 
-/// How long a resolved URL stays usable: until a little before its `expire=` time (YouTube),
-/// otherwise half an hour.
-fn url_lifetime(url: &str) -> Duration {
-    let now = std::time::SystemTime::now()
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// Splits curl's stdout into `(body, Some((http_code, header_json)))`, handling curl's
+/// multi-line `--write-out "\n%{http_code} %{header_json}"` trailer.
+fn split_writeout(data: &[u8]) -> (&[u8], Option<(u16, &[u8])>) {
+    for i in (0..data.len()).rev() {
+        if data[i] != b'\n' || i + 5 >= data.len() {
+            continue;
+        }
+        let digits = &data[i + 1..i + 4];
+        if !digits.iter().all(u8::is_ascii_digit) || data[i + 4] != b' ' || data[i + 5] != b'{' {
+            continue;
+        }
+        let code = std::str::from_utf8(digits).ok().and_then(|s| s.parse::<u16>().ok());
+        if let Some(code) = code {
+            return (&data[..i], Some((code, &data[i + 5..])));
+        }
+    }
+    (data, None)
+}
+
+fn url_expire(url: &str) -> Option<u64> {
     url.split(['?', '&', '/'])
         .find_map(|part| part.strip_prefix("expire="))
         .and_then(|v| v.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u64>().ok())
-        .map(|expire| Duration::from_secs(expire.saturating_sub(now + 300).clamp(60, 4 * 3600)))
-        .unwrap_or(Duration::from_secs(1800))
+}
+
+/// How long a resolved URL stays usable: until a little before its `expire=` time (YouTube),
+/// otherwise half an hour. An already-expired URL is never cached.
+fn url_lifetime(url: &str) -> Duration {
+    match url_expire(url) {
+        Some(expire) => {
+            let now = now_unix();
+            if expire <= now + 120 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs((expire - now - 120).min(4 * 3600))
+            }
+        }
+        None => Duration::from_secs(1800),
+    }
 }
 
 impl Media {
+    /// Drops the cached resolution for `entry`, so the next resolve asks the provider for a
+    /// fresh URL (used after a cached URL stops working).
+    fn forget(entry: &cache::TrackEntry) {
+        if let Ok(mut r) = resolved().lock() {
+            r.remove(&resolve_key(entry));
+        }
+    }
+
     /// The song's media, from the shared cache when it was resolved recently. The second value
     /// is how long yt-dlp took, or `None` when the cache had it.
     fn resolve(entry: &cache::TrackEntry, dir: PathBuf, limit: u64) -> Result<(Self, Option<Duration>), String> {
@@ -230,6 +299,7 @@ impl Media {
             m.dir = dir.clone();
             m.limit = Arc::new(AtomicU64::new(limit));
             m.paused = Arc::new(AtomicBool::new(false));
+            m.renewals = Arc::default();
             m
         };
         if let Some((until, m)) = resolved().lock().ok().and_then(|r| r.get(&key).cloned()) {
@@ -247,7 +317,10 @@ impl Media {
         if let Ok(mut r) = resolved().lock() {
             let now = Instant::now();
             r.retain(|_, (until, _)| *until > now);
-            r.insert(key, (now + url_lifetime(&media.url), media.clone()));
+            let lifetime = url_lifetime(&media.current_url());
+            if !lifetime.is_zero() {
+                r.insert(key, (now + lifetime, media.clone()));
+            }
         }
         Ok((media, Some(took)))
     }
@@ -271,20 +344,41 @@ impl Media {
             |url| Self::resolve_url(entry, dir.clone(), limit, url))
     }
 
+    /// Resolves `source` and fetches its first block. The provider can hand out a URL that then
+    /// refuses to serve, so a source only counts once audio arrived. Otherwise the next client
+    /// (and then the next recording, see `try_audio`) gets its turn.
     fn resolve_url(entry: &cache::TrackEntry, dir: PathBuf, limit: u64, source: &str) -> Result<Self, String> {
-        let output = proc::cmd("yt-dlp")
+        let clients: &[Option<&'static str>] = if is_youtube(source) { &[Some(FAST_CLIENT), None] } else { &[None] };
+        let mut failure = String::new();
+        for client in clients {
+            match Self::resolve_with(entry, dir.clone(), limit, source, *client).and_then(|m| m.block(0).map(|_| m)) {
+                Ok(media) => return Ok(media),
+                Err(e) => failure = e,
+            }
+        }
+        Err(failure)
+    }
+
+    fn resolve_with(entry: &cache::TrackEntry, dir: PathBuf, limit: u64, source: &str, client: Option<&'static str>) -> Result<Self, String> {
+        let mut cmd = proc::cmd("yt-dlp");
+        cmd.args([
+            "--ignore-config",
+            "--no-playlist",
+            "--socket-timeout",
+            "10",
+            "--retries",
+            "1",
+        ]);
+        if let Some(args) = client {
+            cmd.args(["--extractor-args", args]);
+        }
+        let output = cmd
             .args([
-                "--ignore-config",
-                "--no-playlist",
-                "--socket-timeout",
-                "10",
-                "--retries",
-                "1",
                 "-f",
                 "bestaudio[protocol=https]/bestaudio[protocol=http]/bestaudio[protocol^=m3u8]/best[protocol=https]",
                 "-J",
                 "--",
-                &source,
+                source,
             ])
             .output()
             .map_err(|e| format!("Cannot run yt-dlp: {e}"))?;
@@ -317,7 +411,9 @@ impl Media {
             .collect();
         let mut media = Self {
             playlist: None,
-            url: info["url"].as_str().ok_or("No audio URL")?.into(),
+            url: Arc::new(Mutex::new(info["url"].as_str().ok_or("No audio URL")?.into())),
+            origin: Some(Arc::new(Origin { entry: entry.clone(), source: source.into(), client })),
+            renewals: Arc::default(),
             headers,
             length: info["filesize"].as_u64().unwrap_or_default(),
             bytes_per_sec: 0,
@@ -325,6 +421,7 @@ impl Media {
             dir,
             limit: Arc::new(AtomicU64::new(limit)),
             paused: Arc::new(AtomicBool::new(false)),
+            retry_ms: if client.is_some() { &[0, 300] } else { &[0, 500, 1200, 2600] },
             format: format!(
                 "{} {} {}",
                 info["format_id"].as_str().unwrap_or("?"),
@@ -336,7 +433,10 @@ impl Media {
             .as_str()
             .is_some_and(|p| p.starts_with("m3u8"))
         {
-            let playlist = Playlist::parse(&media.url, &media.object(&media.url)?)?;
+            let playlist = {
+                let url = media.current_url();
+                Playlist::parse(&url, &media.object(&url)?)?
+            };
             media.prefix = key(&format!(
                 "hls:{}:{id}:{}:{}",
                 info["extractor_key"], info["format_id"], playlist.manifest
@@ -371,8 +471,6 @@ impl Media {
             "=https,http",
             "--max-time",
             "20",
-            "--retry",
-            "1",
             "--max-filesize",
             &size.to_string(),
         ]);
@@ -380,6 +478,44 @@ impl Media {
             cmd.arg("-H").arg(h);
         }
         cmd
+    }
+
+    fn current_url(&self) -> String {
+        self.url.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replaces a URL that stopped serving. YouTube sometimes cuts one off after the first
+    /// megabyte, and URLs die when the network address changes. The new one must be for the
+    /// very same file, so playback carries on at the same byte.
+    fn renew(&self, dead: &str) -> Result<(), String> {
+        let refused = || "Source did not serve the requested audio range".to_string();
+        let origin = self.origin.as_ref().filter(|_| self.playlist.is_none()).ok_or_else(refused)?;
+        // Held while resolving: the other workers wait for the new URL instead of asking too.
+        let mut url = self.url.lock().unwrap_or_else(|e| e.into_inner());
+        if *url != dead {
+            return Ok(());
+        }
+        if self.renewals.fetch_add(1, Ordering::Relaxed) >= MAX_RENEWALS {
+            return Err(refused());
+        }
+        let fresh = Self::resolve_with(&origin.entry, self.dir.clone(), 0, &origin.source, origin.client)?;
+        if fresh.prefix != self.prefix {
+            return Err(refused());
+        }
+        *url = fresh.current_url();
+        devstats::event(format!("renewed the URL of '{}'", origin.entry.title));
+        Ok(())
+    }
+
+    /// `block`, with a fresh URL if the current one gave up.
+    fn block_renewing(&self, start: u64) -> Result<Arc<Vec<u8>>, String> {
+        loop {
+            let url = self.current_url();
+            match self.block(start) {
+                Ok(data) => return Ok(data),
+                Err(_) => self.renew(&url)?,
+            }
+        }
     }
 
     fn object(&self, url: &str) -> Result<Vec<u8>, String> {
@@ -394,8 +530,10 @@ impl Media {
         Ok(output.stdout)
     }
 
-    fn fetch(&self, start: u64, end: u64) -> Result<(u64, Vec<u8>), String> {
-        let size = end - start + 1;
+    /// One range request. The bool says whether retrying the same URL can help (transient
+    /// throttling/network errors) rather than the URL having expired or ignoring ranges.
+    fn fetch_once(&self, start: u64, end: u64, size: u64) -> Result<(u64, Vec<u8>), (String, bool)> {
+        let url = self.current_url();
         let mut cmd = self.request(size);
         cmd.args([
             "--range",
@@ -404,32 +542,45 @@ impl Media {
             "\n%{http_code} %{header_json}",
         ]);
         let out = cmd
-            .args(["--", &self.url])
+            .args(["--", &url])
             .output()
-            .map_err(|e| e.to_string())?;
-        let mut data = out.stdout;
-        if std::env::var_os("PEAR_DEBUG").is_some() && !out.status.success() {
-            eprintln!("[pear] fetch {start}-{end} status {:?} stdout {} stderr {}", out.status, data.len(), String::from_utf8_lossy(&out.stderr));
+            .map_err(|e| (e.to_string(), true))?;
+        // curl writes `\n<code> <header_json>` after the body; header_json is multi-line, so
+        // find the status marker rather than assuming the last newline starts it.
+        let (body, status) = split_writeout(&out.stdout);
+        let code = status.map_or(0, |(code, _)| code);
+        if out.status.success() && code == 206 && body.len() == size as usize {
+            let raw_headers = status.map_or(&[][..], |(_, headers)| headers);
+            let headers: serde_json::Value =
+                serde_json::from_slice(raw_headers).map_err(|e| (e.to_string(), false))?;
+            let total = headers["content-range"][0]
+                .as_str()
+                .and_then(|s| s.strip_prefix(&format!("bytes {start}-{end}/")))
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > end && (self.length == 0 || n == self.length))
+                .ok_or(("Invalid audio range".to_string(), false))?;
+            return Ok((total, body.to_vec()));
         }
-        let meta = data
-            .get(size as usize..)
-            .and_then(|b| b.strip_prefix(b"\n206 "))
-            .filter(|_| out.status.success())
-            .ok_or_else(|| {
-                if std::env::var_os("PEAR_DEBUG").is_some() {
-                    eprintln!("[pear] fetch bad range {start}-{end} size {size} stdout {} tail {}", data.len(), String::from_utf8_lossy(&data[data.len().saturating_sub(120)..]));
-                }
-                "Source did not serve the requested audio range".to_string()
-            })?;
-        let headers: serde_json::Value = serde_json::from_slice(meta).map_err(|e| e.to_string())?;
-        let total = headers["content-range"][0]
-            .as_str()
-            .and_then(|s| s.strip_prefix(&format!("bytes {start}-{end}/")))
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| n > end && (self.length == 0 || n == self.length))
-            .ok_or("Invalid audio range")?;
-        data.truncate(size as usize);
-        Ok((total, data))
+        let expired = url_expire(&url).is_some_and(|expire| expire <= now_unix() + 2);
+        let retryable = !expired
+            && (code == 0 || matches!(code, 403 | 408 | 425 | 429 | 500..=599));
+        Err(("Source did not serve the requested audio range".into(), retryable))
+    }
+
+    fn fetch(&self, start: u64, end: u64) -> Result<(u64, Vec<u8>), String> {
+        let size = end - start + 1;
+        // Googlevideo can briefly reject a URL from the default clients while it propagates
+        // (~4 s); retry transient failures until it is accepted.
+        let mut failure = String::new();
+        for delay in self.retry_ms {
+            thread::sleep(Duration::from_millis(*delay));
+            match self.fetch_once(start, end, size) {
+                Ok(result) => return Ok(result),
+                Err((error, true)) => failure = error,
+                Err((error, false)) => return Err(error),
+            }
+        }
+        Err(failure)
     }
 
     fn block(&self, start: u64) -> Result<Arc<Vec<u8>>, String> {
@@ -582,7 +733,7 @@ impl Media {
                 continue;
             }
             let offset = pos % BLOCK;
-            let block = self.block(pos - offset).map_err(io::Error::other)?;
+            let block = self.block_renewing(pos - offset).map_err(io::Error::other)?;
             let n = (block.len() as u64 - offset).min(end - pos + 1);
             let mut remaining = &block[offset as usize..(offset + n) as usize];
             while !remaining.is_empty() && !stop.load(Ordering::Relaxed) {
@@ -631,7 +782,13 @@ impl Stream {
 
     pub fn open(entry: &cache::TrackEntry, dir: PathBuf, limit: u64) -> Result<Self, String> {
         let t0 = Instant::now();
-        let (media, resolve) = Media::resolve(entry, dir, limit)?;
+        let (mut media, mut resolve) = Media::resolve(entry, dir.clone(), limit)?;
+        if media.block(0).is_err() {
+            // The cached URL stopped working (it is tied to this network address, for example).
+            // A fresh resolve has already fetched the first block when it succeeds.
+            Media::forget(entry);
+            (media, resolve) = Media::resolve(entry, dir, limit)?;
+        }
         devstats::set_stream(devstats::StreamInfo {
             title: entry.title.clone(),
             source: entry.source_id.clone().or_else(|| entry.stream.clone()).unwrap_or_default(),
@@ -709,11 +866,12 @@ fn prefetch(media: Arc<Media>, stop: Arc<AtomicBool>) {
             if i >= total || stop.load(Ordering::Relaxed) {
                 break;
             }
-            if let Err(e) = media.block(media.block_start(i as usize)) {
+            if let Err(e) = media.block_renewing(media.block_start(i as usize)) {
                 devstats::event(format!("prefetch block {i} failed: {e}"));
-                // One retry, then mpv's own request fetches it on demand.
-                thread::sleep(Duration::from_millis(300));
-                let _ = media.block(media.block_start(i as usize));
+                // Don't reuse this URL the next time the song is played.
+                if let Ok(mut r) = resolved().lock() {
+                    r.retain(|_, (_, m)| m.prefix != media.prefix);
+                }
             }
         });
     }
@@ -742,9 +900,8 @@ pub fn warm(entry: cache::TrackEntry, dir: PathBuf, limit: u64) {
     thread::spawn(move || {
         let t0 = Instant::now();
         let res = Media::resolve(&entry, dir, limit).and_then(|(media, _)| {
-            media.block(0)?;
             if media.blocks() > 1 {
-                media.block(media.block_start(1))?;
+                media.block_renewing(media.block_start(1))?;
             }
             Ok(())
         });
@@ -935,6 +1092,40 @@ mod tests {
     }
 
     #[test]
+    fn only_youtube_sources_use_the_fast_client() {
+        for yes in ["https://music.youtube.com/watch?v=x", "https://www.youtube.com/watch?v=x", "https://youtu.be/x", "ytsearch1:a song"] {
+            assert!(is_youtube(yes), "{yes}");
+        }
+        for no in ["https://soundcloud.com/youtube.com/x", "https://notyoutube.com/x", "file.webm"] {
+            assert!(!is_youtube(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn writeout_trailer_splits_body_and_status_json() {
+        let mut data = b"audio\nbytes".to_vec();
+        data.extend_from_slice(b"\n206 {\n\"content-range\": [\"bytes 0-9/10\"]\n}");
+        let (body, status) = split_writeout(&data);
+        assert_eq!(body, b"audio\nbytes");
+        let (code, json) = status.expect("status trailer");
+        assert_eq!(code, 206);
+        let headers: serde_json::Value = serde_json::from_slice(json).unwrap();
+        assert_eq!(headers["content-range"][0], "bytes 0-9/10");
+        assert_eq!(split_writeout(b"no trailer here"), (b"no trailer here".as_slice(), None));
+    }
+
+    #[test]
+    fn resolved_url_lifetime_follows_expiry_and_rejects_stale_urls() {
+        assert_eq!(url_expire("https://host/videoplayback?expire=12345&id=x"), Some(12345));
+        assert_eq!(url_expire("https://host/videoplayback"), None);
+        let now = now_unix();
+        assert!(url_lifetime(&format!("https://host/v?expire={}", now.saturating_sub(10))).is_zero());
+        let life = url_lifetime(&format!("https://host/v?expire={}", now + 600));
+        assert!(life <= Duration::from_secs(480) && life >= Duration::from_secs(470));
+        assert_eq!(url_lifetime("https://host/v"), Duration::from_secs(1800));
+    }
+
+    #[test]
     #[ignore = "requires live provider, yt-dlp, curl and mpv"]
     fn live_stream() {
         let dir = std::env::temp_dir().join(format!("pear-live-{}", std::process::id()));
@@ -1053,7 +1244,9 @@ mod tests {
         });
         let media = || Media {
             playlist: None,
-            url: url.clone(),
+            url: Arc::new(Mutex::new(url.clone())),
+            origin: None,
+            renewals: Arc::default(),
             headers: vec![],
             length,
             prefix: key("test"),
@@ -1061,6 +1254,7 @@ mod tests {
             limit: Arc::new(AtomicU64::new(10 * BLOCK)),
             paused: Arc::new(AtomicBool::new(false)),
             bytes_per_sec: 176400,
+            retry_ms: &[0],
             format: String::new(),
         };
         let stream = Stream::listen(media()).unwrap();
