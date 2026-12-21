@@ -1310,6 +1310,8 @@ impl Player {
         let mut job = spec;
         job.play = true;
         let right_job = job.clone();
+        let (warm_file, warm_job) = (file_owned.clone(), job.clone());
+        let warm_key = SharedString::from(format!("lar-ts:{}", tr.title));
         let sub = if getting { "Getting…".to_string() } else { tr.album.clone() };
         div()
             .id(("lar-ts", ix))
@@ -1330,6 +1332,13 @@ impl Player {
                 }
             }))
             .on_mouse_down(MouseButton::Right, self.remote_click(right_job, cx))
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                let (file, job) = (warm_file.clone(), warm_job.clone());
+                this.hover_warm(warm_key.clone(), *on, move |eng| match &file {
+                    Some(f) => eng.warm_file(f),
+                    None => eng.warm_job(&job),
+                }, cx);
+            }))
             .child(
                 div()
                     .relative()
@@ -1469,6 +1478,7 @@ impl Player {
         }
         let rows: Vec<Option<String>> = top.iter().map(|tr| self.eng.find_saved(&crate::Job::from_spec(tr, None))).collect();
         self.top_saved.insert(name.to_string(), (sig, rows.clone()));
+        self.eng.warm_top(top);
         rows
     }
 

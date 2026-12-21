@@ -239,6 +239,7 @@ pub struct Player {
     suggestion_timer: Option<gpui::Task<()>>,
     /// The online song under the pointer, warmed after a short rest there.
     warm_timer: Option<(SharedString, gpui::Task<()>)>,
+    buffer_polling: bool,
     /// Text field of the modal prompts (import, new playlist, logins).
     prompt: Entity<TextInput>,
     palette_q: Entity<TextInput>,
@@ -539,6 +540,7 @@ impl Player {
             suggestion_index: None,
             suggestion_timer: None,
             warm_timer: None,
+            buffer_polling: false,
             prompt,
             palette_q,
             filter_q,
@@ -1288,6 +1290,29 @@ impl Player {
 
     // ----- per-frame engine tick + animation ---------------------------------
 
+    /// While a song is being made ready, looks for it every few milliseconds: between frames
+    /// the heartbeat alone would leave it waiting for up to a quarter of a second.
+    fn poll_while_buffering(&mut self, cx: &mut Context<Self>) {
+        if self.buffer_polling || self.eng.play_when_ready.is_none() {
+            return;
+        }
+        self.buffer_polling = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(10)).await;
+            let more = this.update(cx, |p, cx| {
+                if p.eng.poll_worker() {
+                    cx.notify();
+                }
+                p.buffer_polling = p.eng.play_when_ready.is_some();
+                p.buffer_polling
+            });
+            if !more.unwrap_or(false) {
+                break;
+            }
+        })
+        .detach();
+    }
+
     /// Runs the engine and advances animations. Returns true while something is moving.
     /// Per-frame update. Fills `self.live` with what needs another frame, and returns true
     /// when state changed in a way the cached panes have to redraw for.
@@ -1296,6 +1321,7 @@ impl Player {
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         let mut changed = self.eng.poll_worker();
+        self.poll_while_buffering(cx);
         self.eng.tick_playback();
         self.thumbs.pump(&self.eng, cx);
         changed |= self.show_stats;

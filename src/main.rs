@@ -1023,6 +1023,17 @@ impl App {
         }
     }
 
+    /// Gets the first songs of a page that just opened ready to play.
+    pub(crate) fn warm_top(&self, tracks: &[SpotifyTrackSpec]) {
+        for tr in tracks.iter().take(6) {
+            let job = Job::from_spec(tr, None);
+            match self.find_saved(&job) {
+                Some(file) => self.warm_file(&file),
+                None => self.warm_entry(stream::entry_for(&job)),
+            }
+        }
+    }
+
     /// Warms a library song if it is an online one.
     pub(crate) fn warm_file(&self, file: &str) {
         if let Some(e) = self.lib.entries.get(file).filter(|e| e.stream.is_some()) {
@@ -2073,6 +2084,7 @@ impl App {
             let token = self.next_job_id;
             self.play_when_ready = Some(token);
             self.set_notice(format!("Buffering · {}", entry.title));
+            self.player.prestart();
             let (tx, dir) = (self.tx.clone(), self.dir.clone());
             let limit = self.max_bytes.saturating_sub(cache::playback_cache_bytes(&self.lib));
             thread::spawn(move || {
@@ -2334,6 +2346,7 @@ impl App {
                 });
             }
         }
+        self.warm_top(&prof.top_tracks);
         self.artist_profile = Some(prof);
         self.prime_thumbs(jobs);
         self.set_notice(format!("Artist: {name} ({n} top tracks, {al_n} releases)"));
@@ -2691,6 +2704,7 @@ impl App {
                 let _ = tx.send(WorkerMsg::AlbumCredits(req, album.credits, true));
             });
         }
+        self.warm_top(&det.tracks);
         self.album_detail = Some(det);
         self.prime_thumbs(thumb_jobs);
         self.set_notice(format!("Album: {title} ({n} tracks)"));
@@ -4927,11 +4941,12 @@ impl App {
             let q = self.last_search_query.clone();
             self.remember_search_art(&q, art);
         }
-        // The best match is the likeliest click: have it ready to play.
-        if let Some(r) = match &page.top {
+        // The best matches are the likeliest clicks: have them ready to play.
+        let top = match &page.top {
             Some(search::TopHit::Song(r)) => Some(r),
-            _ => page.songs.first(),
-        } {
+            _ => None,
+        };
+        for r in top.into_iter().chain(page.songs.iter().take(4)) {
             self.warm_job(&Job::from_upload(r));
         }
         let remote = page

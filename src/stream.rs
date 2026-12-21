@@ -1,10 +1,12 @@
 //! A seekable, single-track loopback endpoint for mpv. Provider URLs and headers
 //! expire and stay in memory. Only complete, validated byte ranges go to disk.
 //!
-//! Speed: `warm` resolves a song (and fetches its first blocks) before it is played, for
-//! search results, the next song in the queue and songs a menu was opened on. Resolved URLs
-//! are shared, so a song is only ever resolved once while its URL is valid. Once a song plays,
-//! three workers pull the whole file into memory, and mpv is fed from there at full speed.
+//! Speed: `warm` resolves a song (and fetches its first blocks) before it is played, for the
+//! first songs of a page, the song under the pointer, the next one in the queue and songs a
+//! menu was opened on. YouTube is asked for the audio URL directly; yt-dlp, which takes ten
+//! times as long, is the fallback. Resolved URLs are shared, so a song is only ever resolved
+//! once while its URL is valid. Once a song plays, three workers pull the whole file into
+//! memory, and mpv is fed from there at full speed.
 use crate::{cache, devstats, proc};
 use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
@@ -154,22 +156,67 @@ struct Media {
 struct Origin {
     entry: cache::TrackEntry,
     source: String,
-    client: Option<&'static str>,
+    via: Via,
+}
+
+/// Who turns a page URL into an audio URL.
+#[derive(Clone, Copy, PartialEq)]
+enum Via {
+    /// One request to YouTube's player API, in about a tenth of the time yt-dlp takes.
+    Direct,
+    YtDlp,
 }
 
 /// Fresh URLs one song may ask for while it plays.
 const MAX_RENEWALS: u64 = 3;
 
-/// yt-dlp arguments that make YouTube hand out a direct audio URL in half the usual time: the
-/// iOS producer client needs neither the web page nor the player script, and its URLs serve
-/// every byte range at once. Videos it rejects go through yt-dlp's default clients.
-const FAST_CLIENT: &str = "youtube:player_client=ios_producer;player_skip=webpage,configs,js,initial_data";
+/// The YouTube client `Via::Direct` asks as (yt-dlp calls it `ios_producer`). It gets direct
+/// audio URLs that need no player script and serve every byte range at once.
+const IOS_PRODUCER_AGENT: &str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
-fn is_youtube(source: &str) -> bool {
-    source.starts_with("ytsearch")
-        || url::Url::parse(source).ok().and_then(|u| u.host_str().map(str::to_owned)).is_some_and(|h| {
-            h == "youtu.be" || h == "youtube.com" || h.ends_with(".youtube.com")
-        })
+/// The video ID in a YouTube link.
+fn youtube_id(source: &str) -> Option<String> {
+    let url = url::Url::parse(source).ok()?;
+    let host = url.host_str()?;
+    let id = if host == "youtu.be" {
+        url.path_segments()?.next()?.to_string()
+    } else if host == "youtube.com" || host.ends_with(".youtube.com") {
+        url.query_pairs().find(|(k, _)| k == "v")?.1.into_owned()
+    } else {
+        return None;
+    };
+    (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then_some(id)
+}
+
+/// The best audio format in a player API answer, described the way yt-dlp does (`-J`).
+fn direct_info(id: &str, doc: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let status = &doc["playabilityStatus"];
+    if status["status"] != "OK" || doc["videoDetails"]["videoId"] != id {
+        return Err(status["reason"].as_str().unwrap_or("This recording is unavailable for streaming").to_owned());
+    }
+    let best = doc["streamingData"]["adaptiveFormats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["url"].is_string() && f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/")))
+        // Dubbed videos list every language; only take the original.
+        .filter(|f| f["audioTrack"]["audioIsDefault"].as_bool().unwrap_or(true))
+        .max_by_key(|f| f["averageBitrate"].as_u64().or_else(|| f["bitrate"].as_u64()).unwrap_or(0))
+        .ok_or("No direct audio stream available. Try Download.")?;
+    let number = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<u64>().ok());
+    let codec = best["mimeType"].as_str().and_then(|m| m.split("codecs=\"").nth(1)).map(|c| c.trim_end_matches('"'));
+    Ok(serde_json::json!({
+        "id": id,
+        "extractor_key": "Youtube",
+        "url": best["url"],
+        "protocol": "https",
+        "format_id": best["itag"].as_u64().map(|i| i.to_string()),
+        "acodec": codec,
+        "abr": best["averageBitrate"].as_f64().map(|b| b / 1000.),
+        "filesize": number(&best["contentLength"]),
+        "duration": number(&doc["videoDetails"]["lengthSeconds"]),
+        "http_headers": {"User-Agent": IOS_PRODUCER_AGENT},
+    }))
 }
 
 /// Recently fetched blocks, shared by every stream: a replayed or warmed song starts from memory.
@@ -312,7 +359,7 @@ impl Media {
         let t0 = Instant::now();
         let fresh = Self::resolve_fresh(entry, dir.clone(), limit);
         let took = t0.elapsed();
-        devstats::ytdlp(&format!("resolve '{}'", entry.title), took);
+        devstats::event(format!("resolved '{}' in {} ms", entry.title, took.as_millis()));
         let media = fresh?;
         if let Ok(mut r) = resolved().lock() {
             let now = Instant::now();
@@ -345,13 +392,13 @@ impl Media {
     }
 
     /// Resolves `source` and fetches its first block. The provider can hand out a URL that then
-    /// refuses to serve, so a source only counts once audio arrived. Otherwise the next client
+    /// refuses to serve, so a source only counts once audio arrived. Otherwise the next way
     /// (and then the next recording, see `try_audio`) gets its turn.
     fn resolve_url(entry: &cache::TrackEntry, dir: PathBuf, limit: u64, source: &str) -> Result<Self, String> {
-        let clients: &[Option<&'static str>] = if is_youtube(source) { &[Some(FAST_CLIENT), None] } else { &[None] };
+        let ways: &[Via] = if youtube_id(source).is_some() { &[Via::Direct, Via::YtDlp] } else { &[Via::YtDlp] };
         let mut failure = String::new();
-        for client in clients {
-            match Self::resolve_with(entry, dir.clone(), limit, source, *client).and_then(|m| m.block(0).map(|_| m)) {
+        for via in ways {
+            match Self::resolve_with(entry, dir.clone(), limit, source, *via).and_then(|m| m.block(0).map(|_| m)) {
                 Ok(media) => return Ok(media),
                 Err(e) => failure = e,
             }
@@ -359,21 +406,45 @@ impl Media {
         Err(failure)
     }
 
-    fn resolve_with(entry: &cache::TrackEntry, dir: PathBuf, limit: u64, source: &str, client: Option<&'static str>) -> Result<Self, String> {
-        let mut cmd = proc::cmd("yt-dlp");
-        cmd.args([
-            "--ignore-config",
-            "--no-playlist",
-            "--socket-timeout",
-            "10",
-            "--retries",
-            "1",
-        ]);
-        if let Some(args) = client {
-            cmd.args(["--extractor-args", args]);
-        }
-        let output = cmd
+    fn ask_youtube(source: &str) -> Result<serde_json::Value, String> {
+        let id = youtube_id(source).ok_or("Not a YouTube link")?;
+        let body = serde_json::json!({
+            "context": {"client": {
+                "clientName": "IOS_PRODUCER", "clientVersion": "0.147.945", "userAgent": IOS_PRODUCER_AGENT,
+                "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82",
+                "hl": "en", "gl": "US",
+            }},
+            "videoId": id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+        let out = proc::cmd("curl")
             .args([
+                "-q", "-fsS", "--max-time", "5",
+                "-H", "Content-Type: application/json",
+                "-H", "Origin: https://www.youtube.com",
+                "-H", "X-YouTube-Client-Name: 92",
+                "-H", "X-YouTube-Client-Version: 0.147.945",
+                "-A", IOS_PRODUCER_AGENT,
+                "--data-raw", &body.to_string(),
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            ])
+            .output()
+            .map_err(|e| format!("Cannot run curl: {e}"))?;
+        let doc = serde_json::from_slice(&out.stdout).map_err(|_| "YouTube did not answer")?;
+        direct_info(&id, &doc)
+    }
+
+    fn ask_ytdlp(source: &str) -> Result<serde_json::Value, String> {
+        let t0 = Instant::now();
+        let output = proc::cmd("yt-dlp")
+            .args([
+                "--ignore-config",
+                "--no-playlist",
+                "--socket-timeout",
+                "10",
+                "--retries",
+                "1",
                 "-f",
                 "bestaudio[protocol=https]/bestaudio[protocol=http]/bestaudio[protocol^=m3u8]/best[protocol=https]",
                 "-J",
@@ -382,13 +453,20 @@ impl Media {
             ])
             .output()
             .map_err(|e| format!("Cannot run yt-dlp: {e}"))?;
+        devstats::ytdlp(source, t0.elapsed());
         if !output.status.success() || output.stdout.trim_ascii() == b"null" {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(stderr.lines().rev().find(|line| line.starts_with("ERROR:"))
                 .unwrap_or("This recording is unavailable for streaming").to_owned());
         }
-        let info: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| "No direct audio stream available. Try Download.")?;
+        serde_json::from_slice(&output.stdout).map_err(|_| "No direct audio stream available. Try Download.".into())
+    }
+
+    fn resolve_with(entry: &cache::TrackEntry, dir: PathBuf, limit: u64, source: &str, via: Via) -> Result<Self, String> {
+        let info = match via {
+            Via::Direct => Self::ask_youtube(source)?,
+            Via::YtDlp => Self::ask_ytdlp(source)?,
+        };
         let id = info["id"].as_str().ok_or("Missing recording ID")?;
         if entry
             .source_id
@@ -412,7 +490,7 @@ impl Media {
         let mut media = Self {
             playlist: None,
             url: Arc::new(Mutex::new(info["url"].as_str().ok_or("No audio URL")?.into())),
-            origin: Some(Arc::new(Origin { entry: entry.clone(), source: source.into(), client })),
+            origin: Some(Arc::new(Origin { entry: entry.clone(), source: source.into(), via })),
             renewals: Arc::default(),
             headers,
             length: info["filesize"].as_u64().unwrap_or_default(),
@@ -421,7 +499,7 @@ impl Media {
             dir,
             limit: Arc::new(AtomicU64::new(limit)),
             paused: Arc::new(AtomicBool::new(false)),
-            retry_ms: if client.is_some() { &[0, 300] } else { &[0, 500, 1200, 2600] },
+            retry_ms: if via == Via::Direct { &[0, 300] } else { &[0, 500, 1200, 2600] },
             format: format!(
                 "{} {} {}",
                 info["format_id"].as_str().unwrap_or("?"),
@@ -498,7 +576,7 @@ impl Media {
         if self.renewals.fetch_add(1, Ordering::Relaxed) >= MAX_RENEWALS {
             return Err(refused());
         }
-        let fresh = Self::resolve_with(&origin.entry, self.dir.clone(), 0, &origin.source, origin.client)?;
+        let fresh = Self::resolve_with(&origin.entry, self.dir.clone(), 0, &origin.source, origin.via)?;
         if fresh.prefix != self.prefix {
             return Err(refused());
         }
@@ -890,8 +968,9 @@ pub fn warm(entry: cache::TrackEntry, dir: PathBuf, limit: u64) {
     }
     {
         let Ok(mut busy) = IN_FLIGHT.lock() else { return };
-        // A few at a time: warming must never slow down what is playing.
-        if busy.contains(&key) || busy.len() >= 4 {
+        // A few at a time: warming must never slow down what is playing. Leaves room for the
+        // song under the pointer while a page's first songs are still loading.
+        if busy.contains(&key) || busy.len() >= 8 {
             return;
         }
         busy.push(key.clone());
@@ -1092,13 +1171,38 @@ mod tests {
     }
 
     #[test]
-    fn only_youtube_sources_use_the_fast_client() {
-        for yes in ["https://music.youtube.com/watch?v=x", "https://www.youtube.com/watch?v=x", "https://youtu.be/x", "ytsearch1:a song"] {
-            assert!(is_youtube(yes), "{yes}");
+    fn finds_the_video_id_of_youtube_links_only() {
+        for yes in ["https://music.youtube.com/watch?v=mjcX-5lKdeg", "https://www.youtube.com/watch?list=x&v=mjcX-5lKdeg", "https://youtu.be/mjcX-5lKdeg?t=3"] {
+            assert_eq!(youtube_id(yes).as_deref(), Some("mjcX-5lKdeg"), "{yes}");
         }
-        for no in ["https://soundcloud.com/youtube.com/x", "https://notyoutube.com/x", "file.webm"] {
-            assert!(!is_youtube(no), "{no}");
+        for no in ["https://soundcloud.com/youtube.com/x", "https://notyoutube.com/watch?v=mjcX-5lKdeg", "https://youtube.com/watch?v=short", "ytsearch1:a song"] {
+            assert_eq!(youtube_id(no), None, "{no}");
         }
+    }
+
+    #[test]
+    fn direct_answers_pick_the_best_original_audio() {
+        let format = |itag: u64, mime: &str, rate: u64| serde_json::json!({
+            "itag": itag, "mimeType": mime, "averageBitrate": rate, "contentLength": "4025466", "url": format!("https://host/{itag}"),
+        });
+        let mut dubbed = format(141, "audio/mp4; codecs=\"mp4a.40.2\"", 256_000);
+        dubbed["audioTrack"] = serde_json::json!({"audioIsDefault": false});
+        let mut no_url = format(251, "audio/webm; codecs=\"opus\"", 160_000);
+        no_url.as_object_mut().unwrap().remove("url");
+        let mut doc = serde_json::json!({
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"videoId": "mjcX-5lKdeg", "lengthSeconds": "236"},
+            "streamingData": {"adaptiveFormats": [
+                format(137, "video/mp4; codecs=\"avc1\"", 4_000_000), format(139, "audio/mp4; codecs=\"mp4a.40.5\"", 48_827),
+                format(140, "audio/mp4; codecs=\"mp4a.40.2\"", 129_562), dubbed, no_url,
+            ]},
+        });
+        let info = direct_info("mjcX-5lKdeg", &doc).unwrap();
+        assert_eq!((&info["format_id"], &info["acodec"], &info["filesize"], &info["duration"], &info["url"]),
+            (&"140".into(), &"mp4a.40.2".into(), &4_025_466.into(), &236.into(), &"https://host/140".into()));
+        assert!(direct_info("other-video", &doc).is_err());
+        doc["playabilityStatus"] = serde_json::json!({"status": "UNPLAYABLE", "reason": "This video is not available"});
+        assert_eq!(direct_info("mjcX-5lKdeg", &doc), Err("This video is not available".into()));
     }
 
     #[test]
