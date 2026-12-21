@@ -104,7 +104,11 @@ impl Player {
             self.pill.1 = 0.;
             return false;
         };
-        let Some(&(y, h)) = self.pill_target.borrow().get(key) else { return false };
+        // Settings highlights itself and has no spot in the list.
+        let Some(&(y, h)) = self.pill_target.borrow().get(key) else {
+            self.pill.1 = 0.;
+            return false;
+        };
         if self.pill.0 < 0. || self.pill.1 <= 0. || reduced_motion() {
             self.pill = (y, h);
             return false;
