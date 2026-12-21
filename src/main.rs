@@ -7099,7 +7099,9 @@ fn main() {
 
     // The terminal UI stays available until every view has a GPUI version.
     if args[0] == "--tui" {
-        if let Err(e) = run_tui(env_max_mb) {
+        let res = run_tui(env_max_mb);
+        update::launch_pending_installer();
+        if let Err(e) = res {
             eprintln!("error: {e}");
             std::process::exit(1);
         }

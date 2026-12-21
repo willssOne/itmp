@@ -1,0 +1,50 @@
+<!--
+  Pear Music installer for Windows (WiX 5). Installs for every user into Program Files, adds a
+  Start menu entry and puts pear-music on PATH. Installing a newer MSI removes the older version
+  (MajorUpgrade). yt-dlp, ffmpeg and mpv are not bundled: the app downloads them on first run.
+
+  Built by .github/workflows/windows.yml:
+    wix build packaging/windows/pear-music.wxs -arch x64 -d Version=1.4.1 -d Exe=target/release/pear-music.exe -o pear-music-windows-x86_64.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Pear Music"
+           Manufacturer="Pear Music"
+           Version="$(var.Version)"
+           UpgradeCode="AE701825-613A-4278-B2EF-DCC51F2565A3"
+           Scope="perMachine"
+           Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Pear Music is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="PearMusicIcon" SourceFile="$(sys.SOURCEFILEDIR)pear-music.ico" />
+    <Property Id="ARPPRODUCTICON" Value="PearMusicIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/willssOne/itmp" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/willssOne/itmp/issues" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Pear Music">
+        <Component Id="App">
+          <File Id="PearMusicExe" Name="pear-music.exe" Source="$(var.Exe)" KeyPath="yes" />
+          <Environment Id="AddToPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="yes" Permanent="no" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut">
+        <Shortcut Id="PearMusicShortcut"
+                  Name="Pear Music"
+                  Description="Music player with synced lyrics"
+                  Target="[INSTALLFOLDER]pear-music.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="PearMusicIcon" />
+        <RegistryValue Root="HKLM" Key="Software\Pear Music" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

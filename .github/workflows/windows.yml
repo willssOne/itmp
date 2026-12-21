@@ -37,7 +37,48 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "app exited with $($p.ExitCode)" }
           if (-not (Select-String -Path "$env:RUNNER_TEMP\stderr.txt" -Pattern "PEAR_TEST quit" -Quiet)) { throw "scripted steps never ran" }
 
+      - name: Tool setup test
+        # Downloads yt-dlp, ffmpeg and mpv the way a first launch does, then runs each one.
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\tools-test"
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          # A GUI-subsystem exe: PowerShell won't wait for it or set $LASTEXITCODE on its own.
+          $p = Start-Process target\release\pear-music.exe -ArgumentList 'setup-tools' -Wait -PassThru -NoNewWindow `
+               -RedirectStandardOutput "$env:RUNNER_TEMP\tools-out.txt" -RedirectStandardError "$env:RUNNER_TEMP\tools-err.txt"
+          Get-Content "$env:RUNNER_TEMP\tools-err.txt", "$env:RUNNER_TEMP\tools-out.txt"
+          if ($p.ExitCode -ne 0) { throw "setup-tools failed ($($p.ExitCode))" }
+          $tools = "$env:LOCALAPPDATA\itmp-tools"
+          & "$tools\yt-dlp\yt-dlp.exe" --version; if ($LASTEXITCODE -ne 0) { throw "yt-dlp does not run" }
+          & "$tools\ffmpeg\ffprobe.exe" -version | Select-Object -First 1; if ($LASTEXITCODE -ne 0) { throw "ffprobe does not run" }
+          & "$tools\mpv\mpv.exe" --version | Select-Object -First 1; if ($LASTEXITCODE -ne 0) { throw "mpv does not run" }
+
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          wix build packaging/windows/pear-music.wxs -arch x64 -d Version=$version -d Exe=target/release/pear-music.exe -o pear-music-windows-x86_64.msi
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+
+      - name: MSI install test
+        shell: pwsh
+        run: |
+          $log = "$env:RUNNER_TEMP\msi.log"
+          $p = Start-Process msiexec.exe -ArgumentList '/i','pear-music-windows-x86_64.msi','/qn','/l*v',$log -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "install failed ($($p.ExitCode))" }
+          $exe = "$env:ProgramFiles\Pear Music\pear-music.exe"
+          if (-not (Test-Path $exe)) { throw "pear-music.exe was not installed" }
+          if (-not (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Pear Music.lnk")) { throw "no Start menu entry" }
+          $path = [Environment]::GetEnvironmentVariable("PATH", "Machine")
+          if ($path -notlike "*Pear Music*") { throw "install folder is not on PATH" }
+          $p = Start-Process msiexec.exe -ArgumentList '/x','pear-music-windows-x86_64.msi','/qn' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "uninstall failed ($($p.ExitCode))" }
+          if (Test-Path $exe) { throw "uninstall left pear-music.exe behind" }
+
       - uses: actions/upload-artifact@v4
         with:
           name: pear-music-windows-x86_64
-          path: target/release/pear-music.exe
+          path: |
+            target/release/pear-music.exe
+            pear-music-windows-x86_64.msi

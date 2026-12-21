@@ -417,12 +417,14 @@ impl Player {
             this.eng.flush_listening_session(true);
             this.eng.stop_preview(false);
             this.eng.player.stop();
+            crate::update::launch_pending_installer();
             async {}
         }));
         cx.on_release(|this, _| {
             this.eng.flush_listening_session(true);
             this.eng.stop_preview(false);
             this.eng.player.stop();
+            crate::update::launch_pending_installer();
         })
         .detach();
         // Idle heartbeat: picks up finished downloads/searches while nothing is animating, and

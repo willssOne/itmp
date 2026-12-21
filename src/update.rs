@@ -1,7 +1,7 @@
 //! Best-effort self-update: on launch, look for a newer GitHub release and swap the running
 //! binary for it. Like `art.rs`, HTTP goes through `curl`. Every failure just leaves the
-//! installed binary untouched. A system-wide install (root-owned `/usr/local/bin`) is updated
-//! through a `pkexec` password prompt instead; see `install_elevated`.
+//! installed binary untouched. A system-wide install (root-owned `/usr/local/bin`, or the MSI's
+//! `Program Files` folder) is updated with the user's OK instead; see `install_elevated`.
 
 use std::fs;
 use std::io::{self, Read};
@@ -129,6 +129,11 @@ fn asset_url(release: &serde_json::Value, name: &str) -> Option<String> {
 
 /// Downloads `url` to `dest`. The file is removed again unless it looks like a real binary.
 fn download(url: &str, dest: &Path) -> bool {
+    download_checked(url, dest, is_valid_binary)
+}
+
+/// Downloads `url` to `dest`, keeping it only if `valid` accepts the finished file.
+fn download_checked(url: &str, dest: &Path, valid: fn(&Path) -> bool) -> bool {
     let fetched = crate::proc::cmd("curl")
         .args(["-sfL", "--max-time", "300", "-o"])
         .arg(dest)
@@ -139,7 +144,7 @@ fn download(url: &str, dest: &Path) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if fetched && is_valid_binary(dest) {
+    if fetched && valid(dest) {
         return true;
     }
     let _ = fs::remove_file(dest);
@@ -198,16 +203,16 @@ pub fn run(notify: impl Fn(String)) {
     if !is_newer(tag, env!("CARGO_PKG_VERSION")) {
         return;
     }
-    let Some(url) = asset_url(&release, asset) else {
-        return;
-    };
     let Some(new) = sibling(&exe, ".new") else {
         return;
     };
     if !dir_writable(&new) {
-        install_elevated(&exe, tag, &url, notify);
+        install_elevated(&exe, tag, &release, notify);
         return;
     }
+    let Some(url) = asset_url(&release, asset) else {
+        return;
+    };
     if !download(&url, &new) {
         return;
     }
@@ -229,8 +234,13 @@ fn dir_writable(probe: &Path) -> bool {
     }
 }
 
-/// `$XDG_CACHE_HOME/pear-music`, or `~/.cache/pear-music`.
+/// Where updates are downloaded before an elevated install: `%LOCALAPPDATA%\Pear Music\updates`,
+/// `$XDG_CACHE_HOME/pear-music` or `~/.cache/pear-music`.
 fn cache_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(local).join("Pear Music").join("updates"));
+    }
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -242,7 +252,11 @@ fn cache_dir() -> Option<PathBuf> {
 /// release into the user's cache, then asks for a password with `pkexec install`. A dismissed
 /// prompt is remembered per release, so it is not shown again on every launch.
 #[cfg(target_os = "linux")]
-fn install_elevated(exe: &Path, tag: &str, url: &str, notify: impl Fn(String)) {
+fn install_elevated(exe: &Path, tag: &str, release: &serde_json::Value, notify: impl Fn(String)) {
+    let Some(url) = asset_name().and_then(|a| asset_url(release, a)) else {
+        return;
+    };
+    let url = url.as_str();
     let Some(cache) = cache_dir() else {
         return;
     };
@@ -280,8 +294,84 @@ fn install_elevated(exe: &Path, tag: &str, url: &str, notify: impl Fn(String)) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn install_elevated(_exe: &Path, _tag: &str, _url: &str, _notify: impl Fn(String)) {}
+/// Release asset of the Windows installer.
+#[cfg(windows)]
+const MSI_ASSET: &str = "pear-music-windows-x86_64.msi";
+
+/// An installer downloaded this session, run by `launch_pending_installer` when the app closes.
+#[cfg(windows)]
+static PENDING_MSI: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// MSI files are OLE compound documents.
+#[cfg(windows)]
+fn is_valid_msi(path: &Path) -> bool {
+    let big_enough = fs::metadata(path).is_ok_and(|m| m.len() > MIN_BINARY_BYTES);
+    let mut head = [0u8; 4];
+    big_enough
+        && fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok()
+        && head == [0xD0, 0xCF, 0x11, 0xE0]
+}
+
+/// Windows: the MSI put Pear Music in Program Files. Download the new MSI now and run it when
+/// the app closes, so the update never interrupts what is playing. Windows asks for the OK.
+#[cfg(windows)]
+fn install_elevated(_exe: &Path, tag: &str, release: &serde_json::Value, notify: impl Fn(String)) {
+    let manual = format!("Pear Music {tag} is available — download the installer from GitHub to update");
+    let Some(url) = asset_url(release, MSI_ASSET) else {
+        notify(manual);
+        return;
+    };
+    let Some(cache) = cache_dir() else {
+        return;
+    };
+    // Installers from earlier updates have run by now.
+    if let Ok(entries) = fs::read_dir(&cache) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().ends_with(".msi") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    if fs::create_dir_all(&cache).is_err() {
+        return;
+    }
+    let msi = cache.join(format!("pear-music-{tag}.msi"));
+    if !download_checked(&url, &msi, is_valid_msi) {
+        return;
+    }
+    if let Ok(mut pending) = PENDING_MSI.lock() {
+        *pending = Some(msi);
+    }
+    notify(format!("Pear Music {tag} will install when you close the app"));
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn install_elevated(_exe: &Path, _tag: &str, _release: &serde_json::Value, _notify: impl Fn(String)) {}
+
+/// Starts the installer `install_elevated` downloaded, if any, once this process has exited.
+/// Call when the app closes; safe to call more than once.
+#[cfg(windows)]
+pub fn launch_pending_installer() {
+    let Some(msi) = PENDING_MSI.lock().ok().and_then(|mut p| p.take()) else {
+        return;
+    };
+    // PowerShell waits for Pear Music to exit, so msiexec never finds its files in use.
+    let quoted = msi.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Wait-Process -Id {} -ErrorAction SilentlyContinue; \
+         Start-Process msiexec.exe -ArgumentList '/i','\"{quoted}\"','/passive','/norestart'",
+        std::process::id()
+    );
+    let _ = crate::proc::cmd("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(not(windows))]
+pub fn launch_pending_installer() {}
 
 #[cfg(test)]
 mod tests {
