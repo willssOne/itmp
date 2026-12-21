@@ -501,6 +501,7 @@ final class Player: NSObject, ObservableObject {
 
     /// Ends any fade in progress. The outgoing deck is stopped and the live deck returns to full volume.
     private func cancelFade() {
+        immediateMix = nil
         fader.cancel()
         if fading {
             fading = false
@@ -512,11 +513,12 @@ final class Player: NSObject, ObservableObject {
         decks[live].volume = 1
     }
 
-    /// Polls ten times a second. Starts the next track once the current one is within `crossfade` seconds of its end.
+    /// Use a tighter poll near DJ cues, especially the short cut transition.
     private func watchCrossfade() {
         watchdog = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                let precise = self?.nearDJCue == true
+                try? await Task.sleep(nanoseconds: precise ? 15_000_000 : 100_000_000)
                 guard let self else { return }
                 self.scrobbleCheck()
                 self.crossfadeTick()
@@ -528,6 +530,10 @@ final class Player: NSObject, ObservableObject {
     private func scrobbleCheck() {
         let live = playing ? (started.map { Date().timeIntervalSince($0) } ?? 0) : 0
         scrobbler.check(extra: live)
+    }
+
+    private var nearDJCue: Bool {
+        djStyle != .off && playing && !fading && duration - position < 17
     }
 
     private func prepareDJ(_ pair: [URL]) {
@@ -549,22 +555,32 @@ final class Player: NSObject, ObservableObject {
         if analyzing == pair { windows = (a, b) }
     }
 
+    private var immediateMix: [URL]?
+
     var canMix: Bool {
         playing && !fading && devices.active == nil && activeLoop == nil && !sleepAtSongEnd &&
         file != nil && upcomingURL() != nil && upcomingURL() != current
     }
 
-    func mixNow() { crossfadeTick(now: true) }
+    func mixNow() {
+        guard canMix, let current, let next = upcomingURL() else { return }
+        immediateMix = [current, next]
+        crossfadeTick()
+    }
 
-    private func crossfadeTick(now: Bool = false) {
-        guard canMix, let current, let url = upcomingURL(), now || url != attempted else {
+    private func crossfadeTick() {
+        guard canMix, let current, let url = upcomingURL(), immediateMix != nil || url != attempted else {
+            immediateMix = nil
             if djReady != nil { djReady = nil }
             return
         }
+        let now = immediateMix == [current, url]
+        if !now { immediateMix = nil }
         let custom = state.mixes?[current.key]?[url.key]
         var dj: DJPlan?
         if custom == nil && (djStyle != .off || now) {
             prepareDJ([current, url])
+            if now && windows == nil && duration - position > 1 { return }
             let empty = DJWindow([], tail: false)
             dj = DJPlan(djStyle == .off ? .auto : djStyle, from: windows?.0 ?? empty,
                         to: windows?.1 ?? empty, seconds: crossfade > 0 ? max(2, crossfade) : 6)
@@ -577,6 +593,7 @@ final class Player: NSObject, ObservableObject {
         let remaining = duration - position
         let tail = min(mix.skipOutro, duration - overlap)
         guard now || remaining <= overlap + tail, remaining > 0 else { return }
+        immediateMix = nil
         if !beginCrossfade(url, mix: mix, remaining: remaining, dj: dj) { attempted = url }
     }
 

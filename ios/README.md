@@ -169,3 +169,9 @@ recordings. Tied results with different lyrics are skipped.
 Open Now Playing and tap the queue. With a different song coming up, tap **Mix** to set the overlap, skip part of the outro or intro, and choose a fade curve for each song. **Preview mix** pauses the player and auditions the overlap at normal speed without changing play counts. Resume playback manually afterward. Save to apply the mix whenever those two files play in that order. **Edit mix → Remove mix** restores the general crossfade setting. A-B loops, repeat-one, remote playback and end-of-song sleep timers take precedence.
 
 Choose **Play next** or **Play last** from a song, album, artist or filtered song list. An existing queue entry moves to the requested position. The queue menu also lets you clear upcoming songs or open **Recently played**. Each track appears once, ordered by most recent play. Clearing this history leaves Replay totals alone.
+
+### Automatic DJ transitions
+
+Open **Now Playing → Sound → Crossfade → DJ transitions** and select **Automatic**. The player reads up to 16 seconds from each local song edge to estimate pulse, silence and energy. Similar pulses favor a bass swap, large tempo changes favor a fading echo, and other pairs can get a filter sweep, rise and drop, or quick cut. Choose a specific style to use it for every unsaved pair. Analysis runs on the phone. Timing is estimated and the songs keep their original tempos.
+
+The overlap slider sets the target duration, rounded to a nearby beat when possible. DJ mode uses six seconds at zero and quick cuts use a short 160 ms blend. Tap **Mix now** in Sound or the forward button beside Edit in the queue to move to the next song immediately. This also works as a one-off automatic mix with DJ mode off. Saved transitions take priority. To disable automatic effects, select **Off**.

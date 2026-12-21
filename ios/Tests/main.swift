@@ -83,3 +83,55 @@ let loudDJ = DJWindow(Array(repeating: 0.3, count: 500), tail: false)
 precondition(DJPlan(.auto, from: quietDJ, to: loudDJ, seconds: 6).style == .rise)
 precondition(DJPlan(.auto, from: loudDJ, to: loudDJ, seconds: 6).style == .cut)
 precondition(DJPlan(.auto, from: quietDJ, to: quietDJ, seconds: 6).style == .sweep)
+
+// Exercise the actual two-deck AVAudioEngine graph without an output device.
+import AVFoundation
+
+func renderDJChecks() throws {
+    let engine = AVAudioEngine()
+    let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
+    let bus = AVAudioMixerNode()
+    engine.attach(bus)
+    let decks = [DJDeck(), DJDeck()]
+    let players = [AVAudioPlayerNode(), AVAudioPlayerNode()]
+    for i in players.indices {
+        decks[i].install(engine, bus: bus, format: format)
+        engine.attach(players[i])
+        engine.connect(players[i], to: decks[i].input, format: format)
+    }
+    engine.connect(bus, to: engine.mainMixerNode, format: format)
+    try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 1024)
+    try engine.start()
+    defer { engine.stop() }
+    let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)!
+    let tone = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4410)!
+    tone.frameLength = 4410
+    for channel in 0..<2 {
+        for frame in 0..<4410 {
+            tone.floatChannelData![channel][frame] = 0.1 * sin(Float(frame) * 2 * .pi * 80 / 44100)
+        }
+    }
+    for player in players {
+        player.scheduleBuffer(tone, at: nil, options: .loops)
+        player.play()
+    }
+    for style in [DJStyle.bass, .sweep, .rise, .echo, .cut, .off] {
+        if style == .echo { decks[0].echo.bypass = false }
+        var peak: Float = 0
+        for step in 0...48 {
+            let t = Float(step) / 48
+            decks[0].render(style, incoming: false, t: t, gain: 1 - t)
+            decks[1].render(style, incoming: true, t: t, gain: t)
+            let status = try engine.renderOffline(1024, to: output)
+            precondition(status == .success)
+            for i in 0..<Int(output.frameLength) {
+                let sample = output.floatChannelData![0][i]
+                precondition(sample.isFinite)
+                peak = max(peak, abs(sample))
+            }
+        }
+        precondition(peak > 0.001 && peak < 1)
+        for deck in decks { deck.clear() }
+    }
+}
+try renderDJChecks()
