@@ -94,7 +94,7 @@ impl Player {
             );
 
         let lib = &self.eng.lib;
-        let (sync_ok, s51_ok, s51_cuda, s51_gpu) = settings_env_probe();
+        let (sync_ok, s51_ok, s51_on, s51_gpu) = settings_env_probe();
         let audio = group_card()
             .child(
                 group_row(
@@ -116,10 +116,10 @@ impl Player {
             .child(
                 group_row(
                     "AI Surround",
-                    Some(if s51_gpu {
-                        "Running on the CPU (slow): your NVIDIA GPU isn't being used".into()
-                    } else if s51_ok && s51_cuda == Some(true) {
-                        format!("Upmixes to your output: {} (CUDA)", crate::surround::target_layout().label()).into()
+                    Some(if let Some(gpu) = s51_gpu {
+                        format!("Running on the CPU (slow): your {} GPU isn't being used", gpu.vendor()).into()
+                    } else if let (true, Some(gpu)) = (s51_ok, s51_on) {
+                        format!("Upmixes to your output: {} ({})", crate::surround::target_layout().label(), gpu.label()).into()
                     } else if s51_ok {
                         format!("Upmixes to your output: {}", crate::surround::target_layout().label()).into()
                     } else {
@@ -127,7 +127,7 @@ impl Player {
                     }),
                 )
                 .when(!s51_ok, |d| d.child(soft_button("setup-51", Some("download"), "Set Up").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetupSurround51, cx)))))
-                .when(s51_gpu, |d| d.child(soft_button("gpu-51", Some("zap"), "Use GPU").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetupSurround51, cx)))))
+                .when(s51_gpu.is_some(), |d| d.child(soft_button("gpu-51", Some("zap"), "Use GPU").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::SetupSurround51, cx)))))
                 .child(div().id("s51-sw").cursor_pointer().child(switch(lib.surround_51)).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleSurround51, cx)))),
             );
 
@@ -507,10 +507,11 @@ impl Player {
     }
 }
 
-fn settings_env_probe() -> (bool, bool, Option<bool>, bool) {
+/// (sync ready, AI Surround ready, GPU it runs on, GPU it could switch to).
+fn settings_env_probe() -> (bool, bool, Option<crate::surround::GpuBackend>, Option<crate::surround::GpuBackend>) {
     use std::{cell::RefCell, time::{Duration, Instant}};
     thread_local! {
-        static CACHE: RefCell<Option<(Instant, (bool, bool, Option<bool>, bool))>> = const { RefCell::new(None) };
+        static CACHE: RefCell<Option<(Instant, (bool, bool, Option<crate::surround::GpuBackend>, Option<crate::surround::GpuBackend>))>> = const { RefCell::new(None) };
     }
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
@@ -521,9 +522,13 @@ fn settings_env_probe() -> (bool, bool, Option<bool>, bool) {
         }
         let sync_ok = crate::sync::available();
         let s51_ok = crate::surround::available();
-        let s51_cuda = if s51_ok { crate::surround::torch_has_cuda() } else { None };
-        let s51_gpu = s51_ok && s51_cuda == Some(false) && crate::surround::gpu_upgrade_available();
-        let v = (sync_ok, s51_ok, s51_cuda, s51_gpu);
+        let s51_on = if s51_ok { crate::surround::active_gpu() } else { None };
+        let s51_gpu = if crate::surround::gpu_upgrade_available() {
+            crate::surround::machine_gpu().map(|(b, _)| b)
+        } else {
+            None
+        };
+        let v = (sync_ok, s51_ok, s51_on, s51_gpu);
         *c = Some((Instant::now(), v));
         v
     })

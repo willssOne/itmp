@@ -2940,10 +2940,11 @@ impl App {
             return;
         }
         self.busy = true;
-        self.set_notice(if upgrade {
-            "Switching AI Surround to the GPU (downloading CUDA PyTorch, ~3 GB)..."
-        } else {
-            "Installing AI Surround (HTDemucs 6-stem + PyTorch)..."
+        self.set_notice(match surround::machine_gpu() {
+            Some((gpu, _)) if upgrade => {
+                format!("Switching AI Surround to the GPU (downloading {} PyTorch, 3+ GB)...", gpu.label())
+            }
+            _ => "Installing AI Surround (HTDemucs 6-stem + PyTorch)...".to_string(),
         });
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -3973,10 +3974,9 @@ impl App {
                 WorkerMsg::SurroundSetupDone(Ok(())) => {
                     self.busy = false;
                     self.edit(|lib| lib.surround_51 = true);
-                    self.set_notice(if surround::torch_has_cuda() == Some(true) {
-                        "AI Surround ready on GPU (CUDA)!"
-                    } else {
-                        "AI Surround installed and ON!"
+                    self.set_notice(match surround::active_gpu() {
+                        Some(gpu) => format!("AI Surround ready on GPU ({})!", gpu.label()),
+                        None => "AI Surround installed and ON!".to_string(),
                     });
                     if let Some(cur) = self.player.current_file.clone() {
                         if surround::needs_encode(&self.dir, &cur, &surround::target_layout()) {
@@ -7038,8 +7038,8 @@ fn main() {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
-            if surround::torch_has_cuda() == Some(true) {
-                println!("AI Surround is ready on GPU (CUDA)!");
+            if let Some(gpu) = surround::active_gpu() {
+                println!("AI Surround is ready on GPU ({})!", gpu.label());
             } else {
                 println!("AI Surround is ready!");
             }
