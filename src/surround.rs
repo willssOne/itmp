@@ -292,6 +292,31 @@ fn ready_marker() -> PathBuf {
     surround_home().join(".ready")
 }
 
+/// GPU backend a PyTorch build targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuBackend {
+    /// NVIDIA, through CUDA.
+    Cuda,
+    /// AMD Radeon, through ROCm/HIP (Linux only). PyTorch exposes it as the "cuda" device.
+    Rocm,
+}
+
+impl GpuBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuBackend::Cuda => "CUDA",
+            GpuBackend::Rocm => "ROCm",
+        }
+    }
+
+    pub fn vendor(self) -> &'static str {
+        match self {
+            GpuBackend::Cuda => "NVIDIA",
+            GpuBackend::Rocm => "AMD",
+        }
+    }
+}
+
 /// CUDA version the NVIDIA driver supports (from `nvidia-smi`), or `None` without an
 /// NVIDIA GPU. Checked once per run.
 pub fn nvidia_cuda() -> Option<(u32, u32)> {
@@ -333,9 +358,123 @@ fn torch_cuda_index(cuda: (u32, u32)) -> Option<&'static str> {
     BUILDS.iter().find(|(v, _)| *v <= cuda).map(|(_, tag)| *tag)
 }
 
-/// Whether the installed PyTorch is a CUDA build (`None` when it isn't installed). Reads
-/// `torch/version.py` instead of importing torch, so it's instant.
-pub fn torch_has_cuda() -> Option<bool> {
+/// PyTorch's ROCm wheel index. rocm7.2 ships kernels for RDNA2 (gfx1030), RDNA3
+/// (gfx1100-1103), RDNA3.5 (gfx1150/1151) and RDNA4 (gfx1200/1201); the newer rocm10.x
+/// builds dropped RDNA2, so don't bump this without checking the wheel's gfx list.
+/// The wheels bundle the ROCm runtime: only the in-kernel amdgpu driver is needed.
+const TORCH_ROCM_INDEX: &str = "rocm7.2";
+
+/// An AMD GPU that ROCm can drive, read from the amdgpu KFD topology in sysfs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AmdGpu {
+    /// LLVM target, e.g. "gfx1100".
+    pub gfx: String,
+    /// Position among the GPU agents, as `ROCR_VISIBLE_DEVICES` counts them.
+    pub index: usize,
+    /// How many GPU agents ROCm sees in total.
+    pub count: usize,
+}
+
+/// The AMD GPU AI Surround should use: the one with the most SIMDs (the discrete card over
+/// an APU's iGPU). `None` without an AMD GPU, without `/dev/kfd`, or off Linux x86_64
+/// (PyTorch has no ROCm wheels elsewhere). Checked once per run.
+pub fn amd_gpu() -> Option<AmdGpu> {
+    static AMD: std::sync::OnceLock<Option<AmdGpu>> = std::sync::OnceLock::new();
+    AMD.get_or_init(|| {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || !Path::new("/dev/kfd").exists() {
+            return None;
+        }
+        let mut nodes: Vec<(u32, String)> = fs::read_dir("/sys/class/kfd/kfd/topology/nodes")
+            .ok()?
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_str()?.parse::<u32>().ok()?;
+                Some((n, fs::read_to_string(e.path().join("properties")).ok()?))
+            })
+            .collect();
+        nodes.sort_by_key(|(n, _)| *n);
+        pick_amd_gpu(nodes.iter().map(|(_, p)| p.as_str()))
+    })
+    .clone()
+}
+
+/// Picks the AMD GPU from KFD node `properties` files, given in node order.
+fn pick_amd_gpu<'a>(nodes: impl Iterator<Item = &'a str>) -> Option<AmdGpu> {
+    let prop = |text: &str, key: &str| -> u64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    // CPU agents report gfx_target_version 0 and aren't counted by ROCR_VISIBLE_DEVICES.
+    let gpus: Vec<(u64, u64, u64)> = nodes
+        .map(|p| (prop(p, "gfx_target_version"), prop(p, "simd_count"), prop(p, "vendor_id")))
+        .filter(|(gfx, _, _)| *gfx != 0)
+        .collect();
+    let (index, &(gfx, _, _)) = gpus
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, vendor))| *vendor == 0x1002)
+        .max_by_key(|(i, (_, simds, _))| (*simds, std::cmp::Reverse(*i)))?;
+    // gfx_target_version is major*10000 + minor*100 + stepping; the name spells minor and
+    // stepping as hex digits (gfx90a is 90010, gfx1031 is 100301).
+    let gfx = format!("gfx{}{:x}{:x}", gfx / 10000, gfx / 100 % 100, gfx % 100);
+    Some(AmdGpu { gfx, index, count: gpus.len() })
+}
+
+/// `HSA_OVERRIDE_GFX_VERSION` for RDNA chips PyTorch ships no kernels for, pointing ROCm at
+/// a sibling of the same ISA that it does have (e.g. RX 6700 XT gfx1031 runs gfx1030 code).
+fn hsa_override(gfx: &str) -> Option<&'static str> {
+    const NATIVE: [&str; 9] = [
+        "gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1200", "gfx1201",
+    ];
+    if NATIVE.contains(&gfx) {
+        return None;
+    }
+    if gfx.starts_with("gfx103") {
+        Some("10.3.0")
+    } else if gfx.starts_with("gfx110") {
+        Some("11.0.0")
+    } else if gfx.starts_with("gfx115") {
+        Some("11.5.0")
+    } else if gfx.starts_with("gfx120") {
+        Some("12.0.0")
+    } else {
+        None
+    }
+}
+
+/// Points ROCm at the right AMD GPU for an AI Surround Python process. Leaves anything the
+/// user already set alone, and does nothing without an AMD GPU.
+fn apply_gpu_env(cmd: &mut Command) {
+    let Some(gpu) = amd_gpu() else { return };
+    let unset = |k: &str| env::var_os(k).is_none();
+    if gpu.count > 1 && unset("ROCR_VISIBLE_DEVICES") && unset("HIP_VISIBLE_DEVICES") {
+        cmd.env("ROCR_VISIBLE_DEVICES", gpu.index.to_string());
+    }
+    if let Some(v) = hsa_override(&gpu.gfx) {
+        if unset("HSA_OVERRIDE_GFX_VERSION") {
+            cmd.env("HSA_OVERRIDE_GFX_VERSION", v);
+        }
+    }
+    // MIOpen's exhaustive kernel search can stall the first encode for minutes.
+    if unset("MIOPEN_FIND_MODE") {
+        cmd.env("MIOPEN_FIND_MODE", "FAST");
+    }
+}
+
+/// The GPU PyTorch can use on this machine and the wheel index tag to install it from.
+/// NVIDIA wins when both are present.
+pub fn machine_gpu() -> Option<(GpuBackend, &'static str)> {
+    if let Some(tag) = nvidia_cuda().and_then(torch_cuda_index) {
+        return Some((GpuBackend::Cuda, tag));
+    }
+    amd_gpu().map(|_| (GpuBackend::Rocm, TORCH_ROCM_INDEX))
+}
+
+/// Which GPU backend the installed PyTorch was built for: `None` when it isn't installed,
+/// `Some(None)` for a CPU-only build. Reads `torch/version.py` instead of importing torch,
+/// so it's instant.
+pub fn torch_backend() -> Option<Option<GpuBackend>> {
     let venv = surround_home().join("venv");
     let candidates: Vec<PathBuf> = if cfg!(windows) {
         vec![venv.join("Lib").join("site-packages")]
@@ -347,14 +486,52 @@ pub fn torch_has_cuda() -> Option<bool> {
     let text = candidates
         .iter()
         .find_map(|sp| fs::read_to_string(sp.join("torch").join("version.py")).ok())?;
-    let cuda_line = text.lines().find(|l| l.trim_start().starts_with("cuda"))?;
-    Some(!cuda_line.contains("None"))
+    Some(parse_torch_backend(&text))
 }
 
-/// AI Surround is installed on CPU-only PyTorch although this machine has an NVIDIA GPU:
-/// running setup again swaps in the CUDA build.
+fn parse_torch_backend(version_py: &str) -> Option<GpuBackend> {
+    let set = |key: &str| {
+        version_py.lines().any(|l| {
+            l.trim_start()
+                .strip_prefix(key)
+                .filter(|rest| rest.starts_with([':', ' ', '=']))
+                .is_some_and(|rest| !rest.contains("None"))
+        })
+    };
+    if set("hip") || set("rocm") {
+        Some(GpuBackend::Rocm)
+    } else if set("cuda") {
+        Some(GpuBackend::Cuda)
+    } else {
+        None
+    }
+}
+
+/// Whether the installed PyTorch can use this machine's GPU (`None` when it isn't
+/// installed). A CUDA build on an AMD machine (or the other way round) counts as `false`,
+/// so setup swaps it.
+pub fn torch_has_gpu() -> Option<bool> {
+    let installed = torch_backend()?;
+    Some(match (installed, machine_gpu()) {
+        (None, _) => false,
+        (Some(b), Some((m, _))) => b == m,
+        (Some(_), None) => true,
+    })
+}
+
+/// The backend AI Surround runs on right now, for status text.
+pub fn active_gpu() -> Option<GpuBackend> {
+    if torch_has_gpu() == Some(true) {
+        torch_backend().flatten()
+    } else {
+        None
+    }
+}
+
+/// AI Surround is installed on a PyTorch build that can't use this machine's GPU (NVIDIA
+/// or AMD): running setup again swaps in the matching GPU build.
 pub fn gpu_upgrade_available() -> bool {
-    available() && torch_has_cuda() == Some(false) && nvidia_cuda().and_then(torch_cuda_index).is_some()
+    available() && torch_has_gpu() == Some(false) && machine_gpu().is_some()
 }
 
 /// Speaker layout of the sound server's default output, checked at most every few seconds
@@ -512,6 +689,7 @@ pub fn encode_file(input: &Path, output: &Path, layout: &Layout) -> Result<Encod
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_gpu_env(&mut cmd);
 
     #[cfg(unix)]
     unsafe {
@@ -621,7 +799,9 @@ pub fn encode_batch(dir: &Path, filenames: &[String], layout: &Layout) -> Result
     fs::write(&manifest, body).map_err(|e| e.to_string())?;
 
     let guard = crate::jobs::Guard::new(crate::jobs::Kind::Surround, format!("{} songs", filenames.len()));
-    let status = crate::proc::cmd(python())
+    let mut cmd = crate::proc::cmd(python());
+    apply_gpu_env(&mut cmd);
+    let status = cmd
         .arg("-I")
         .arg(&script)
         .arg("--batch")
@@ -730,7 +910,7 @@ impl SurroundEncoder {
     }
 }
 
-/// `itmp setup-surround`: installs the isolated AI Surround venv (HTDemucs + SciPy + PyTorch CUDA)
+/// `itmp setup-surround`: installs the isolated AI Surround venv (HTDemucs + SciPy + PyTorch CUDA/ROCm)
 /// and pre-downloads the 6-stem Transformer weights so encoding works immediately.
 pub fn setup() -> Result<(), String> {
     let home = surround_home();
@@ -750,7 +930,7 @@ pub fn setup() -> Result<(), String> {
         .status()
         .is_ok();
 
-    let upgrade_only = available() && torch_has_cuda() == Some(false);
+    let upgrade_only = available() && torch_has_gpu() == Some(false);
 
     if !python().is_file() {
         if has_uv {
@@ -762,34 +942,37 @@ pub fn setup() -> Result<(), String> {
     }
 
     // PyPI only ships CUDA-enabled torch for Linux x86_64; Windows gets a CPU-only build
-    // that never touches the GPU. With an NVIDIA GPU, install the CUDA build from
-    // PyTorch's own index that matches the driver.
-    if torch_has_cuda() != Some(true) {
-        if let Some(tag) = nvidia_cuda().and_then(torch_cuda_index) {
+    // that never touches the GPU, and nothing on PyPI runs on AMD. With an NVIDIA or AMD
+    // GPU, install the matching CUDA or ROCm build from PyTorch's own index. torchaudio is
+    // left out: Demucs doesn't need it and the ROCm/new CUDA indexes don't carry it.
+    if torch_has_gpu() != Some(true) {
+        if let Some((backend, tag)) = machine_gpu() {
             let index = format!("https://download.pytorch.org/whl/{tag}");
-            eprintln!("Installing GPU PyTorch ({tag}) for AI Surround...");
+            let label = backend.label();
+            eprintln!("Installing GPU PyTorch ({label}, {tag}) for AI Surround...");
+            let reinstall = torch_backend().is_some();
             let res = if has_uv {
                 let mut cmd = crate::proc::cmd("uv");
                 cmd.args(["pip", "install", "--python"])
                     .arg(python())
                     .args(["--index-url", &index]);
-                if torch_has_cuda() == Some(false) {
-                    cmd.args(["--reinstall-package", "torch", "--reinstall-package", "torchaudio"]);
+                if reinstall {
+                    cmd.args(["--reinstall-package", "torch"]);
                 }
-                cmd.args(["torch", "torchaudio"]);
+                cmd.arg("torch");
                 run(&mut cmd)
             } else {
                 let mut cmd = crate::proc::cmd(python());
                 cmd.args(["-m", "pip", "install", "--index-url", &index]);
-                if torch_has_cuda() == Some(false) {
+                if reinstall {
                     cmd.arg("--force-reinstall");
                 }
-                cmd.args(["torch", "torchaudio"]);
+                cmd.arg("torch");
                 run(&mut cmd)
             };
             if let Err(e) = res {
                 if upgrade_only {
-                    return Err(format!("GPU PyTorch ({tag}) install failed: {e}"));
+                    return Err(format!("GPU PyTorch ({label}, {tag}) install failed: {e}"));
                 }
                 eprintln!("GPU PyTorch install failed, falling back to CPU: {e}");
             }
@@ -797,9 +980,9 @@ pub fn setup() -> Result<(), String> {
     }
 
     if !upgrade_only {
-        // Omit torch/torchaudio when CUDA PyTorch is already installed so uv/pip doesn't
-        // replace the +cuXXX build with CPU wheels from PyPI.
-        let pkgs: &[&str] = if torch_has_cuda() == Some(true) {
+        // Omit torch when GPU PyTorch is already installed so uv/pip doesn't replace the
+        // +cuXXX/+rocmX.Y build with CPU wheels from PyPI.
+        let pkgs: &[&str] = if torch_backend().flatten().is_some() {
             &["scipy", "numpy", "demucs"]
         } else {
             &["torch", "torchaudio", "scipy", "numpy", "demucs"]
@@ -818,7 +1001,10 @@ pub fn setup() -> Result<(), String> {
 
     let script = home.join("surround51.py");
     fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
-    run(crate::proc::cmd(python()).arg("-I").arg(&script).arg("--warmup"))?;
+    let mut warmup = crate::proc::cmd(python());
+    warmup.arg("-I").arg(&script).arg("--warmup");
+    apply_gpu_env(&mut warmup);
+    run(&mut warmup)?;
 
     fs::write(ready_marker(), "htdemucs_6s\n").map_err(|e| e.to_string())?;
     Ok(())
@@ -836,6 +1022,44 @@ mod tests {
         assert_eq!(torch_cuda_index((13, 5)), Some("cu132"));
         assert_eq!(torch_cuda_index((12, 7)), Some("cu126"));
         assert_eq!(torch_cuda_index((11, 4)), None);
+    }
+
+    #[test]
+    fn picks_the_discrete_radeon_over_the_igpu_and_names_its_target() {
+        let cpu = "cpu_cores_count 16\nsimd_count 0\ngfx_target_version 0\nvendor_id 0\n";
+        let igpu = "simd_count 4\ngfx_target_version 100306\nvendor_id 4098\n";
+        let rx6700 = "simd_count 80\ngfx_target_version 100301\nvendor_id 4098\n";
+        let rx7900 = "simd_count 192\ngfx_target_version 110000\nvendor_id 4098\n";
+        let gpu = pick_amd_gpu([cpu, igpu, rx7900].into_iter()).unwrap();
+        assert_eq!(gpu, AmdGpu { gfx: "gfx1100".into(), index: 1, count: 2 });
+        let gpu = pick_amd_gpu([cpu, rx6700].into_iter()).unwrap();
+        assert_eq!((gpu.gfx.as_str(), gpu.index, gpu.count), ("gfx1031", 0, 1));
+        let mi = "simd_count 440\ngfx_target_version 90010\nvendor_id 4098\n";
+        assert_eq!(pick_amd_gpu([mi].into_iter()).unwrap().gfx, "gfx90a");
+        assert_eq!(pick_amd_gpu([cpu].into_iter()), None);
+    }
+
+    #[test]
+    fn overrides_only_rdna_chips_without_their_own_kernels() {
+        assert_eq!(hsa_override("gfx1030"), None);
+        assert_eq!(hsa_override("gfx1100"), None);
+        assert_eq!(hsa_override("gfx1201"), None);
+        assert_eq!(hsa_override("gfx1031"), Some("10.3.0"));
+        assert_eq!(hsa_override("gfx1036"), Some("10.3.0"));
+        assert_eq!(hsa_override("gfx1152"), Some("11.5.0"));
+        assert_eq!(hsa_override("gfx90c"), None);
+    }
+
+    #[test]
+    fn reads_the_backend_of_installed_torch() {
+        let cuda = "__version__ = '2.15.0+cu132'\ncuda: Optional[str] = '13.2'\nhip: Optional[str] = None\nrocm: Optional[str] = None\n";
+        let rocm = "__version__ = '2.14.1+rocm7.2'\ncuda: Optional[str] = None\nhip: Optional[str] = '7.2.26015'\nrocm: Optional[str] = '7.2'\n";
+        let cpu = "__version__ = '2.14.1+cpu'\ncuda: Optional[str] = None\nhip: Optional[str] = None\n";
+        let old = "__version__ = '2.5.0+rocm6.2'\ncuda = None\nhip = '6.2.41133'\n";
+        assert_eq!(parse_torch_backend(cuda), Some(GpuBackend::Cuda));
+        assert_eq!(parse_torch_backend(rocm), Some(GpuBackend::Rocm));
+        assert_eq!(parse_torch_backend(old), Some(GpuBackend::Rocm));
+        assert_eq!(parse_torch_backend(cpu), None);
     }
 
     #[test]

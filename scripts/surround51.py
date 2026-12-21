@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """AI-powered stereo -> surround encoder for ITMP ("AI Surround").
 
-Uses Meta's 6-stem Hybrid Transformer Demucs (`htdemucs_6s`) on CUDA (or CPU fallback)
+Uses Meta's 6-stem Hybrid Transformer Demucs (`htdemucs_6s`) on the GPU (NVIDIA CUDA or AMD ROCm,
+which PyTorch both exposes as the "cuda" device) with a CPU fallback
 to separate any song into vocals, drums, bass, guitar, piano, and other, then performs
 dynamic per-stem spatial localization (Mid/Side diffuseness, real-time stereo panning,
 zero-phase Linkwitz-Riley LFE crossover, Haas depth cues) and renders the speaker layout
@@ -293,20 +294,37 @@ def _progress_iter(items, cb):
     cb(1.0)
 
 
+_GPU = {"failed": False}
+
+
+def _torch_device(torch) -> str:
+    """"cuda" for NVIDIA and AMD (ROCm builds of PyTorch use the same device name), else "cpu"."""
+    if _GPU["failed"]:
+        return "cpu"
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _device_label(torch, device: str) -> str:
+    """Device name for the result JSON: "rocm" on AMD, "cuda" on NVIDIA, "cpu"."""
+    if device == "cuda" and getattr(torch.version, "hip", None):
+        return "rocm"
+    return device
+
+
 def separate_stems_ai(
     stereo_48k: np.ndarray,
     model_cache: dict,
     model_name: str = "htdemucs_6s",
     on_progress=None,
 ) -> Tuple[Dict[str, np.ndarray], str]:
-    """Runs Meta HTDemucs neural source separation on GPU (CUDA) or CPU.
+    """Runs Meta HTDemucs neural source separation on GPU (CUDA/ROCm) or CPU.
 
     `on_progress(frac)` is called as Demucs works through the song (0-1)."""
     import torch
     from demucs.apply import apply_model
     from demucs.pretrained import get_model
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = _torch_device(torch)
     key = (model_name, device)
     if key not in model_cache:
         model = get_model(model_name)
@@ -324,20 +342,31 @@ def separate_stems_ai(
     else:
         work = stereo_48k
 
-    wav_t = torch.from_numpy(work).unsqueeze(0).to(device)  # (1, 2, T)
     _install_demucs_progress()
     _DEMUCS_CB["fn"] = on_progress
     try:
-        with torch.no_grad():
-            est = apply_model(
-                model,
-                wav_t,
-                shifts=1,
-                split=True,
-                overlap=0.25,
-                progress=on_progress is not None,
-                device=device,
-            )[0]  # (S, 2, T)
+        try:
+            with torch.no_grad():
+                wav_t = torch.from_numpy(work).unsqueeze(0).to(device)  # (1, 2, T)
+                est = apply_model(
+                    model,
+                    wav_t,
+                    shifts=1,
+                    split=True,
+                    overlap=0.25,
+                    progress=on_progress is not None,
+                    device=device,
+                )[0]  # (S, 2, T)
+        except RuntimeError as e:
+            # A GPU PyTorch has no kernels for (e.g. an unsupported Radeon), a driver
+            # problem or out of VRAM: finish this and later songs on the CPU instead.
+            if device == "cpu":
+                raise
+            print(f"GPU separation failed, using the CPU: {e}", file=sys.stderr, flush=True)
+            _GPU["failed"] = True
+            model_cache.pop(key, None)
+            torch.cuda.empty_cache()
+            return separate_stems_ai(stereo_48k, model_cache, model_name, on_progress)
     finally:
         _DEMUCS_CB["fn"] = None
     est_np = est.detach().cpu().numpy().astype(np.float32, copy=False)
@@ -360,7 +389,7 @@ def separate_stems_ai(
             stem = np.concatenate([stem, pad], axis=-1)
         stems[name] = stem
 
-    return stems, device
+    return stems, _device_label(torch, device)
 
 
 def _mix_bed(orig_48k: np.ndarray, stems: Dict[str, np.ndarray], sr: int = TARGET_SR) -> np.ndarray:
@@ -672,9 +701,9 @@ def main() -> int:
         import torch
         from demucs.pretrained import get_model
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = _torch_device(torch)
         get_model("htdemucs_6s")
-        print(json.dumps({"status": "ready", "model": "htdemucs_6s", "device": device}))
+        print(json.dumps({"status": "ready", "model": "htdemucs_6s", "device": _device_label(torch, device)}))
         return 0
 
     if args.batch:
