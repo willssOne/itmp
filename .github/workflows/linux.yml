@@ -1,0 +1,32 @@
+name: Linux build
+on:
+  push:
+    tags: ["v*"]
+    branches: ["release/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libxcb1-dev libssl-dev libzstd-dev libclang-dev libx11-xcb-dev libxkbcommon-dev libxi-dev libxrandr-dev
+      - name: Test and build
+        run: |
+          cargo test --locked --release --bin pear-music
+          cargo build --locked --release --bin pear-music
+          cp target/release/pear-music pear-music-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pear-music-linux-x86_64
+          path: pear-music-linux-x86_64
+          if-no-files-found: error
