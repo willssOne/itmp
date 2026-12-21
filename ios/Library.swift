@@ -464,6 +464,7 @@ struct Songs: View {
                     }
                     Menu("More actions", systemImage: "ellipsis.circle") {
                         Button("Play next", systemImage: "text.insert") { player.enqueueAll(urls) }
+                        Button("Play last", systemImage: "text.append") { player.enqueueAll(urls, last: true) }
                         Button("Save as playlist", systemImage: "plus") {
                             draft = PlaylistDraft(keys: urls.map(\.key))
                         }
@@ -503,6 +504,7 @@ struct TrackRows: View {
                 Menu {
                     Button(player.liked(url) ? "Unlove" : "Love", systemImage: "heart") { player.love(url) }
                     Button("Play next", systemImage: "text.insert") { player.enqueue(url) }
+                    Button("Play last", systemImage: "text.append") { player.enqueueAll([url], last: true) }
                     Button("Edit Song", systemImage: "pencil") { editing = url }
                     Menu("Add to playlist") {
                         if player.state.lists.isEmpty { Text("Create a playlist in Library first") }

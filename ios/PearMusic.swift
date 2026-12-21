@@ -519,24 +519,33 @@ final class Player: NSObject, ObservableObject {
 
     private func crossfadeTick() {
         // A-B loops and end-of-song sleep timers both need the current track to stay put, so no overlap.
-        guard crossfade > 0, playing, !fading, file != nil, duration > 0, devices.active == nil,
+        guard let current, playing, !fading, file != nil, duration > 0, devices.active == nil,
               activeLoop == nil, !sleepAtSongEnd, let url = upcomingURL(), url != attempted else { return }
-        guard duration - position <= min(crossfade, duration / 2) else { return }
-        if !beginCrossfade(url) { attempted = url }
+        let custom = state.mixes?[current.key]?[url.key]
+        guard custom != nil || crossfade > 0 else { return }
+        let mix = custom ?? SongMix(length: crossfade, fadeOut: .linear, fadeIn: .linear)
+        let overlap = min(mix.length, duration / 2)
+        let remaining = duration - position
+        let tail = min(mix.skipOutro, duration - overlap)
+        guard remaining <= overlap + tail, remaining > 0 else { return }
+        if !beginCrossfade(url, mix: mix, remaining: remaining) { attempted = url }
     }
 
     /// The track that follows the current one, or nil when playback would stop or repeat the same song.
-    private func upcomingURL() -> URL? {
+    func upcomingURL() -> URL? {
         guard repeatMode != 2, let current, let index = queue.firstIndex(of: current), !queue.isEmpty else { return nil }
         if repeatMode == 0 && index == queue.count - 1 { return nil }
         return queue[(index + 1) % queue.count]
     }
 
     /// Starts `url` on the idle deck and ramps the two decks' volumes over the overlap.
-    private func beginCrossfade(_ url: URL) -> Bool {
+    private func beginCrossfade(_ url: URL, mix: SongMix, remaining: Double) -> Bool {
         guard let next = try? AVAudioFile(forReading: url), next.length > 0,
               next.length <= Int64(UInt32.max) else { return false }
-        let overlap = min(crossfade, duration / 2)
+        let hz = next.processingFormat.sampleRate
+        let plan = mix.bounded(outgoing: duration, incoming: Double(next.length) / hz)
+        let offset = AVAudioFramePosition(plan.skipIntro * hz)
+        let overlap = min(plan.length, remaining)
         let seconds = overlap / Double(max(rate, 0.25))
         let outgoing = live
         let incoming = 1 - live
@@ -548,7 +557,7 @@ final class Player: NSObject, ObservableObject {
         deck.stop()
         connect(incoming, format: next.processingFormat)
         deck.volume = 0
-        deck.scheduleSegment(next, startingFrame: 0, frameCount: AVAudioFrameCount(next.length),
+        deck.scheduleSegment(next, startingFrame: offset, frameCount: AVAudioFrameCount(next.length - offset),
                              at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.generation == token, self.playing else { return }
@@ -558,14 +567,14 @@ final class Player: NSObject, ObservableObject {
         deck.play()
         file = next
         current = url
-        base = 0
+        base = Double(offset) / hz
         started = Date()
         fading = true
         startedTrack(url)
         fader.run(from: [decks[outgoing].volume, 0], to: [0, 1], seconds: seconds,
                   apply: { [weak self] levels in
-                      self?.decks[outgoing].volume = levels[0]
-                      self?.decks[incoming].volume = levels[1]
+                      self?.decks[outgoing].volume = plan.fadeOut.gain(levels[0])
+                      self?.decks[incoming].volume = plan.fadeIn.gain(levels[1])
                   },
                   done: { [weak self] in
                       self?.fading = false

@@ -50,6 +50,8 @@ struct Listening: View {
     @State private var mode = 0
     @State private var tuning = false
     @State private var saving = false
+    @State private var pair: MixPair?
+    @State private var clearing = false
     @State private var playlist = ""
     @State private var browse: BrowseTarget?
     var body: some View {
@@ -71,6 +73,7 @@ struct Listening: View {
             }
         }.preferredColorScheme(.dark).tint(.white)
             .environment(\.openBrowse, { browse = $0 })
+            .sheet(item: $pair) { MixEditor(player: player, pair: $0) }
             .sheet(isPresented: $tuning) { Sound(player: player) }
             .sheet(item: $browse) { BrowseSheet(player: player, target: $0) }
             .onChange(of: player.current) { _, value in if value == nil { dismiss() } }
@@ -194,7 +197,15 @@ struct Listening: View {
     var queue: some View {
         VStack {
             HStack {
-                Button("Save playlist") { saving = true }
+                Menu("Queue", systemImage: "ellipsis.circle") {
+                    Button("Save playlist", systemImage: "plus") { saving = true }
+                    Button("Crossfade settings", systemImage: "slider.horizontal.3") { tuning = true }
+                    Button("Clear upcoming songs", role: .destructive) { clearing = true }
+                }
+                if let from = player.current, let to = player.upcomingURL(), from != to {
+                    Button(player.state.mixes?[from.key]?[to.key] == nil ? "Mix" : "Edit mix",
+                           systemImage: "waveform") { pair = MixPair(from: from, to: to) }
+                }
                 Spacer()
                 EditButton()
             }
@@ -214,7 +225,16 @@ struct Listening: View {
                         player.save()
                     }
             }.listStyle(.plain).scrollContentBackground(.hidden)
-        }.alert("Save queue", isPresented: $saving) {
+        }
+        .confirmationDialog("Clear upcoming songs?", isPresented: $clearing, titleVisibility: .visible) {
+            Button("Clear upcoming songs", role: .destructive) {
+                if let current = player.current, let index = player.queue.firstIndex(of: current) {
+                    player.queue.removeSubrange((index + 1)...)
+                    player.save()
+                }
+            }
+        }
+        .alert("Save queue", isPresented: $saving) {
             TextField("Playlist name", text: $playlist)
             Button("Save") {
                 if !playlist.isEmpty && player.state.lists[playlist] == nil {

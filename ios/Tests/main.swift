@@ -56,3 +56,16 @@ precondition(!draft.commit(to: &playlists))
 draft.name = " Drive "
 precondition(draft.commit(to: &playlists))
 precondition(playlists == ["Drive": ["a", "missing", "c", "b"], "Other": ["b"]])
+
+let shortMix = SongMix(length: 12, skipOutro: 80, skipIntro: 20).bounded(outgoing: 9, incoming: 6)
+precondition(shortMix.length == 3 && shortMix.skipIntro == 3 && shortMix.skipOutro == 6)
+var mixHistory = restored
+mixHistory.setMix(shortMix, from: "a", to: "b")
+let mixData = try JSONEncoder().encode(mixHistory)
+let loadedMix = try JSONDecoder().decode(History.self, from: mixData)
+precondition(loadedMix.mixes?["a"]?["b"] == shortMix && loadedMix.mixes?["b"] == nil)
+mixHistory.setMix(nil, from: "a", to: "b")
+precondition(mixHistory.mixes?.isEmpty == true)
+for curve in SongMix.Curve.allCases {
+    precondition(curve.gain(0) == 0 && abs(curve.gain(1) - 1) < 0.001)
+}

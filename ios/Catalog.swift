@@ -38,6 +38,7 @@ struct History: Codable {
     var offsets = [String:Double]()
     var hidden = Set<String>()
     var queue = [String]()
+    var mixes: [String: [String: SongMix]]?
     var last: String?
     var position = 0.0
     /// Lifetime listening seconds. Player.account() adds to it; the growth is also filed under today in `days`.
@@ -605,5 +606,45 @@ struct PlaylistDraft: Identifiable {
         if let original { lists[original] = nil }
         lists[trimmed] = keys
         return true
+    }
+}
+
+struct SongMix: Codable, Equatable {
+    enum Curve: String, Codable, CaseIterable {
+        case linear = "Linear"
+        case power = "Equal power"
+        case slow = "Slow start"
+
+        func gain(_ fraction: Float) -> Float {
+            let t = min(1, max(0, fraction))
+            switch self {
+            case .linear: return t
+            case .power: return sin(t * .pi / 2)
+            case .slow: return t * t
+            }
+        }
+    }
+
+    var length = 5.0
+    var skipOutro = 0.0
+    var skipIntro = 0.0
+    var fadeOut = Curve.power
+    var fadeIn = Curve.power
+
+    func bounded(outgoing: Double, incoming: Double) -> SongMix {
+        var mix = self
+        mix.length = min(max(0.5, length), outgoing / 2, incoming / 2)
+        mix.skipOutro = min(max(0, skipOutro), outgoing - mix.length)
+        mix.skipIntro = min(max(0, skipIntro), incoming - mix.length)
+        return mix
+    }
+}
+
+extension History {
+    mutating func setMix(_ mix: SongMix?, from: String, to: String) {
+        var pairs = mixes ?? [:]
+        pairs[from, default: [:]][to] = mix
+        if pairs[from]?.isEmpty == true { pairs[from] = nil }
+        mixes = pairs
     }
 }

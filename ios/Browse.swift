@@ -78,14 +78,15 @@ extension Player {
     }
 
     /// Adds songs after the current one, keeping their order.
-    func enqueueAll(_ urls: [URL]) {
+    func enqueueAll(_ urls: [URL], last: Bool = false) {
         guard let current else {
             if let first = urls.first { shuffle = false; play(first, in: urls) }
             return
         }
         let add = urls.filter { $0 != current }
-        queue.removeAll { add.contains($0) }
-        queue.insert(contentsOf: add, at: (queue.firstIndex(of: current) ?? -1) + 1)
+        let selected = Set(add)
+        queue.removeAll { selected.contains($0) }
+        queue.insert(contentsOf: add, at: last ? queue.count : (queue.firstIndex(of: current) ?? -1) + 1)
         save()
     }
 }
