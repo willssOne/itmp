@@ -21,7 +21,7 @@ What sets it apart: Cinema lyric videos, an EQ and effects, crossfade, listening
 ### Linux
 
 1. Download `pear-music-linux-x86_64` from the [latest release](https://github.com/willssOne/itmp/releases/latest).
-2. Install `yt-dlp ffmpeg curl` (and optionally `mpv`) from your package manager.
+2. Install `yt-dlp ffmpeg curl mpv` from your package manager.
 3. Run `chmod +x pear-music-linux-x86_64`, then start it. Needs glibc 2.35+ (Ubuntu 22.04 or newer).
 
 ### iPhone
@@ -34,6 +34,7 @@ Windows and Linux check for updates automatically.
 
 ## What you can do
 
+- **Stream on desktop** — Play an online song or add it to the queue. Pear buffers the audio as you listen and reuses cached portions when you seek or replay. Online songs still need a connection to resolve the source. Right-click a song and choose **Download for Offline Listening** to save the complete recording. Native crossfade and surround encoding require local files.
 - **Preview a song on desktop** — Right-click a song and choose **Preview first 10 seconds**. Use the download icon in the player to save the full song, or press × to stop. Previews stream through mpv without adding a file to your library. Playing another song ends the preview.
 
 - **Search & download**: find and download songs from YouTube Music and SoundCloud, open Spotify artist pages, and import Spotify playlists, CSV/JSON exports or local folders.
@@ -47,8 +48,8 @@ Windows and Linux check for updates automatically.
 ## FAQ
 
 - **Is it free?** Yes. It's open source under the MIT license.
-- **Where are my songs stored?** In a cache folder (`~/.local/share/itmp` by default), capped at 500 MB. Loved songs are never removed automatically.
-- **Why do I need mpv and yt-dlp?** yt-dlp finds and downloads songs. mpv handles playback on Windows and macOS; on Linux it's only needed for unlinked speed/pitch and some formats.
+- **Where are my songs stored?** The default Linux folder is `~/.local/share/itmp`. The `streams/` subfolder holds 256 KiB ranges or individual HLS segments. They share the playback cache limit (500 MB by default) with temporary songs. Downloads stay outside that limit.
+- **Why do I need mpv and yt-dlp?** yt-dlp finds and downloads songs. mpv handles playback on Windows and macOS; on Linux it handles online streams, previews, unlinked speed/pitch and some local formats.
 - **Does AI 5.1 surround help on headphones?** Not on stereo. It only plays the 5.1 version on 5.1 outputs; on stereo the original plays.
 
 ## Details
@@ -76,7 +77,7 @@ Windows and Linux check for updates automatically.
 - **10-band EQ & visualizer**: 10 octave bands (`31 Hz` to `16 kHz`, `-12` to `+12 dB`) gliding live to new settings, 9 presets, and a 60 fps audio-reactive visualizer (Bars, Mirror, Wave, Pulse).
 - **Crossfade** (Linux): up to 12 s, adjustable in Settings → Transitions. Smart mix reads each song's tempo, key, intro and outro, starts the next song on the beat and shortens the fade when songs clash. Beatmatch syncs the two tempos (pitch untouched) and swaps the bass like a DJ.
 - **Effects & vibes**: reverb, 8D, stereo width, vocal cut, loudness normalizer and tones (Lo-Fi, Underwater with adjustable cutoff and warmth, Club Bass, AM Radio), plus one-click vibes. Changes blend in instead of jumping.
-- **Light on the machine**: on Linux songs play in-process (no mpv running), and the GPU animates the interface, so idle and background CPU use stay low.
+- **Light on the machine**: on Linux most local songs play in-process (no mpv running), and the GPU animates the interface, so idle and background CPU use stay low.
 - **Speed & pitch**: `0.50x` to `2.00x`, up to an octave either way. Linked by default like a record player, or unlinked to change them separately. Lyrics stay in sync. Changing them separately needs mpv 0.40 or newer.
 - **AI 5.1 surround** (optional): `pear-music setup-surround` installs a Demucs-based upmixer that turns songs into Dolby Digital 5.1 AC-3 mixes.
 - **Queue, stats & scrobbling**: a Playing Next queue with history, listening stats (minutes, top artists, tracks, albums, streaks), and automatic Last.fm / ListenBrainz scrobbling.
@@ -92,7 +93,7 @@ Windows and Linux check for updates automatically.
 
 - Rust toolchain (`cargo`) to build, or grab a prebuilt Linux or Windows binary from [Releases](https://github.com/willssOne/itmp/releases)
 - Runtime tools:
-  - [`mpv`](https://mpv.io/) 0.40+ (playback on macOS and Windows; on Linux only for unlinked speed / pitch and formats the built-in engine can't play)
+  - [`mpv`](https://mpv.io/) 0.40+ (playback on macOS and Windows; on Linux for streaming, previews, unlinked speed / pitch and formats the built-in engine can't play)
   - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (song search & download)
   - [`ffmpeg`](https://ffmpeg.org/) (lyric envelope extraction & visualizer)
   - `curl` (lyrics, cover art, Spotify API; built into Windows 10/11)
@@ -222,7 +223,7 @@ pear-music repair           # restore lost or mangled song names (also runs at s
 | Key | Action |
 |---|---|
 | `Space` | Play / Pause |
-| `Enter` / Click | Play selected track (or download & play in Search / Spotify) |
+| `Enter` / Click | Play selected track (or stream from Search / Spotify) |
 | `n` / `b` | Next / Previous track |
 | `Left` / `Right` | Seek `-5s` / `+5s` (or click the progress bar) |
 | `+` / `-` | Volume up / down |
