@@ -263,9 +263,9 @@ impl Player {
         });
         let job = Job::from_spec(tr, None);
         let warm = job.clone();
+        let picked = self.selected_download(&job).is_some();
         div()
             .id(("spec", ix))
-            .when(self.selected_download(&job).is_some(), |d| d.bg(selected_bg()))
             .on_mouse_down(gpui::MouseButton::Right, self.remote_click(Job::from_spec(tr, None), cx))
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                 let job = warm.clone();
@@ -280,6 +280,7 @@ impl Player {
             .rounded(px(8.))
             .cursor_pointer()
             .when(ix % 2 == 1, |d| d.bg(hsla(0., 0., 1., 0.022)))
+            .when(picked, |d| d.bg(selected_bg()))
             .hover(|s| s.bg(hover()))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if ev.modifiers().shift {
@@ -369,10 +370,10 @@ impl Player {
         let (warm, warm_key) = (row.clone(), SharedString::from(format!("sr:{}", r.id)));
         let group = SharedString::from(format!("sr-g{ix}-{compact}"));
         let key = if compact { "sr-top" } else { "sr" };
+        let picked = self.selected_download(&row).is_some();
         div()
             .id((key, ix))
             .group(group.clone())
-            .when(self.selected_download(&row).is_some(), |d| d.bg(selected_bg()))
             .on_mouse_down(gpui::MouseButton::Right, self.remote_click(row, cx))
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                 let job = warm.clone();
@@ -386,6 +387,7 @@ impl Player {
             .rounded(px(8.))
             .cursor_pointer()
             .when(!compact && ix % 2 == 1, |d| d.bg(hsla(0., 0., 1., 0.022)))
+            .when(picked, |d| d.bg(selected_bg()))
             .when(!compact && self.row_picked && self.eng.search_state.selected() == Some(ix), |d| d.bg(selected_bg()))
             .hover(|s| s.bg(hover()))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
