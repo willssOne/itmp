@@ -295,6 +295,8 @@ pub struct Player {
     new_pl_spotify: bool,
     /// A pane divider being dragged (see `resize.rs`).
     pane_drag: Option<resize::PaneDrag>,
+    /// Width of the window's contents, set as the root renders.
+    window_w: Cell<f32>,
     /// The playlist cover editor, while open (see `cover.rs`).
     cover_ed: Option<cover::CoverEditor>,
     /// Where the playlist page wants its moving cover painted, and the next wake for its frames.
@@ -582,6 +584,7 @@ impl Player {
             popover_pending_file: None,
             new_pl_spotify: false,
             pane_drag: None,
+            window_w: Cell::new(0.),
             cover_ed: None,
             cover_slot: Default::default(),
             cover_wake: Cell::new(None),
@@ -2065,6 +2068,7 @@ impl Render for Player {
             // Keeps the frames coming until the slide settles.
             self.elapsed();
         }
+        self.window_w.set(f32::from(window.viewport_size().width));
         let show_panel = self.panel_shown();
         let (side_w, panel_w) = (self.sidebar_w(), self.panel_w());
         // Forget icons of panes that aren't shown this frame (and the root's own, redone below).

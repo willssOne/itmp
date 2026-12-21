@@ -369,8 +369,13 @@ impl Player {
                     .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::Settings, cx))),
             )
             .child(icon_button("nav-import", "inbox", 14., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::Import, cx))))
-            .child(icon_button("nav-palette", "command", 14., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::OpenCommandPalette, cx))))
-            .child(icon_button("nav-help", "help", 14., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleHelp, cx))));
+            // A narrow sidebar has no room for all three.
+            .when(self.sidebar_w() >= 178., |d| {
+                d.child(icon_button("nav-palette", "command", 14., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::OpenCommandPalette, cx))))
+            })
+            .when(self.sidebar_w() >= 206., |d| {
+                d.child(icon_button("nav-help", "help", 14., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleHelp, cx))))
+            });
 
         // Download activity, pinned to the bottom of the sidebar.
         let dl = self.eng.active_job.as_ref().map(|j| (j.label(), self.eng.jobs.len()));
