@@ -469,12 +469,14 @@ fn parse_flat_ytdlp_lines(stdout: &str, default_yt_thumb: bool) -> Vec<SearchRes
         // Channels and playlists come back without a duration; they can't be played.
         if parts.len() >= 4 && parts[1].trim() != "NA" {
             let id = parts[0].trim().to_string();
+            if id.is_empty() || id == "NA" { continue; }
             let raw_url = parts
                 .get(5)
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty() && *s != "NA")
                 .map(str::to_string)
                 .unwrap_or_default();
+            if !default_yt_thumb && raw_url.is_empty() { continue; }
             let thumb = parts
                 .get(4)
                 .map(|s| s.trim())
@@ -652,13 +654,14 @@ fn has_strong_match(query: &str, results: &[SearchResult]) -> bool {
             return false;
         }
         let (title, artist) = r.song_name();
-        let combined = format!("{title} {artist} {}", r.album);
+        // Album credits can mention the original performer of a cover.
+        let combined = format!("{title} {artist}");
         let words = folded_words(&combined);
         let norm = names::norm(&combined);
         let all_match = q_tokens
             .iter()
             .all(|t| query_token_matches(t, &words, &norm));
-        if all_match && q_tokens.iter().all(|t| folded_words(&format!("{title} {artist}")).contains(t)) {
+        if all_match {
             return r.plays >= 1_000 || r.official_audio;
         }
         // Handle non-Latin official titles (e.g. "yoasobi idol" -> "アイドル" by YOASOBI).
@@ -721,7 +724,7 @@ fn score_search_candidate(item: &SearchResult, source_rank: usize, query: &str) 
     {
         score += 150;
     }
-    if item.source_label() == Some("SoundCloud") && matches!(item.seconds(), 1..=90) {
+    if item.source_label() == Some("SoundCloud") && matches!(item.seconds(), 29..=31 | 89..=91) {
         score -= 95;
     }
     if item.official_audio {
@@ -759,14 +762,15 @@ fn rank_and_dedupe_songs(query: &str, items: Vec<(usize, SearchResult)>) -> Vec<
         let key = names::title_key(&title, &artist);
         let dur = item.seconds();
         let dup = out.iter().any(|existing| {
-            if existing.id == item.id && existing.url == item.url {
+            if !item.id.is_empty() && existing.id == item.id {
                 return true;
             }
             let (et, ea) = existing.song_name();
             !key.is_empty()
                 && names::title_key(&et, &ea) == key
-                && (artist.is_empty() || ea.is_empty() || names::same_artist(&ea, &artist))
-                && existing.seconds().abs_diff(dur) <= 8
+                && names::same_lead(&ea, &artist)
+                && existing.seconds() > 0 && dur > 0
+                && crate::cache::duration_matches(existing.seconds(), dur)
         });
         if !dup {
             out.push(item);
@@ -1268,7 +1272,7 @@ fn score_song_match(hit: &SearchResult, title: &str, artist: &str, dur: u64) -> 
     }
     if !crate::cache::duration_matches(dur, hit.seconds()) { return None; }
     if dur > 0 && hit.seconds() == 0 { return None; }
-    if dur == 0 && hit.source_label() == Some("SoundCloud") && matches!(hit.seconds(), 1..=90) {
+    if dur == 0 && hit.source_label() == Some("SoundCloud") && matches!(hit.seconds(), 29..=31 | 89..=91) {
         return None;
     }
 
@@ -1284,6 +1288,7 @@ fn score_song_match(hit: &SearchResult, title: &str, artist: &str, dur: u64) -> 
     }
 
     let wanted = names::fold_str(&format!("{title} {artist}"));
+    if is_unrequested_junk(hit, &wanted) { return None; }
     score -= unrequested_variant_penalty(hit, &wanted);
 
     if hit.official_audio {

@@ -104,6 +104,10 @@ fn album_alias_key(artist: &str, album: &str) -> String {
 }
 
 fn search_key(query: &str) -> String {
+    let query = query.trim();
+    if query.starts_with("https://") || query.starts_with("http://") {
+        return query.to_owned();
+    }
     query
         .trim()
         .split_whitespace()
@@ -411,6 +415,13 @@ impl MetaCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_cache_preserves_case_sensitive_recording_ids() {
+        assert_ne!(search_key("https://music.youtube.com/watch?v=AbC"),
+                   search_key("https://music.youtube.com/watch?v=abc"));
+        assert_eq!(search_key("Video Games"), search_key("video games"));
+    }
 
     #[test]
     fn persists_artist_and_album_caches_across_reloads() {
