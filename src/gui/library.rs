@@ -8,7 +8,7 @@ use gpui::{
     ObjectFit, ScrollWheelEvent, SharedString, Window,
 };
 
-use super::{bar::bounds_probe_h, fade_up, overlays::PopKind, style::*, Player};
+use super::{bar::bounds_probe_h, fade_up, overlays::PopKind, style::*, CompletionKind, Player};
 use crate::{ButtonAction, View};
 
 pub(super) const ROW_H: f32 = 54.;
@@ -104,7 +104,11 @@ impl Player {
             self.pill.1 = 0.;
             return false;
         };
-        let Some(&(y, h)) = self.pill_target.borrow().get(key) else { return false };
+        // Settings highlights itself and has no spot in the list.
+        let Some(&(y, h)) = self.pill_target.borrow().get(key) else {
+            self.pill.1 = 0.;
+            return false;
+        };
         if self.pill.0 < 0. || self.pill.1 <= 0. || reduced_motion() {
             self.pill = (y, h);
             return false;
@@ -147,6 +151,84 @@ impl Player {
             .child(icon("search").size(px(13.)).text_color(text2()))
             .child(div().flex_1().min_w_0().text_size(px(13.)).child(self.search.clone()));
 
+        let suggestions = focused.then(|| {
+            let rows = self.completions(cx);
+            let mut menu = div().flex().flex_col().gap(px(2.)).px(px(12.)).text_size(px(12.));
+            if !rows.is_empty() && self.search.read(cx).text().trim().is_empty() {
+                menu = menu.child(div().flex().justify_between().py(px(6.)).text_color(text3())
+                    .child("Recent searches")
+                    .child(div().id("forget-searches").cursor_pointer().child("Clear")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.eng.forget_searches();
+                            this.suggestion_index = None;
+                            cx.notify();
+                        }))));
+            }
+            // The sidebar without the paddings, the artwork and the gap next to it.
+            let label_w = (self.sidebar_w() - 24. - 10. - 30. - 9.).max(0.);
+            for (i, c) in rows.into_iter().enumerate() {
+                let pick = c.clone();
+                let thumb = c
+                    .thumb
+                    .as_deref()
+                    .filter(|u| !u.is_empty())
+                    .and_then(|u| self.eng.thumbs.get(&format!("url:{u}")).cloned());
+                let art: AnyElement = match thumb {
+                    Some(p) => img(p)
+                        .size(px(30.))
+                        .flex_none()
+                        .when(c.round, |i| i.rounded_full())
+                        .when(!c.round, |i| i.rounded(px(5.)))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                    None => match c.kind {
+                        CompletionKind::Recent => div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.))
+                            .rounded(px(5.))
+                            .bg(hsla(0., 0., 1., 0.06))
+                            .child(icon("search").size(px(13.)).text_color(text3()))
+                            .into_any_element(),
+                        CompletionKind::Artist => art_placeholder_icon(30., 15., "mic-artist").into_any_element(),
+                        CompletionKind::Song => art_placeholder_icon(30., 5., "note").into_any_element(),
+                        CompletionKind::Album => art_placeholder_icon(30., 5., "disc").into_any_element(),
+                    },
+                };
+                menu = menu.child(
+                    div()
+                        .id(("completion", i))
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .rounded(px(6.))
+                        .px(px(5.))
+                        .py(px(4.))
+                        .cursor_pointer()
+                        .when(self.suggestion_index == Some(i), |d| d.bg(selected_bg()))
+                        .hover(|d| d.bg(hover()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick_completion(pick.clone(), window, cx);
+                        }))
+                        .child(art)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .child(div().text_size(px(12.)).child(ellipsize(&c.label, label_w, 12., cx)))
+                                .when(!c.meta.is_empty(), |d| {
+                                    d.child(div().text_size(px(10.5)).text_color(text3()).child(ellipsize(&c.meta, label_w, 10.5, cx)))
+                                }),
+                        ),
+                );
+            }
+            menu
+        });
         let side_top = self.side_top.clone();
         let mut list = div()
             .id("sidebar-scroll")
@@ -207,7 +289,18 @@ impl Player {
             );
 
         let n_pl = self.eng.lib.playlists.len();
-        list = list.child(
+        // Right-clicking anywhere in the section (header, gaps, the space below) offers to make one.
+        let mut section = div()
+            .id("pl-section")
+            .flex()
+            .flex_col()
+            .flex_grow()
+            .min_h(px(64.))
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_popover(PopKind::Playlists, ev.position, cx);
+            }));
+        section = section.child(
             div()
                 .flex()
                 .items_center()
@@ -224,12 +317,12 @@ impl Player {
             let active = eng_view(View::Playlist(i));
             let key = PL_KEYS.get(i).copied().unwrap_or("pl-x");
             let first = pl.tracks.iter().find(|f| self.eng.lib.entries.get(*f).is_some_and(|e| e.cover.is_some()));
-            let cover = first.and_then(|f| self.thumbs.get(&self.eng, f));
+            let cover = self.playlist_poster(i).or_else(|| first.and_then(|f| self.thumbs.get(&self.eng, f)));
             // Older album imports were stored as playlists named after the release.
             let album = pl.tracks.iter().filter_map(|f| self.eng.lib.entries.get(f))
                 .find(|e| !e.album.is_empty() && e.album == pl.name)
                 .map(|e| (super::browse::first_artist(&e.artist), e.album.clone()));
-            list = list.child(
+            section = section.child(
                 self.side_item_with_cover(("nav-pl", i), key, if album.is_some() { "album" } else { "playlist" }, pl.name.clone(), active, cover)
                     .when(album.is_some(), |d| self.linked(d, format!("sidebar-{i}").into(), cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -246,13 +339,13 @@ impl Player {
             );
         }
         if n_pl == 0 {
-            list = list.child(
+            section = section.child(
                 self.side_item("pl-new-row", "pl-new", "plus", "New Playlist".into(), false)
                     .text_color(text2())
                     .on_click(cx.listener(|this, _, _, cx| this.new_playlist(None, cx))),
             );
         }
-        list = list.child(div().h(px(12.)));
+        list = list.child(section.child(div().h(px(12.))));
 
         let footer = div()
             .flex()
@@ -280,8 +373,13 @@ impl Player {
                     .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::Settings, cx))),
             )
             .child(icon_button("nav-import", "inbox", 14., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::Import, cx))))
-            .child(icon_button("nav-palette", "command", 14., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::OpenCommandPalette, cx))))
-            .child(icon_button("nav-help", "help", 14., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleHelp, cx))));
+            // A narrow sidebar has no room for all three.
+            .when(self.sidebar_w() >= 178., |d| {
+                d.child(icon_button("nav-palette", "command", 14., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::OpenCommandPalette, cx))))
+            })
+            .when(self.sidebar_w() >= 206., |d| {
+                d.child(icon_button("nav-help", "help", 14., text2()).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleHelp, cx))))
+            });
 
         // Download activity, pinned to the bottom of the sidebar.
         let dl = self.eng.active_job.as_ref().map(|j| (j.label(), self.eng.jobs.len()));
@@ -333,12 +431,13 @@ impl Player {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(232.))
+            .w(px(self.sidebar_w()))
             .h_full()
             .bg(sidebar())
             .border_r_1()
             .border_color(separator())
             .child(div().p(px(12.)).pb(px(4.)).child(search_box))
+            .children(suggestions)
             .child(list)
             .children(activity)
             .child(footer)
@@ -347,6 +446,8 @@ impl Player {
     // ----- main area --------------------------------------------------------
 
     pub(super) fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A playlist page showing a moving cover records it again while laying out.
+        *self.cover_slot.borrow_mut() = None;
         let body: AnyElement = if self.page != super::browse::Page::Engine {
             self.render_page(cx)
         } else {
@@ -414,8 +515,8 @@ impl Player {
     }
 
     fn render_songs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let available = f32::from(window.viewport_size().width) - 232.
-            - if self.panel() == super::Panel::None || self.eng.view == View::Queue { 0. } else { 372. };
+        let available = f32::from(window.viewport_size().width) - self.sidebar_w()
+            - if self.panel_shown() { self.panel_w() } else { 0. };
         let compact = available < 590.;
         let narrow = available < 460.;
         let n = self.eng.track_list.len();
@@ -462,6 +563,18 @@ impl Player {
             })
             .child(icon("filter").size(px(12.)).text_color(text2()))
             .child(div().flex_1().min_w_0().text_size(px(12.5)).child(self.filter_q.clone()));
+        // Playlists show their cover beside the title (a custom one, else the first song's art).
+        let pl_cover = match self.eng.view {
+            View::Playlist(i) if !compact && self.page == super::browse::Page::Engine => {
+                let auto = self.eng.lib.playlists.get(i).and_then(|p| {
+                    let first = p.tracks.iter().find(|f| self.eng.lib.entries.get(*f).is_some_and(|e| e.cover.is_some()))?.clone();
+                    self.thumbs.get_large(&self.eng, &first)
+                });
+                Some(self.playlist_cover_tile(i, HEADER_H - 46., auto, cx))
+            }
+            _ => None,
+        };
+        let has_cover = pl_cover.is_some();
         let header = div()
             .absolute()
             .left_0()
@@ -470,9 +583,11 @@ impl Player {
             .h(px(HEADER_H))
             .px(px(32.))
             .pt(px(if compact { 10. } else { 34. }))
+            .when(has_cover, |d| d.pl(px(32. + HEADER_H - 46. + 22.)))
             .flex()
             .flex_col()
             .gap(px(4.))
+            .when_some(pl_cover, |d, c| d.child(div().absolute().left(px(32.)).top(px(36.)).child(c)))
             .child(div().when(compact, |d| d.pl(px(56.))).truncate().font_family(font_display()).text_size(px(30.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(self.list_title())))
             .child(div().text_size(px(13.)).text_color(text2()).child(subtitle))
             .child(
@@ -514,7 +629,7 @@ impl Player {
             .child(div().w(px(64.)).flex_none())
             .child(div().flex_1().min_w_0().child("Title"))
             .when(!narrow, |d| d.child(div().w(gpui::relative(0.3)).flex_none().child("Album")))
-            .when(!compact, |d| d.child(div().w(px(64.)).flex_none().flex().justify_end().pr(px(8.)).child("Plays")))
+            .when(!compact, |d| d.child(super::browse::streams_header()))
             .child(div().w(px(36.)).flex_none())
             .child(div().w(px(56.)).flex_none().flex().justify_end().child(icon("clock").size(px(12.)).text_color(text3())));
 
@@ -548,6 +663,7 @@ impl Player {
             let title_c = if is_cur { accent_h() } else { text() };
             let f_like = fname.clone();
             let f_queue = fname.clone();
+            let f_add = fname.clone();
             let f_menu = fname.clone();
             let group = SharedString::from(format!("row{ix}"));
 
@@ -567,8 +683,22 @@ impl Player {
                 .when(ix % 2 == 1, |d| d.bg(hsla(0., 0., 1., 0.022)))
                 .when(selected == Some(ix), |d| d.bg(selected_bg()))
                 .hover(|s| s.bg(hover()))
+                .when(e.stream.is_some(), |d| {
+                    let f = SharedString::from(fname.clone());
+                    d.on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                        let file = f.clone();
+                        this.hover_warm(f.clone(), *on, move |eng| eng.warm_file(&file), cx);
+                    }))
+                })
                 .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                     this.row_picked = true;
+                    if ev.modifiers().shift {
+                        let start = this.eng.track_state.selected().unwrap_or(ix);
+                        if let Some(files) = this.eng.track_list.get(start.min(ix)..=start.max(ix)) {
+                            this.pick_tracks(vec![], files.to_vec(), cx);
+                        }
+                        return;
+                    }
                     if ev.click_count() >= 2 {
                         this.play_row(ix, cx);
                     } else {
@@ -621,7 +751,7 @@ impl Player {
                         .child(self.artist_links(format!("row-ar{ix}"), &e.artist, 12., text2(), cx)),
                 )
                 .when(!narrow, |d| d.child(div().w(gpui::relative(0.3)).flex_none().pr(px(12.)).child(self.album_link(format!("row-al{ix}"), &e.artist, &e.album, 12.5, text2(), cx))))
-                .when(!compact, |d| d.child(super::browse::listen_cell(if self.eng.lib.ui.hide_listen_counts { None } else { self.listens.track(&e.artist, &e.title) })))
+                .when(!compact, |d| d.child(self.stream_cell(&e.artist, &e.title)))
                 .child(
                     div()
                         .w(px(36.))
@@ -645,6 +775,11 @@ impl Player {
                                 })),
                         ),
                 )
+                .child(icon_button(("playlist-add", ix), "playlist", 14., text2())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pick_tracks(vec![], vec![f_add.clone()], cx);
+                    })))
                 .child(
                     div()
                         .w(px(56.))

@@ -30,6 +30,8 @@ pub enum PopKind {
     Remote(Box<crate::Job>),
     /// Right-click on a playlist in the sidebar.
     Playlist(usize),
+    /// Right-click on the sidebar's Playlists section, away from a playlist.
+    Playlists,
     /// Library sort order.
     Sort,
     /// Toolbar "…": Cinema, Studio, Replay and other full-window experiences.
@@ -160,6 +162,8 @@ impl Player {
     pub(super) fn open_ctx_menu(&mut self, file: String, pos: Point<Pixels>, cx: &mut Context<Self>) {
         self.popover = None;
         clear_sole_hover();
+        // A menu on a song is often followed by Play: get an online one ready meanwhile.
+        self.eng.warm_file(&file);
         self.ctx_menu = Some(CtxMenu { pos, file, epoch: self.modal_epoch + self.view_epoch * 7 + 1 });
         self.modal_epoch += 1;
         cx.notify();
@@ -168,6 +172,9 @@ impl Player {
     pub(super) fn open_popover(&mut self, kind: PopKind, pos: Point<Pixels>, cx: &mut Context<Self>) {
         self.ctx_menu = None;
         clear_sole_hover();
+        if let PopKind::Remote(job) = &kind {
+            self.eng.warm_job(job);
+        }
         self.modal_epoch += 1;
         self.popover = Some(Popover { pos, kind, epoch: self.modal_epoch });
         cx.notify();
@@ -211,6 +218,10 @@ impl Player {
         }
         if self.mix.is_some() {
             layer = layer.child(self.render_mix(cx));
+            any = true;
+        }
+        if self.cover_ed.is_some() {
+            layer = layer.child(self.render_cover_editor(window, cx));
             any = true;
         }
         if self.ctx_menu.is_some() {
@@ -394,9 +405,16 @@ impl Player {
                 "Paste your User Token from listenbrainz.org/settings.".into(),
                 "Connect",
             ),
+            InputMode::NewPlaylist if self.new_pl_spotify => (
+                "link",
+                "New Playlist",
+                "Paste a Spotify playlist or album link, or a .csv / .json export. The playlist takes its name.".into(),
+                "Import",
+            ),
             InputMode::NewPlaylist => ("playlist", "New Playlist", "Give your playlist a name.".into(), "Create"),
             _ => ("note", "", String::new(), "OK"),
         };
+        let new_pl = matches!(self.eng.input_mode, InputMode::NewPlaylist);
         let focused = self.prompt.focus_handle(cx).is_focused(window);
         let field = div()
             .flex()
@@ -440,7 +458,9 @@ impl Player {
                             .child(div().text_size(px(12.)).text_color(text2()).child(SharedString::from(hint))),
                     ),
             )
+            .when(new_pl, |d| d.child(self.new_playlist_tabs(cx)))
             .child(field)
+            .when(new_pl && self.new_pl_spotify, |d| d.child(self.spotify_picks(cx)))
             .child(
                 div()
                     .flex()
@@ -465,6 +485,112 @@ impl Player {
             .size_full()
             .child(self.scrim("prompt-scrim", cx, |p, cx| p.close_modal(cx)))
             .child(self.centered(pop_in(sheet, ("prompt-in", self.modal_epoch), 240), "prompt-sheet"))
+    }
+
+    /// New Playlist opened on its "From Spotify" tab.
+    pub(super) fn new_playlist_from_spotify(&mut self, cx: &mut Context<Self>) {
+        self.new_playlist(None, cx);
+        self.new_pl_spotify = true;
+    }
+
+    /// "From Spotify" in the New Playlist sheet: a link or export becomes a playlist named after it.
+    pub(super) fn import_spotify_playlist(&mut self, raw: String) {
+        let local = crate::downloader::expand_local_path(&raw);
+        if raw.contains("open.spotify.com/") || raw.starts_with("spotify:") || local.is_file() {
+            self.eng.start_smart_import(raw);
+        } else {
+            self.eng.set_notice("Paste a Spotify playlist or album link, or a .csv / .json export");
+        }
+    }
+
+    /// Empty / From Spotify switch at the top of the New Playlist sheet.
+    fn new_playlist_tabs(&mut self, cx: &mut Context<Self>) -> Div {
+        let tab = |id: &'static str, glyph: &'static str, label: &'static str, spotify: bool, on: bool, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .rounded(px(6.))
+                .text_size(px(12.5))
+                .cursor_pointer()
+                .when(on, |d| d.bg(hsla(0., 0., 1., 0.12)).font_weight(gpui::FontWeight::SEMIBOLD))
+                .when(!on, |d| d.text_color(text2()).hover(|s| s.bg(hover())))
+                .child(icon(glyph).size(px(13.)).text_color(if on { accent_h() } else { text3() }))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.new_pl_spotify = spotify;
+                    window.focus(&this.prompt.focus_handle(cx));
+                    cx.notify();
+                }))
+        };
+        let sp = self.new_pl_spotify;
+        div()
+            .flex()
+            .gap(px(3.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(hsla(0., 0., 1., 0.05))
+            .child(tab("npl-empty", "plus", "Empty", false, !sp, cx))
+            .child(tab("npl-spotify", "link", "From Spotify", true, sp, cx))
+    }
+
+    /// The Spotify playlists and albums the app knows about (account or linked), one click each.
+    fn spotify_picks(&mut self, cx: &mut Context<Self>) -> Div {
+        use crate::spotify::SpotifyCollectionKind as K;
+        let cols: Vec<(usize, String, usize, bool)> = self
+            .eng
+            .spotify_cols
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c.kind, K::Playlist { .. } | K::Album { .. } | K::PublicUrl { .. }))
+            .map(|(i, c)| (i, c.name.clone(), c.track_count, matches!(c.kind, K::Album { .. })))
+            .collect();
+        let heading = |t: &'static str| div().pt(px(2.)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text3()).child(t);
+        if cols.is_empty() {
+            let logged_in = self.eng.spotify.is_logged_in();
+            return div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().flex_1().text_size(px(12.)).text_color(text2()).child(if logged_in {
+                    "No Spotify playlists loaded yet. Refresh them in Settings → Spotify."
+                } else {
+                    "Log in to Spotify to pick from your own playlists."
+                }))
+                .child(soft_button("npl-sp-settings", Some("gear"), "Settings").on_click(cx.listener(|this, _, window, cx| {
+                    this.close_modal(cx);
+                    this.act(ButtonAction::Settings, cx);
+                    window.focus(&this.focus);
+                })));
+        }
+        let mut list = div().id("npl-sp-list").flex().flex_col().max_h(px(232.)).overflow_y_scroll();
+        for (i, name, n, album) in cols {
+            list = list.child(
+                div()
+                    .id(("npl-sp", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hover()))
+                    .child(icon(if album { "album" } else { "playlist" }).size(px(14.)).text_color(text2()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(SharedString::from(name)))
+                    .when(n > 0, |d| d.child(div().text_size(px(11.5)).text_color(text3()).child(format!("{n} songs"))))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_modal(cx);
+                        this.eng.start_spotify_import_collection(i);
+                        window.focus(&this.focus);
+                    })),
+            );
+        }
+        div().flex().flex_col().gap(px(4.)).child(heading("YOUR SPOTIFY")).child(list)
     }
 
     /// Spotify refused a playlist: say why in plain words and offer the ways that work.
@@ -587,9 +713,67 @@ impl Player {
             .child(self.centered(pop_in(sheet, ("imp-in", self.modal_epoch), 260), "imp-sheet"))
     }
 
+    pub(super) fn stats_panel(&self, cx: &mut Context<Self>) -> Div {
+        use crate::devstats::*;
+        let snap = snapshot();
+        let mut panel = Self::sheet(360.).absolute().right(px(16.)).top(px(56.))
+            .p(px(14.)).flex().flex_col().gap(px(6.)).text_size(px(12.)).text_color(text2())
+            .child(div().flex().justify_between().text_color(text())
+                .child(format!("Developer stats · {}s", snap.uptime.as_secs()))
+                .child(icon_button("stats-close", "x", 16., text2()).on_click(cx.listener(|this, _, _, cx| {
+                    this.show_stats = false;
+                    cx.notify();
+                }))));
+        if let Some(st) = snap.stream {
+            let ready = st.ready.iter().filter(|v| **v).count();
+            panel = panel.child(div().truncate().text_color(accent_h()).child(st.title))
+                .child(format!("{} · {} blocks ready of {}", st.format, ready, st.ready.len()))
+                .child(div().h(px(4.)).bg(hover()).child(div().h_full().bg(accent_h())
+                    .w(gpui::relative(ready as f32 / st.ready.len().max(1) as f32))))
+                .child(format!("{:.1} MiB · {:.0} kbps", st.length as f64 / 1048576., st.bytes_per_sec as f64 / 125.))
+                .child(format!("Resolve {} ms · First audio {} ms", st.resolve_ms, st.start_ms))
+                .child(st.complete_ms.map_or("Buffering…".into(), |ms| format!("Fully buffered in {ms} ms")));
+        }
+        panel = panel.child(format!("Network {:.1} MiB · Cache {:.1} MiB",
+            get(&NET_BYTES) as f64 / 1048576., get(&CACHE_BYTES) as f64 / 1048576.))
+            .child(format!("yt-dlp {} calls · {} URL cache hits", get(&YTDLP_CALLS), get(&RESOLVE_HITS)));
+        for job in crate::jobs::snapshot().into_iter().filter(|j| j.kind == crate::jobs::Kind::Download).take(2) {
+            let progress = job.frac.map_or(job.stage, |f| format!("{:.0}%", f * 100.));
+            panel = panel.child(div().truncate().child(format!("Download {progress} · {}", job.title)));
+        }
+        for (age, msg) in snap.events.into_iter().take(4) {
+            panel = panel.child(div().truncate().text_color(text3()).child(format!("{}s ago  {msg}", age.as_secs())));
+        }
+        panel
+    }
+
+    pub(super) fn pick_tracks(&mut self, jobs: Vec<crate::Job>, files: Vec<String>, cx: &mut Context<Self>) {
+        self.pending_jobs = jobs;
+        self.pending_files = files;
+        if self.eng.lib.playlists.is_empty() {
+            self.new_playlist(Some(String::new()), cx);
+        } else {
+            self.eng.input_mode = InputMode::AddToPlaylist(String::new());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn finish_playlist(&mut self, ix: usize, file: &str) {
+        if !file.is_empty() {
+            self.eng.add_file_to_playlist(ix, file);
+        } else if let Some(pl) = self.eng.lib.playlists.get(ix) {
+            let name = pl.name.clone();
+            self.eng.save_playlist_tracks(&name, std::mem::take(&mut self.pending_jobs),
+                std::mem::take(&mut self.pending_files));
+            self.download_selection.clear();
+            self.selection_anchor = None;
+        }
+    }
+
     fn render_playlist_picker(&mut self, file: String, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.eng.lib.entries.get(&file).map(|e| e.title.clone()).unwrap_or_default();
-        let mut list = div().flex().flex_col().p(px(6.));
+        let title = self.eng.lib.entries.get(&file).map(|e| e.title.clone()).unwrap_or_else(||
+            format!("{} selected", self.pending_files.len() + self.pending_jobs.len()));
+        let mut list = div().id("playlist-options").max_h(px(350.)).overflow_y_scroll().flex().flex_col().p(px(6.));
         for (i, pl) in self.eng.lib.playlists.iter().enumerate() {
             let f = file.clone();
             let has = pl.tracks.iter().any(|t| t == &file);
@@ -604,7 +788,7 @@ impl Player {
                     .rounded(px(8.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.eng.add_file_to_playlist(i, &f);
+                        this.finish_playlist(i, &f);
                         this.eng.input_mode = InputMode::Normal;
                         cx.notify();
                     }))
@@ -744,6 +928,7 @@ impl Player {
                 this.popover = None;
                 let mut job = job.clone();
                 match id {
+                    "playlist" => this.pick_tracks(vec![job], vec![], cx),
                     "preview" => this.eng.toggle_preview(job),
                     "artist" => this.goto_artist(&job.artist, cx),
                     "album" => this.goto_album(&job.artist, &job.album, cx),
@@ -751,7 +936,7 @@ impl Player {
                     _ => {
                         job.play = id == "play";
                         job.liked = id == "love";
-                        job.pick_playlist = id == "playlist";
+
                         job.enqueue = match id { "next" => Some(true), "queue" => Some(false), _ => None };
                         this.eng.request_track(job);
                     }
@@ -936,6 +1121,7 @@ impl Player {
             PopKind::Remote(ref job) => self.remote_menu(job, cx).into_any_element(),
             PopKind::Playback => self.playback_options(cx).into_any_element(),
             PopKind::Playlist(i) => self.playlist_menu(i, cx).into_any_element(),
+            PopKind::Playlists => self.playlists_menu(cx).into_any_element(),
             PopKind::Sort => self.sort_menu(cx).into_any_element(),
             PopKind::More => self.more_menu(cx).into_any_element(),
             PopKind::Jobs => self.jobs_panel().into_any_element(),
@@ -1015,6 +1201,22 @@ impl Player {
         m
     }
 
+    /// "New Playlist…" / "Import from Spotify…", shared by both sidebar menus.
+    fn new_playlist_items(menu: Div, cx: &mut Context<Self>) -> Div {
+        menu.child(Self::menu_item("plm-new", "plus", "New Playlist…", false).on_click(cx.listener(|this, _, _, cx| {
+            this.popover = None;
+            this.new_playlist(None, cx);
+        })))
+        .child(Self::menu_item("plm-spotify", "link", "Import from Spotify…", false).on_click(cx.listener(|this, _, _, cx| {
+            this.popover = None;
+            this.new_playlist_from_spotify(cx);
+        })))
+    }
+
+    fn playlists_menu(&mut self, cx: &mut Context<Self>) -> Div {
+        Self::new_playlist_items(Self::menu_shell(), cx)
+    }
+
     fn playlist_menu(&mut self, idx: usize, cx: &mut Context<Self>) -> Div {
         let name = self.eng.lib.playlists.get(idx).map(|p| p.name.clone()).unwrap_or_default();
         Self::menu_shell()
@@ -1034,12 +1236,18 @@ impl Player {
                 this.go(View::Playlist(idx), cx);
                 this.play_all(true, cx);
             })))
+            .child(Self::menu_item("plm-cover", "palette", "Change Cover…", false).on_click(cx.listener(move |this, _, _, cx| {
+                this.popover = None;
+                this.open_cover_editor(idx, cx);
+            })))
             .child(Self::menu_sep())
             .child(Self::menu_item("plm-del", "trash", "Delete Playlist", true).on_click(cx.listener(move |this, _, _, cx| {
                 this.popover = None;
                 this.eng.delete_playlist(idx);
                 cx.notify();
             })))
+            .child(Self::menu_sep())
+            .map(|m| Self::new_playlist_items(m, cx))
     }
 
     /// Speed / pitch / loop / sleep / lyric timing in one popover off the player bar.

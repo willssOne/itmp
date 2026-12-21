@@ -8,11 +8,13 @@
 mod activity;
 mod bar;
 mod browse;
+mod cover;
 mod edit;
 mod listens;
 mod cinema;
 mod devices;
 mod glyphs;
+mod home;
 mod imgcache;
 mod input;
 mod library;
@@ -21,6 +23,7 @@ mod overlays;
 mod pages;
 mod panes;
 mod queue;
+mod resize;
 mod settings;
 mod stats;
 mod studio;
@@ -40,9 +43,13 @@ use gpui::{
     SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
-use crate::{App as Engine, ButtonAction, Focus, InputMode, View};
+use crate::{cache::PageLink, App as Engine, ButtonAction, Focus, InputMode, View};
 use input::{InputEvent, TextInput};
 use style::*;
+
+/// Window zoom range (Ctrl + scroll, Ctrl +/-).
+const ZOOM_MIN: f32 = 0.5;
+const ZOOM_MAX: f32 = 2.0;
 
 actions!(
     itmp,
@@ -68,6 +75,7 @@ actions!(
         OpenSettings,
         OpenStats,
         OpenStudio,
+        ToggleStats,
         OpenCinema,
         NavForward,
         ToggleDownloads,
@@ -95,7 +103,10 @@ actions!(
         SelectUp,
         SelectDown,
         ExplainLyric,
-        CinemaHud
+        CinemaHud,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset
     ]
 );
 
@@ -200,10 +211,36 @@ fn is_prompt(m: &InputMode) -> bool {
     (2..=7).contains(&mode_key(m))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompletionKind {
+    Recent,
+    Artist,
+    Song,
+    Album,
+}
+
+#[derive(Clone)]
+pub(super) struct Completion {
+    pub(super) label: String,
+    pub(super) meta: String,
+    pub(super) query: String,
+    pub(super) thumb: Option<String>,
+    /// Draw the artwork as a circle (artist photos).
+    pub(super) round: bool,
+    /// Opens this page instead of searching.
+    pub(super) page: Option<PageLink>,
+    pub(super) kind: CompletionKind,
+}
+
 pub struct Player {
     eng: Engine,
     focus: FocusHandle,
     search: Entity<TextInput>,
+    suggestion_index: Option<usize>,
+    suggestion_timer: Option<gpui::Task<()>>,
+    /// The online song under the pointer, warmed after a short rest there.
+    warm_timer: Option<(SharedString, gpui::Task<()>)>,
+    buffer_polling: bool,
     /// Text field of the modal prompts (import, new playlist, logins).
     prompt: Entity<TextInput>,
     palette_q: Entity<TextInput>,
@@ -217,6 +254,10 @@ pub struct Player {
     /// Bumped to replay the entrance animation of views/panels/modals.
     view_epoch: usize,
     panel_epoch: usize,
+    show_stats: bool,
+    selection_anchor: Option<usize>,
+    pending_jobs: Vec<crate::Job>,
+    pending_files: Vec<String>,
     modal_epoch: usize,
     full_player: bool,
     full_epoch: usize,
@@ -251,6 +292,17 @@ pub struct Player {
     mix_cache: transitions::MixCache,
     /// Song to add to the playlist being created from a song's menu.
     popover_pending_file: Option<String>,
+    /// The New Playlist sheet is on its "From Spotify" tab.
+    new_pl_spotify: bool,
+    /// A pane divider being dragged (see `resize.rs`).
+    pane_drag: Option<resize::PaneDrag>,
+    /// Width of the window's contents, set as the root renders.
+    window_w: Cell<f32>,
+    /// The playlist cover editor, while open (see `cover.rs`).
+    cover_ed: Option<cover::CoverEditor>,
+    /// Where the playlist page wants its moving cover painted, and the next wake for its frames.
+    cover_slot: cover::CoverSlot,
+    cover_wake: Cell<Option<Instant>>,
     edit: edit::EditFx,
     /// Lyric lines with a Genius annotation: (lyrics file, annotations loaded, per line).
     genius_marks: Option<(String, bool, Vec<bool>)>,
@@ -261,6 +313,10 @@ pub struct Player {
     back: Vec<browse::NavState>,
     fwd: Vec<browse::NavState>,
     index: browse::LibIndex,
+    home: home::HomeState,
+    /// The lyrics panel has had a reason to open: a song was loaded, or its button was pressed.
+    /// Until then it would only be an empty column next to Home.
+    panel_woken: bool,
     listens: listens::Listens,
     /// Albums page sort: 0 recently added, 1 title, 2 artist.
     album_sort: u8,
@@ -329,6 +385,14 @@ pub struct Player {
     cine_fullscreen: bool,
     /// Presents the scene between redraws while the shaders animate it.
     gpu: Rc<GpuMotion>,
+    /// Touchpad pixels scrolled with Ctrl held, not yet turned into a zoom step.
+    zoom_wheel: f32,
+    /// Library artist page: where the page and its song list start (window y / page y), so
+    /// only the visible songs are built.
+    lar_page_y: Rc<Cell<f32>>,
+    lar_list_top: Rc<Cell<f32>>,
+    /// Library file for each of an artist's top songs, keyed by artist (see `top_saved`).
+    top_saved: std::collections::HashMap<String, ((usize, usize), Vec<Option<String>>)>,
     _poll: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -342,13 +406,46 @@ impl Player {
         let filter_q = cx.new(|cx| TextInput::new("Filter", cx));
         let lyrics_q = cx.new(|cx| TextInput::new("Artist and song name", cx));
         let mut subs = Vec::new();
+        let search_focus = search.focus_handle(cx);
+        subs.push(cx.on_focus(&search_focus, window, |_, _, cx| cx.notify()));
+        subs.push(cx.on_blur(&search_focus, window, |this, _, cx| {
+            this.suggestion_index = None;
+            this.suggestion_timer = None;
+            cx.notify();
+        }));
         subs.push(cx.subscribe_in(&search, window, |this, input, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Submit(q) => this.run_search(q.clone(), cx),
+            InputEvent::Submit(q) => {
+                match this.suggestion_index.and_then(|i| this.completions(cx).into_iter().nth(i)) {
+                    Some(c) => this.pick_completion(c, window, cx),
+                    None => this.submit_search(q.clone(), window, cx),
+                }
+            }
             InputEvent::Cancel => {
+                this.suggestion_timer = None;
+                this.suggestion_index = None;
+                this.eng.request_suggestions("");
                 input.update(cx, |i, cx| i.set_text("", cx));
                 window.focus(&this.focus);
+                cx.notify();
             }
-            _ => {}
+            InputEvent::Changed(q) => {
+                this.suggestion_index = None;
+                this.eng.outdate_suggestions();
+                let q = q.clone();
+                this.suggestion_timer = Some(cx.spawn(async move |player, cx| {
+                    cx.background_executor().timer(Duration::from_millis(180)).await;
+                    let _ = player.update(cx, |this, _| this.eng.request_suggestions(&q));
+                }));
+                cx.notify();
+            }
+            InputEvent::Up | InputEvent::Down => {
+                let n = this.completions(cx).len();
+                this.suggestion_index = match (ev, this.suggestion_index) {
+                    (InputEvent::Down, i) => Some(i.map_or(0, |i| i + 1)).filter(|&i| i < n),
+                    (_, i) => i.unwrap_or(n).checked_sub(1),
+                };
+                cx.notify();
+            }
         }));
         subs.push(cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit(text) => {
@@ -439,6 +536,7 @@ impl Player {
         focus.focus(window);
         let now = Instant::now();
         let mut eng = eng;
+        eng.prime_recent_art();
         eng.gui_mode = true;
         let last_view = eng.view.clone();
         let eng_dir = eng.dir.clone();
@@ -446,6 +544,10 @@ impl Player {
             eng,
             focus,
             search,
+            suggestion_index: None,
+            suggestion_timer: None,
+            warm_timer: None,
+            buffer_polling: false,
             prompt,
             palette_q,
             filter_q,
@@ -454,6 +556,10 @@ impl Player {
             lyrics_q_file: None,
             view_epoch: 0,
             panel_epoch: 0,
+            show_stats: false,
+            selection_anchor: None,
+            pending_jobs: Vec::new(),
+            pending_files: Vec::new(),
             modal_epoch: 0,
             full_player: false,
             full_epoch: 0,
@@ -481,6 +587,12 @@ impl Player {
             mix: None,
             mix_cache: Default::default(),
             popover_pending_file: None,
+            new_pl_spotify: false,
+            pane_drag: None,
+            window_w: Cell::new(0.),
+            cover_ed: None,
+            cover_slot: Default::default(),
+            cover_wake: Cell::new(None),
             edit: edit::EditFx::new(),
             genius_marks: None,
             genius_requested: Default::default(),
@@ -489,6 +601,8 @@ impl Player {
             back: Vec::new(),
             fwd: Vec::new(),
             index: browse::LibIndex::default(),
+            home: home::HomeState::default(),
+            panel_woken: false,
             listens: listens::Listens::new(&eng_dir),
             album_sort: 0,
             pill: (-1., 0.),
@@ -528,11 +642,52 @@ impl Player {
             was_cinema: false,
             cine_fullscreen: false,
             gpu: Default::default(),
+            zoom_wheel: 0.,
+            lar_page_y: Rc::new(Cell::new(0.)),
+            lar_list_top: Rc::new(Cell::new(0.)),
+            top_saved: Default::default(),
             _poll: poll,
             _subs: subs,
         };
         p.last_panel = p.panel();
+        let zoom = p.eng.lib.ui.zoom;
+        if zoom > 0. {
+            window.set_zoom(zoom.clamp(ZOOM_MIN, ZOOM_MAX));
+        }
         p
+    }
+
+    /// Steps the window zoom by `steps` tenths (0 resets to 100%) and remembers it.
+    fn zoom_step(&mut self, steps: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let now = window.zoom();
+        let next = if steps == 0 { 1. } else { ((now * 10.).round() + steps as f32) / 10. };
+        let next = next.clamp(ZOOM_MIN, ZOOM_MAX);
+        if (next - now).abs() > f32::EPSILON {
+            window.set_zoom(next);
+            self.eng.edit(|lib| lib.ui.zoom = if (next - 1.).abs() < 0.01 { 0. } else { next });
+        }
+        self.eng.set_notice(format!("Zoom {}%", (next * 100.).round() as i32));
+        cx.notify();
+    }
+
+    /// Ctrl + wheel zooms. Mouse wheels step once per notch; touchpads once per 60 px.
+    fn zoom_wheel(&mut self, ev: &gpui::ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let steps = match ev.delta {
+            gpui::ScrollDelta::Lines(l) => {
+                self.zoom_wheel = 0.;
+                if l.y > 0. { 1 } else if l.y < 0. { -1 } else { 0 }
+            }
+            gpui::ScrollDelta::Pixels(p) => {
+                // Deltas arrive in zoomed pixels; count them in screen pixels.
+                self.zoom_wheel += f32::from(p.y) * window.zoom();
+                let n = (self.zoom_wheel / 60.).trunc();
+                self.zoom_wheel -= n * 60.;
+                n as i32
+            }
+        };
+        if steps != 0 {
+            self.zoom_step(steps, window, cx);
+        }
     }
 
     fn is_playing(&self) -> bool {
@@ -549,7 +704,7 @@ impl Player {
     fn panel(&self) -> Panel {
         if self.eng.show_queue_pane {
             Panel::Queue
-        } else if self.eng.show_lyrics_pane {
+        } else if self.eng.show_lyrics_pane && self.panel_woken {
             Panel::Lyrics
         } else {
             Panel::None
@@ -591,6 +746,117 @@ impl Player {
         cx.notify();
     }
 
+    fn completions(&self, cx: &Context<Self>) -> Vec<Completion> {
+        use crate::search::SuggestEntity;
+        let input = self.search.read(cx).text();
+        let raw = input.trim().to_string();
+        let q = raw.to_lowercase();
+        let cap = if q.is_empty() { 7 } else { 8 };
+        let mut rows: Vec<Completion> = Vec::new();
+        let mut add = |c: Completion| {
+            if rows.len() >= cap || c.query.trim().is_empty() {
+                return;
+            }
+            if let Some(existing) = rows.iter_mut().find(|r| r.query.eq_ignore_ascii_case(&c.query)) {
+                // A catalog row upgrades a matching recent-search row with its artwork.
+                if existing.kind == CompletionKind::Recent && c.kind != CompletionKind::Recent {
+                    *existing = c;
+                }
+                return;
+            }
+            rows.push(c);
+        };
+        for recent in self.eng.lib.ui.recent_searches.iter()
+            .filter(|r| r.to_lowercase().starts_with(&q)).take(if q.is_empty() { 7 } else { 2 }) {
+            let art = self.eng.lib.ui.recent_art.get(&recent.to_lowercase());
+            let page = art.and_then(|a| a.page.clone());
+            add(Completion {
+                label: recent.clone(),
+                meta: match &page {
+                    Some(PageLink::Artist(_)) => "Artist".into(),
+                    Some(PageLink::Album { .. }) => "Album".into(),
+                    None if q.is_empty() => String::new(),
+                    None => "Recent search".into(),
+                },
+                query: recent.clone(),
+                thumb: art.map(|a| a.url.clone()),
+                round: art.is_some_and(|a| a.artist),
+                page,
+                kind: CompletionKind::Recent,
+            });
+        }
+        if !q.is_empty() {
+            for e in self.eng.suggestions.fitting(&raw) {
+                let c = match e {
+                    SuggestEntity::Artist { name, thumb } => Completion {
+                        label: name.clone(),
+                        meta: "Artist".into(),
+                        query: name.clone(),
+                        thumb: (!thumb.is_empty()).then(|| thumb.clone()),
+                        round: true,
+                        page: Some(PageLink::Artist(name.clone())),
+                        kind: CompletionKind::Artist,
+                    },
+                    SuggestEntity::Song(r) => {
+                        let (title, artist) = r.song_name();
+                        Completion {
+                            label: title.clone(),
+                            meta: format!("Song · {artist}"),
+                            query: format!("{title} {artist}"),
+                            thumb: (!r.thumbnail.is_empty()).then(|| r.thumbnail.clone()),
+                            round: false,
+                            page: None,
+                            kind: CompletionKind::Song,
+                        }
+                    }
+                    SuggestEntity::Album { id, title, artist, year, thumb } => Completion {
+                        label: title.clone(),
+                        meta: ["Album".to_string(), artist.clone(), year.clone()]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                        query: format!("{title} {artist}"),
+                        thumb: (!thumb.is_empty()).then(|| thumb.clone()),
+                        round: false,
+                        page: Some(PageLink::Album { id: *id, title: title.clone() }),
+                        kind: CompletionKind::Album,
+                    },
+                };
+                add(c);
+            }
+        }
+        rows
+    }
+
+    /// A suggestion was clicked or chosen with Enter: artists and albums open their page,
+    /// everything else is searched for.
+    fn pick_completion(&mut self, c: Completion, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = c.page else {
+            self.submit_search(c.query, window, cx);
+            return;
+        };
+        self.suggestion_timer = None;
+        self.suggestion_index = None;
+        self.search.update(cx, |field, cx| field.set_text("", cx));
+        window.focus(&self.focus);
+        let art = crate::cache::SearchArt { url: c.thumb.unwrap_or_default(), artist: c.round, page: Some(page.clone()) };
+        self.eng.remember_page(&c.query, art);
+        match page {
+            PageLink::Artist(name) => self.goto_artist(&name, cx),
+            PageLink::Album { id, title } => self.goto_album_id(id, &title, cx),
+        }
+    }
+
+    fn submit_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
+        if q.trim().is_empty() { return; }
+        self.suggestion_timer = None;
+        self.suggestion_index = None;
+        self.search.update(cx, |field, cx| field.set_text(q.clone(), cx));
+        window.focus(&self.focus);
+        self.run_search(q, cx);
+    }
+
     fn run_search(&mut self, q: String, cx: &mut Context<Self>) {
         let q = q.trim().to_string();
         if q.is_empty() {
@@ -611,6 +877,7 @@ impl Player {
 
     fn set_panel(&mut self, p: Panel, cx: &mut Context<Self>) {
         let next = if self.panel() == p { Panel::None } else { p };
+        self.panel_woken = true;
         self.eng.show_lyrics_pane = next == Panel::Lyrics;
         self.eng.show_queue_pane = next == Panel::Queue;
         cx.notify();
@@ -619,6 +886,9 @@ impl Player {
     fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.eng.input_mode = InputMode::Normal;
         self.eng.input_buf.clear();
+        self.pending_jobs.clear();
+        self.pending_files.clear();
+        self.popover_pending_file = None;
         cx.notify();
     }
 
@@ -634,12 +904,15 @@ impl Player {
                 InputMode::SpotifyAddUrl => self.eng.start_spotify_add_public_url(raw),
                 InputMode::LastFmCreds => self.eng.start_lastfm_login(raw),
                 InputMode::ListenBrainzToken => self.eng.start_listenbrainz_login(raw),
+                InputMode::NewPlaylist if self.new_pl_spotify => self.import_spotify_playlist(raw),
                 InputMode::NewPlaylist => {
                     if self.eng.create_playlist(&raw) {
-                        // "New Playlist…" from a song's menu also adds that song.
+                        // "New Playlist…" from a song's menu or a selection also adds those songs.
+                        let ix = self.eng.lib.playlists.len() - 1;
                         if let Some(f) = self.popover_pending_file.take() {
-                            let ix = self.eng.lib.playlists.len() - 1;
-                            self.eng.add_file_to_playlist(ix, &f);
+                            self.finish_playlist(ix, &f);
+                        } else if !self.pending_jobs.is_empty() || !self.pending_files.is_empty() {
+                            self.finish_playlist(ix, "");
                         }
                     }
                 }
@@ -647,6 +920,8 @@ impl Player {
             }
         }
         self.popover_pending_file = None;
+        self.pending_jobs.clear();
+        self.pending_files.clear();
         cx.notify();
     }
 
@@ -802,7 +1077,21 @@ impl Player {
         }
     }
 
-    fn run_test_step(&mut self, cx: &mut Context<Self>) {
+    /// Hover handler of an online song: resting on it gets it ready to play, so the click that
+    /// often follows starts at once. Passing over rows (or scrolling under the pointer) doesn't.
+    pub(super) fn hover_warm(&mut self, key: SharedString, on: bool, warm: impl FnOnce(&Engine) + 'static, cx: &mut Context<Self>) {
+        if on {
+            let task = cx.spawn(async move |player, cx| {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let _ = player.update(cx, |this, _| warm(&this.eng));
+            });
+            self.warm_timer = Some((key, task));
+        } else if self.warm_timer.as_ref().is_some_and(|(k, _)| *k == key) {
+            self.warm_timer = None;
+        }
+    }
+
+    fn run_test_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use browse::Page;
         let Some(step) = self.test_steps.pop_front() else { return };
         // Timestamps let scripts line measurements up with the steps.
@@ -821,6 +1110,24 @@ impl Player {
                     self.eng.play_filename(&f, true);
                 }
             }
+            "plmenu" => self.open_popover(overlays::PopKind::Playlists, gpui::point(px(120.), px(420.)), cx),
+            "newpl" if arg == "spotify" => self.new_playlist_from_spotify(cx),
+            "newpl" => self.new_playlist(None, cx),
+            // `cover:<playlist>,<file>`: the cover editor with that file picked.
+            "cover" => {
+                let (i, file) = arg.split_once(',').unwrap_or((arg, ""));
+                self.open_cover_editor(i.parse().unwrap_or(0), cx);
+                if !file.is_empty() {
+                    self.cover_set_source(file.into(), cx);
+                }
+            }
+            "coversave" => self.cover_save(cx),
+            // `resize:side,-60` / `resize:panel,100`: drags a pane divider.
+            "resize" => {
+                let (which, dx) = arg.split_once(',').unwrap_or((arg, "0"));
+                let edge = if which == "panel" { resize::Edge::Panel } else { resize::Edge::Sidebar };
+                self.test_drag(edge, dx.parse().unwrap_or(0.), window, cx);
+            }
             "seek" => self.seek_to(arg.parse().unwrap_or(30.)),
             // `end:20` seeks to 20 s before the end; `next:` queues a file name.
             "end" => self.seek_to((self.eng.pb.dur - arg.parse().unwrap_or(20.)).max(0.)),
@@ -832,13 +1139,41 @@ impl Player {
             "say" => eprintln!("  {:?} at {:.2}/{:.2}: {}", self.eng.player.current_file, self.eng.smooth_pos, self.eng.pb.dur, self.eng.status),
             "pause" => self.act(ButtonAction::PlayPause, cx),
             "search" => self.run_search(arg.to_string(), cx),
+            // Types into the search field, as the keyboard would (`type:` shows recent searches).
+            "type" => {
+                window.focus(&self.search.focus_handle(cx));
+                self.search.update(cx, |i, cx| {
+                    i.set_text(arg.to_string(), cx);
+                    cx.emit(InputEvent::Changed(arg.to_string()));
+                });
+            }
+            // Picks suggestion number `arg`, as a click would.
+            "pick" => {
+                if let Some(c) = self.completions(cx).into_iter().nth(arg.parse().unwrap_or(0)) {
+                    self.pick_completion(c, window, cx);
+                }
+            }
+            // Plays search result number `arg`, as a click would.
+            "hit" => {
+                if let Some(r) = self.eng.search_results.get(arg.parse().unwrap_or(0)) {
+                    let mut job = crate::Job::from_upload(r);
+                    job.play = true;
+                    self.eng.request_track(job);
+                }
+            }
             // Which search results have artwork on disk, per source (`thumbs:soundcloud`).
             "thumbs" => {
                 let rows: Vec<_> = self.eng.search_results.iter().filter(|r| r.url.contains(arg)).collect();
-                let ready = rows.iter().filter(|r| self.eng.thumbs.contains_key(&format!("yt:{}", r.id))).count();
+                let thumb_of = |r: &crate::downloader::SearchResult| {
+                    (!r.thumbnail.is_empty())
+                        .then(|| self.eng.thumbs.get(&format!("url:{}", r.thumbnail)).cloned())
+                        .flatten()
+                        .or_else(|| self.eng.thumbs.get(&format!("yt:{}", r.id)).cloned())
+                };
+                let ready = rows.iter().filter(|r| thumb_of(r).is_some()).count();
                 eprintln!("  thumbs {arg:?}: {ready}/{} loaded", rows.len());
                 for r in rows {
-                    let path = self.eng.thumbs.get(&format!("yt:{}", r.id));
+                    let path = thumb_of(r);
                     eprintln!("    {} | {:?} | {:?}", r.title, r.thumbnail, path);
                 }
             }
@@ -866,6 +1201,18 @@ impl Player {
                 }
             }
             "songs" => self.go(View::AllTracks, cx),
+            "scroll" => {
+                self.list.target = (self.list.target + arg.parse().unwrap_or(600.)).clamp(0., self.list.max());
+                self.notify_pane(panes::PaneKind::Main, cx);
+            }
+            "zoom" => {
+                let steps = match arg {
+                    "in" => 1,
+                    "out" => -1,
+                    _ => 0,
+                };
+                self.zoom_step(steps, window, cx);
+            }
             "full" => self.open_full_player(true, cx),
             "unfull" => self.open_full_player(false, cx),
             "cinema" => self.act(ButtonAction::OpenCinema, cx),
@@ -914,6 +1261,14 @@ impl Player {
             }
             "mixedit" => self.mix_test_open(cx),
             "more" => self.open_popover(overlays::PopKind::More, gpui::point(px(1300.), px(60.)), cx),
+            "pl" => self.go(View::Playlist(arg.parse().unwrap_or(0)), cx),
+            "stats" => self.act(ButtonAction::OpenStats, cx),
+            "statsinfo" => eprintln!(
+                "  stats view={:?} page={:?} summary={:?}",
+                self.eng.view,
+                self.page,
+                self.eng.stats_summary.as_ref().map(|s| (s.total_plays, s.total_secs as u64)),
+            ),
             "back" => self.nav_back(cx),
             "quit" => cx.quit(),
             _ => {}
@@ -946,6 +1301,29 @@ impl Player {
 
     // ----- per-frame engine tick + animation ---------------------------------
 
+    /// While a song is being made ready, looks for it every few milliseconds: between frames
+    /// the heartbeat alone would leave it waiting for up to a quarter of a second.
+    fn poll_while_buffering(&mut self, cx: &mut Context<Self>) {
+        if self.buffer_polling || self.eng.play_when_ready.is_none() {
+            return;
+        }
+        self.buffer_polling = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(10)).await;
+            let more = this.update(cx, |p, cx| {
+                if p.eng.poll_worker() {
+                    cx.notify();
+                }
+                p.buffer_polling = p.eng.play_when_ready.is_some();
+                p.buffer_polling
+            });
+            if !more.unwrap_or(false) {
+                break;
+            }
+        })
+        .detach();
+    }
+
     /// Runs the engine and advances animations. Returns true while something is moving.
     /// Per-frame update. Fills `self.live` with what needs another frame, and returns true
     /// when state changed in a way the cached panes have to redraw for.
@@ -954,8 +1332,11 @@ impl Player {
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         let mut changed = self.eng.poll_worker();
+        self.poll_while_buffering(cx);
         self.eng.tick_playback();
         self.thumbs.pump(&self.eng, cx);
+        self.panel_woken |= self.eng.player.current_file.is_some();
+        changed |= self.show_stats;
         changed |= self.listens.pump();
         self.listens.enabled = !self.eng.lib.ui.hide_listen_counts;
         if self.art_changed.0 != self.eng.player.current_file {
@@ -987,7 +1368,7 @@ impl Player {
             }
         }
         if !self.test_steps.is_empty() && now >= self.test_next {
-            self.run_test_step(cx);
+            self.run_test_step(window, cx);
             changed = true;
         }
         let sig = self.ui_sig();
@@ -1055,6 +1436,7 @@ impl Player {
         }
         let mut changed = self.eng.poll_worker();
         self.eng.tick_playback();
+        changed |= self.show_stats;
         changed |= self.listens.pump();
         changed |= !self.test_steps.is_empty() && Instant::now() >= self.test_next;
         changed |= self.ui_sig() != self.ui_sig;
@@ -1089,6 +1471,7 @@ impl Player {
         e.active_job.as_ref().map(|j| j.id).hash(&mut h);
         crate::jobs::sig().hash(&mut h);
         e.jobs.len().hash(&mut h);
+        e.suggest_for.hash(&mut h);
         e.search_results.len().hash(&mut h);
         e.song_filter.hash(&mut h);
         e.more_pending.hash(&mut h);
@@ -1124,7 +1507,14 @@ impl Player {
         self.np_slots.borrow_mut().retain(|s| s.0 != kind as u8);
         let el = match kind {
             panes::PaneKind::Sidebar => self.render_sidebar(window, cx).into_any_element(),
-            panes::PaneKind::Main => self.render_main(window, cx).into_any_element(),
+            panes::PaneKind::Main => {
+                let t = Instant::now();
+                let el = self.render_main(window, cx).into_any_element();
+                if !self.test_steps.is_empty() {
+                    eprintln!("PEAR_RENDER main {:.2} ms", t.elapsed().as_secs_f64() * 1000.);
+                }
+                el
+            }
             panes::PaneKind::Panel => self.render_panel(cx).into_any_element(),
             panes::PaneKind::Bar => self.render_bar(cx).into_any_element(),
         };
@@ -1443,6 +1833,7 @@ impl Player {
         if self.eng.view != self.last_view {
             self.link_hover = None;
             self.hover_anim.clear();
+            self.selection_anchor = None;
             self.download_selection.clear();
             let prev = browse::NavState { page: self.page.clone(), view: self.last_view.clone() };
             if self.back.last() != Some(&prev) {
@@ -1686,7 +2077,9 @@ impl Render for Player {
             // Keeps the frames coming until the slide settles.
             self.elapsed();
         }
-        let show_panel = !cinema && self.panel() != Panel::None && !matches!(self.eng.view, View::Queue);
+        self.window_w.set(f32::from(window.viewport_size().width));
+        let show_panel = self.panel_shown();
+        let (side_w, panel_w) = (self.sidebar_w(), self.panel_w());
         // Forget icons of panes that aren't shown this frame (and the root's own, redone below).
         self.np_slots
             .borrow_mut()
@@ -1705,15 +2098,40 @@ impl Render for Player {
                 .flex()
                 .flex_1()
                 .min_h_0()
-                .child(gpui::AnyView::from(sidebar).cached(cached(Some(232.))))
+                .relative()
+                .child(gpui::AnyView::from(sidebar).cached(cached(Some(side_w))))
                 .child(gpui::AnyView::from(main).cached(cached(None)))
-                .when(show_panel, |d| d.child(gpui::AnyView::from(panel).cached(cached(Some(372.)))))
+                .when(show_panel, |d| d.child(gpui::AnyView::from(panel).cached(cached(Some(panel_w)))))
+                .child(self.resize_handle(resize::Edge::Sidebar, side_w, cx))
+                .when(show_panel, |d| d.child(self.resize_handle(resize::Edge::Panel, panel_w, cx)))
+                .child(self.resize_tracker(cx))
         };
 
+        let me = cx.entity().downgrade();
+        let zoom_catcher = gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                // Capture phase, so Ctrl + wheel zooms instead of scrolling whatever is under the pointer.
+                let me = me.clone();
+                window.on_mouse_event(move |ev: &gpui::ScrollWheelEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture || !ev.modifiers.secondary() {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let _ = me.update(cx, |p, cx| p.zoom_wheel(ev, window, cx));
+                });
+            },
+        )
+        .absolute()
+        .size_0();
         let root = div()
             .id("root")
             .key_context("Player")
             .track_focus(&self.focus)
+            .child(zoom_catcher)
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom_step(1, window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| this.zoom_step(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| this.zoom_step(0, window, cx)))
             .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.act(ButtonAction::PlayPause, cx)))
             .on_action(cx.listener(|this, _: &NextTrack, _, cx| this.act(ButtonAction::Next, cx)))
             .on_action(cx.listener(|this, _: &PrevTrack, _, cx| this.act(ButtonAction::Prev, cx)))
@@ -1757,6 +2175,10 @@ impl Render for Player {
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.act(ButtonAction::Settings, cx)))
             .on_action(cx.listener(|this, _: &OpenStats, _, cx| this.act(ButtonAction::OpenStats, cx)))
             .on_action(cx.listener(|this, _: &OpenStudio, _, cx| this.act(ButtonAction::OpenVisualizer, cx)))
+            .on_action(cx.listener(|this, _: &ToggleStats, _, cx| {
+                this.show_stats = !this.show_stats;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &OpenCinema, _, cx| {
                 if matches!(this.eng.view, View::Cinema) {
                     this.act(ButtonAction::Home, cx)
@@ -1893,7 +2315,12 @@ impl Render for Player {
             })
             .when(self.full_player, |d| d.child(self.render_full_player(cx)));
 
-        let root = root.child(self.render_overlays(window, cx)).child(self.render_toast()).child(ticker.clone());
+        let root = root
+            .child(self.cover_painter(covered || cinema, window, cx))
+            .child(self.render_overlays(window, cx))
+            .when(self.show_stats, |d| d.child(self.stats_panel(cx)))
+            .child(self.render_toast())
+            .child(ticker.clone());
         if self.live.root || self.anim_used.get() {
             // Next frame redraws the root only; cached panes stay as they are.
             let id = ticker.entity_id();
@@ -1915,7 +2342,13 @@ impl Render for Player {
 impl Player {
     fn new_playlist(&mut self, add_file: Option<String>, cx: &mut Context<Self>) {
         self.ctx_menu = None;
+        // `pick_tracks` passes Some("") to carry its pending selection into this sheet.
+        if !add_file.as_deref().is_some_and(str::is_empty) {
+            self.pending_jobs.clear();
+            self.pending_files.clear();
+        }
         self.popover_pending_file = add_file;
+        self.new_pl_spotify = false;
         self.eng.input_buf.clear();
         self.eng.input_mode = InputMode::NewPlaylist;
         cx.notify();
@@ -2033,11 +2466,14 @@ pub fn run(env_max_mb: Option<u64>) {
     let fps = std::env::var("PEAR_MAX_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     gpui::anim::set_fps_cap(fps);
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
-        // Cinema "Edit" typefaces (bundled, OFL).
-        let _ = cx.text_system().add_fonts(vec![
+        // Cinema "Edit" typefaces and the headline face (bundled, OFL).
+        let faces = [
             std::borrow::Cow::Borrowed(glyphs::POPPINS_XB),
             std::borrow::Cow::Borrowed(glyphs::SERIF_ITALIC),
-        ]);
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            std::borrow::Cow::Borrowed(glyphs::INTER_DISPLAY_BOLD),
+        ];
+        let _ = cx.text_system().add_fonts(faces.into());
         style::init_fonts(cx);
         input::bind_keys(cx);
         let keys = Some("Player && !TextInput");
@@ -2067,6 +2503,7 @@ pub fn run(env_max_mb: Option<u64>) {
             KeyBinding::new(&k(","), OpenSettings, player),
             KeyBinding::new(&k("i"), OpenStats, player),
             KeyBinding::new(&k("e"), OpenStudio, player),
+            KeyBinding::new(&k("shift-d"), ToggleStats, player),
             KeyBinding::new(&k("shift-c"), OpenCinema, player),
             KeyBinding::new(&k("j"), ToggleDownloads, player),
             KeyBinding::new(&k("n"), NewPlaylist, player),
@@ -2101,6 +2538,12 @@ pub fn run(env_max_mb: Option<u64>) {
             KeyBinding::new("shift-/", ExplainLyric, keys),
             KeyBinding::new("h", CinemaHud, keys),
             KeyBinding::new(&k("q"), Quit, None),
+            KeyBinding::new(&k("="), ZoomIn, player),
+            KeyBinding::new(&k("+"), ZoomIn, player),
+            KeyBinding::new(&k("shift-="), ZoomIn, player),
+            KeyBinding::new(&k("-"), ZoomOut, player),
+            KeyBinding::new(&k("_"), ZoomOut, player),
+            KeyBinding::new(&k("0"), ZoomReset, player),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx| {

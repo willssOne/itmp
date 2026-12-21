@@ -1,4 +1,4 @@
-//! Library browsing in the Apple Music style: Home, Recently Added, Albums, Artists and the
+//! Library browsing in the Apple Music style (Home is in `home.rs`): Recently Added, Albums, Artists and the
 //! local album / artist pages, plus back / forward navigation and the clickable artist and
 //! album names used everywhere a song is shown.
 
@@ -78,7 +78,8 @@ pub struct LibIndex {
 /// names can be drawn as separate links.
 pub fn split_artists(s: &str) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
-    let lower = s.to_lowercase();
+    // ASCII only: full lower-casing can change a letter's length ("İ") and shift every offset.
+    let lower = s.to_ascii_lowercase();
     let seps = [", ", " & ", " feat. ", " feat ", " ft. ", " ft ", " x ", " with ", " and ", "; ", " / "];
     let mut i = 0;
     let mut start = 0;
@@ -112,6 +113,11 @@ pub fn album_key(artist: &str, album: &str) -> String {
 }
 
 impl LibIndex {
+    /// Changes whenever the index was rebuilt for a different library.
+    pub fn sig(&self) -> (usize, u64) {
+        self.sig
+    }
+
     /// Rebuilds when the library changed (checked cheaply every frame, fully every 20 s).
     pub fn refresh(&mut self, eng: &crate::App) {
         let sig = (
@@ -281,6 +287,7 @@ impl Player {
         self.view_epoch_at = Instant::now();
         self.row_picked = false;
         self.list.reset();
+        self.home.reset_shelves();
     }
 
     pub(super) fn nav_back(&mut self, cx: &mut Context<Self>) {
@@ -339,6 +346,16 @@ impl Player {
         }
         self.full_player = false;
         self.eng.open_album_by_name(artist, album);
+        if self.last_view == View::Album {
+            self.page = Page::Engine;
+            self.page_changed();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn goto_album_id(&mut self, id: u64, title: &str, cx: &mut Context<Self>) {
+        self.full_player = false;
+        self.eng.open_album_by_id(id, title);
         if self.last_view == View::Album {
             self.page = Page::Engine;
             self.page_changed();
@@ -419,12 +436,12 @@ impl Player {
 
     // ----- shared building blocks -------------------------------------------
 
-    fn play_ctx(&mut self, fname: &str, ctx: &[String], src: PlayContextSource, cx: &mut Context<Self>) {
+    pub(super) fn play_ctx(&mut self, fname: &str, ctx: &[String], src: PlayContextSource, cx: &mut Context<Self>) {
         self.eng.play_with_context(fname, ctx.to_vec(), src);
         cx.notify();
     }
 
-    fn play_list(&mut self, ctx: Vec<String>, shuffle: bool, src: PlayContextSource, cx: &mut Context<Self>) {
+    pub(super) fn play_list(&mut self, ctx: Vec<String>, shuffle: bool, src: PlayContextSource, cx: &mut Context<Self>) {
         if ctx.is_empty() {
             return;
         }
@@ -433,8 +450,41 @@ impl Player {
         self.play_ctx(&first, &ctx, src, cx);
     }
 
-    /// Square album card: lifts, glows in the cover's colour and zooms its art on hover.
-    fn album_tile(&mut self, ix: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// The Streams cell for a song (empty when listen counts are turned off).
+    pub(super) fn stream_cell(&mut self, artist: &str, title: &str) -> Div {
+        if self.eng.lib.ui.hide_listen_counts {
+            return listen_cell(None, false);
+        }
+        let stat = self.listens.track(artist, title);
+        listen_cell(stat, self.listens.waiting(artist, title))
+    }
+
+    /// Sum of the songs' streams for an album header: "1.2B streams", with "+" and a counter
+    /// while some songs are still being looked up. `None` when counts are off or nothing is known.
+    pub(super) fn album_streams<'a>(&mut self, songs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<String> {
+        if self.eng.lib.ui.hide_listen_counts {
+            return None;
+        }
+        let (mut sum, mut known, mut n) = (0u64, 0usize, 0usize);
+        let mut pending = false;
+        for (artist, title) in songs {
+            n += 1;
+            if let Some(t) = self.listens.track(artist, title).and_then(|s| s.total()) {
+                sum = sum.saturating_add(t);
+                known += 1;
+            } else if known == 0 && !pending {
+                pending = self.listens.waiting(artist, title);
+            }
+        }
+        if known == 0 {
+            return pending.then(|| "Counting streams…".to_string());
+        }
+        let total = super::listens::compact(sum);
+        Some(if known < n { format!("{total}+ streams · counted {known} of {n} songs") } else { format!("{total} streams") })
+    }
+
+    /// Square album card: lifts and glows in the cover's colour on hover.
+    pub(super) fn album_tile(&mut self, ix: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
         let (key, title, artist, first, files) = {
             let a = &self.index.albums[ix];
             (a.key.clone(), a.title.clone(), a.artist.clone(), a.files.first().cloned(), a.files.clone())
@@ -446,7 +496,6 @@ impl Player {
         let group = SharedString::from(format!("alb{}{ix}", self.view_epoch));
         let src = PlayContextSource::Album { id: None, title: title.clone(), artist: artist.clone() };
         let (album_artist, album_title) = (artist.clone(), title.clone());
-        let zoom = size * 0.045 * h;
         div()
             .id(SharedString::from(format!("albt-{key}")))
             .group(group.clone())
@@ -474,8 +523,9 @@ impl Player {
                         gpui::BoxShadow { color: tint.opacity(0.45 * h), offset: gpui::point(px(0.), px(8.)), blur_radius: px(34.), spread_radius: px(-4.) },
                     ])
                     .child(
-                        div().absolute().top(px(-zoom)).left(px(-zoom)).right(px(-zoom)).bottom(px(-zoom)).child(match art {
-                            Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+                        // Rounded by itself: a parent only clips to its rectangle.
+                        div().size_full().child(match art {
+                            Some(p) => img(p).size_full().rounded(px(9.)).object_fit(ObjectFit::Cover).into_any_element(),
                             None => art_placeholder_icon(size, 9., "album").into_any_element(),
                         }),
                     )
@@ -485,6 +535,7 @@ impl Player {
                             .top_0()
                             .left_0()
                             .size_full()
+                            .rounded(px(9.))
                             .bg(gpui::linear_gradient(
                                 180.,
                                 gpui::linear_color_stop(hsla(0., 0., 0., 0.), 0.5),
@@ -526,13 +577,12 @@ impl Player {
             .into_any_element()
     }
 
-    fn artist_tile(&mut self, ix: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn artist_tile(&mut self, ix: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
         let (name, cover_file, n) = {
             let a = &self.index.artists[ix];
             (a.name.clone(), a.files.first().cloned(), a.files.len())
         };
         let photo = self.thumbs.artist(&name).or_else(|| cover_file.as_deref().and_then(|f| self.thumbs.get_large(&self.eng, f)));
-        let following = self.eng.is_artist_liked(&name);
         let tint = cover_file.as_deref().and_then(|f| self.thumbs.tint(&self.eng, f)).unwrap_or(accent_h());
         let hkey = SharedString::from(format!("art:{name}"));
         let h = self.hover_t(&hkey);
@@ -562,10 +612,8 @@ impl Player {
                         gpui::BoxShadow { color: hsla(0., 0., 0., 0.35), offset: gpui::point(px(0.), px(4.)), blur_radius: px(12.), spread_radius: px(0.) },
                         gpui::BoxShadow { color: tint.opacity(0.5 * h), offset: gpui::point(px(0.), px(6.)), blur_radius: px(30.), spread_radius: px(0.) },
                     ])
-                    .border_2()
-                    .border_color(if following { accent_h().opacity(0.8) } else { hsla(0., 0., 1., 0.0) })
                     .child(match photo {
-                        Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+                        Some(p) => img(p).size_full().rounded_full().object_fit(ObjectFit::Cover).into_any_element(),
                         None => art_placeholder_icon(size, size / 2., "mic-artist").into_any_element(),
                     }),
             )
@@ -615,7 +663,7 @@ impl Player {
                 )
                 .into_any_element()
         };
-        let stat = if self.eng.lib.ui.hide_listen_counts { None } else { self.listens.track(&e.artist, &e.title) };
+        let streams = self.stream_cell(&e.artist, &e.title);
         let hidden = self.eng.lib.ui.hidden.contains(&e.filename);
         div()
             .id(SharedString::from(format!("{id}-{ix}")))
@@ -629,6 +677,13 @@ impl Player {
             .rounded(px(8.))
             .cursor_pointer()
             .hover(|s| s.bg(hover()))
+            .when(e.stream.is_some(), |d| {
+                let f = SharedString::from(fname.to_string());
+                d.on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                    let file = f.clone();
+                    this.hover_warm(f.clone(), *on, move |eng| eng.warm_file(&file), cx);
+                }))
+            })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.play_ctx(&f_play, &ctx, src.clone(), cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                 cx.stop_propagation();
@@ -655,7 +710,7 @@ impl Player {
                 d.child(div().w(gpui::relative(0.28)).flex_none().pr(px(10.)).child(self.album_link(format!("{id}-al{ix}"), &e.artist, &e.album, 12.5, text2(), cx)))
             })
             .when(e.stream.is_some(), |d| d.child(div().text_size(px(11.)).text_color(text3()).child("Online")))
-            .child(listen_cell(stat))
+            .child(streams)
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-lk{ix}")))
@@ -736,226 +791,6 @@ impl Player {
 
     fn grid(&self) -> Div {
         div().flex().flex_wrap().gap(px(22.))
-    }
-
-    fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let hour = {
-            let secs = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let off = chrono_local_offset();
-            (((secs as i64 + off) / 3600).rem_euclid(24)) as u32
-        };
-        let greet = match hour {
-            5..=11 => "Good morning",
-            12..=17 => "Good afternoon",
-            _ => "Good evening",
-        };
-        let epoch = self.view_epoch;
-        let glow = self.eng.player.current_file.clone().and_then(|f| self.thumbs.tint(&self.eng, &f)).unwrap_or(accent_h());
-        let mut page = div().relative().flex().flex_col().gap(px(14.)).px(px(32.)).pt(px(34.)).pb(px(40.));
-        page = page
-            // Breathing glow in the song's colour (painted by the root, see `glow_slot`).
-            .child(self.glow_slot(glow).absolute().top(px(-60.)).left(px(-80.)).w(px(520.)).h(px(200.)))
-            .child(fade_up_delayed(Self::page_header(greet, "Listen Now".into()), ("home-h", epoch), 420, 0, 16.));
-
-        // Pick up where you left off (only before anything plays this session).
-        if self.eng.player.current_file.is_none() {
-            let found = self.eng.lib.ui.session.clone().and_then(|s| self.eng.lib.entries.get(&s.file).cloned().map(|e| (s, e)));
-            if let Some((sess, e)) = found {
-                let art = self.thumbs.get(&self.eng, &sess.file);
-                let n_q = sess.queue.len();
-                let at = sess.pos;
-                let card = div()
-                    .id("resume")
-                    .flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .p(px(12.))
-                    .pr(px(18.))
-                    .max_w(px(620.))
-                    .rounded(px(14.))
-                    .bg(hsla(0., 0., 1., 0.06))
-                    .border_1()
-                    .border_color(separator())
-                    .cursor_pointer()
-                    .hover(|s| s.bg(hsla(0., 0., 1., 0.09)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.eng.resume_session(&sess);
-                        this.pending_seek = Some((sess.file.clone(), sess.pos));
-                        cx.notify();
-                    }))
-                    .child(match art {
-                        Some(p) => img(p).size(px(56.)).rounded(px(8.)).object_fit(ObjectFit::Cover).into_any_element(),
-                        None => art_placeholder(56., 8.).into_any_element(),
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(accent_h()).child("PICK UP WHERE YOU LEFT OFF"))
-                            .child(div().truncate().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(e.title.clone())))
-                            .child(div().truncate().text_size(px(12.)).text_color(text2()).child(format!(
-                                "{} · at {}{}",
-                                e.artist,
-                                fmt_time(at),
-                                if n_q > 0 { format!(" · {n_q} queued") } else { String::new() }
-                            ))),
-                    )
-                    .child(div().size(px(38.)).rounded_full().bg(accent_h()).flex().items_center().justify_center().child(icon("play").size(px(16.)).text_color(hsla(0., 0., 1., 1.))));
-                page = page.child(fade_up_delayed(card, ("resume-in", epoch), 420, 0, 14.));
-            }
-        }
-
-        // Quick mixes
-        let all: Vec<String> = self.eng.lib.entries.keys().cloned().collect();
-        let mut by_plays: Vec<(u32, String)> = self.eng.lib.entries.values().map(|e| (e.play_count, e.filename.clone())).collect();
-        by_plays.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let top: Vec<String> = by_plays.iter().filter(|(n, _)| *n > 0).take(50).map(|(_, f)| f.clone()).collect();
-        let loved: Vec<String> = self.eng.lib.entries.values().filter(|e| e.liked).map(|e| e.filename.clone()).collect();
-        let mut rediscover: Vec<(u64, String)> = self.eng.lib.entries.values().filter(|e| e.play_count > 0).map(|e| (e.last_used, e.filename.clone())).collect();
-        rediscover.sort();
-        let rediscover: Vec<String> = rediscover.into_iter().take(40).map(|(_, f)| f).collect();
-        let mut fresh: Vec<(u64, String)> = self.index.added.iter().map(|(f, t)| (*t, f.clone())).collect();
-        fresh.sort_by(|a, b| b.0.cmp(&a.0));
-        let fresh: Vec<String> = fresh.into_iter().take(40).map(|(_, f)| f).collect();
-        let mixes: Vec<(&str, &str, &str, Vec<String>, u32)> = vec![
-            ("Shuffle All", "Everything in your library", "shuffle", all, 0xfa2d48),
-            ("Heavy Rotation", "Your most played", "chart", top, 0xff9f0a),
-            ("Loved Mix", "Songs you've loved", "heart-fill", loved, 0xff375f),
-            ("Fresh Adds", "Newest in your library", "clock-plus", fresh, 0x30d158),
-            ("Rediscover", "Played before, not lately", "refresh", rediscover, 0x64d2ff),
-        ];
-        let mut row = div().flex().flex_wrap().gap(px(14.));
-        for (i, (name, sub, glyph, list, col)) in mixes.into_iter().enumerate() {
-            if list.is_empty() {
-                continue;
-            }
-            let c = hex(col);
-            let n = list.len();
-            let src = PlayContextSource::SpotifyCollection(name.to_string());
-            let hk = SharedString::from(format!("mix:{i}"));
-            let h = self.hover_t(&hk);
-            let tile = div()
-                .id(("mix", i))
-                .relative()
-                .top(px(-4. * h))
-            .rounded(px(9.)).bg(hsla(0., 0., 1., 0.12 * h))
-                .shadow(vec![gpui::BoxShadow { color: c.opacity(0.18 + 0.4 * h), offset: gpui::point(px(0.), px(6. + 6. * h)), blur_radius: px(18. + 18. * h), spread_radius: px(-4.) }])
-                .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                    this.set_hover(hk.clone(), *on);
-                    cx.notify();
-                }))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .w(px(196.))
-                .h(px(112.))
-                .p(px(14.))
-                .rounded(px(12.))
-                .cursor_pointer()
-                .bg(gpui::linear_gradient(135., gpui::linear_color_stop(c.opacity(0.85), 0.), gpui::linear_color_stop(c.opacity(0.28), 1.)))
-                .active(|s| s.opacity(0.85))
-                .on_click(cx.listener(move |this, _, _, cx| this.play_list(list.clone(), true, src.clone(), cx)))
-                .child(icon(glyph).size(px(20.)).text_color(hsla(0., 0., 1., 0.95)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::BOLD).text_color(hsla(0., 0., 1., 1.)).child(name))
-                        .child(div().text_size(px(11.5)).text_color(hsla(0., 0., 1., 0.75)).child(format!("{sub} · {n}"))),
-                );
-            row = row.child(fade_up_delayed(tile, ("mix-in", epoch * 16 + i), 380, i as u64 * 45, 14.));
-        }
-        page = page.child(row);
-
-        // Recently played albums (from the history, newest first)
-        let mut seen = std::collections::HashSet::new();
-        let mut recent_albums: Vec<usize> = Vec::new();
-        let mut recent_files: Vec<String> = self.eng.history.iter().rev().cloned().collect();
-        if let Some(c) = self.eng.player.current_file.clone() {
-            recent_files.insert(0, c);
-        }
-        let mut by_used: Vec<(u64, String)> = self.eng.lib.entries.values().filter(|e| e.play_count > 0).map(|e| (e.last_used, e.filename.clone())).collect();
-        by_used.sort_by(|a, b| b.0.cmp(&a.0));
-        recent_files.extend(by_used.into_iter().map(|(_, f)| f));
-        for f in &recent_files {
-            if let Some(e) = self.eng.lib.entries.get(f) {
-                if let Some(&ix) = self.index.album_by_key.get(&album_key(&e.artist, &e.album)) {
-                    if seen.insert(ix) {
-                        recent_albums.push(ix);
-                    }
-                }
-            }
-            if recent_albums.len() >= 12 {
-                break;
-            }
-        }
-        if !recent_albums.is_empty() {
-            page = page.child(Self::section("Recently Played"));
-            let mut r = div().flex().gap(px(20.)).overflow_hidden();
-            for (k, ix) in recent_albums.into_iter().enumerate() {
-                let tile = self.album_tile(ix, 150., cx);
-                r = r.child(fade_up_delayed(div().child(tile), ("rp-in", epoch * 64 + k), 380, 60 + k as u64 * 30, 12.));
-            }
-            page = page.child(r);
-        }
-
-        // Top songs
-        let top_songs: Vec<String> = by_plays.iter().filter(|(n, _)| *n > 0).take(8).map(|(_, f)| f.clone()).collect();
-        if !top_songs.is_empty() {
-            page = page.child(Self::section("Your Top Songs"));
-            let ctx = Rc::new(top_songs.clone());
-            let mut list = div().flex().flex_col().mx(px(-12.));
-            for (i, f) in top_songs.iter().enumerate() {
-                list = list.child(self.song_row("home-top", i, f, ctx.clone(), PlayContextSource::SpotifyCollection("Your Top Songs".into()), true, true, cx));
-            }
-            page = page.child(list);
-        }
-
-        // Artists you play most
-        let mut artists: Vec<usize> = (0..self.index.artists.len()).collect();
-        artists.sort_by(|&a, &b| self.index.artists[b].plays.cmp(&self.index.artists[a].plays).then(self.index.artists[b].files.len().cmp(&self.index.artists[a].files.len())));
-        if !artists.is_empty() {
-            page = page.child(Self::section("Your Artists"));
-            let mut r = div().flex().gap(px(22.)).overflow_hidden();
-            for ix in artists.into_iter().take(9) {
-                r = r.child(self.artist_tile(ix, 120., cx));
-            }
-            page = page.child(r);
-        }
-
-        // Replay card
-        let plays: u64 = self.eng.lib.entries.values().map(|e| e.play_count as u64).sum();
-        let mins: u64 = self.eng.lib.entries.values().map(|e| e.play_count as u64 * e.duration_sec).sum::<u64>() / 60;
-        let replay = div()
-            .id("replay")
-            .mt(px(14.))
-            .flex()
-            .items_center()
-            .gap(px(18.))
-            .p(px(18.))
-            .rounded(px(14.))
-            .cursor_pointer()
-            .bg(gpui::linear_gradient(120., gpui::linear_color_stop(accent_h().opacity(0.55), 0.), gpui::linear_color_stop(hex(0x5e5ce6).opacity(0.45), 1.)))
-            .hover(|s| s.shadow_lg())
-            .on_click(cx.listener(|this, _, _, cx| this.act(crate::ButtonAction::OpenStats, cx)))
-            .child(icon("chart").size(px(30.)).text_color(hsla(0., 0., 1., 0.95)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .child(div().text_size(px(17.)).font_weight(gpui::FontWeight::BOLD).child("Replay"))
-                    .child(div().text_size(px(12.5)).text_color(hsla(0., 0., 1., 0.8)).child(format!(
-                        "{} plays · about {} hours of music · streaks, top artists and more",
-                        crate::stats::fmt_commas(plays),
-                        mins / 60
-                    ))),
-            )
-            .child(icon("chevron-right").size(px(16.)).text_color(hsla(0., 0., 1., 0.8)));
-        page = page.child(replay);
-        self.scroll_page("home", page, cx).into_any_element()
     }
 
     fn render_recent(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1102,6 +937,8 @@ impl Player {
         let total: u64 = files.iter().filter_map(|f| self.eng.lib.entries.get(f)).map(|e| e.duration_sec).sum();
         let my_plays: u32 = files.iter().filter_map(|f| self.eng.lib.entries.get(f)).map(|e| e.play_count).sum();
         let world = if self.eng.lib.ui.hide_listen_counts { None } else { self.listens.album(&artist, &title).and_then(|s| s.describe()) };
+        let songs: Vec<(String, String)> = files.iter().filter_map(|f| self.eng.lib.entries.get(f)).map(|e| (e.artist.clone(), e.title.clone())).collect();
+        let streams = self.album_streams(songs.iter().map(|(a, t)| (a.as_str(), t.as_str())));
         let mut meta = vec![if files.len() == 1 { "1 song".to_string() } else { format!("{} songs", files.len()) }, format!("{} min", (total + 30) / 60)];
         if my_plays > 0 {
             meta.push(format!("you played {my_plays}×"));
@@ -1114,7 +951,7 @@ impl Player {
             .gap(px(28.))
             .child(
                 div().size(px(230.)).flex_none().rounded(px(10.)).overflow_hidden().shadow_lg().child(match cover {
-                    Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+                    Some(p) => img(p).size_full().rounded(px(10.)).object_fit(ObjectFit::Cover).into_any_element(),
                     None => art_placeholder_icon(230., 10., "album").into_any_element(),
                 }),
             )
@@ -1129,6 +966,7 @@ impl Player {
                     .child(div().font_family(font_display()).text_size(px(34.)).line_height(px(40.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(title.clone())))
                     .child(self.artist_links("la-artist", &artist, 18., accent_h(), cx))
                     .child(div().text_size(px(12.5)).text_color(text2()).child(SharedString::from(meta.join("  ·  "))))
+                    .when_some(streams, |d, s| d.child(super::pages::streams_badge(s)))
                     .when_some(world, |d, w| d.child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(text3()).child(icon("headphones").size(px(12.)).text_color(text3())).child(SharedString::from(w))))
                     .child(
                         self.hero_buttons("la-b", files.clone(), src.clone(), cx).child(
@@ -1141,7 +979,24 @@ impl Player {
                     ),
             );
         let ctx = Rc::new(files.clone());
-        let mut list = div().flex().flex_col().mx(px(-12.));
+        let mut list = div().flex().flex_col().mx(px(-12.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .h(px(28.))
+                .mx(px(12.))
+                .mb(px(4.))
+                .border_b_1()
+                .border_color(separator())
+                .text_size(px(11.5))
+                .text_color(text3())
+                .child(div().w(px(22.)).flex_none().flex().justify_center().child("#"))
+                .child(div().flex_1().child("Title"))
+                .child(streams_header())
+                .child(div().w(px(20.)).flex_none())
+                .child(div().w(px(42.)).flex_none().flex().justify_end().child(icon("clock").size(px(12.)).text_color(text3()))),
+        );
         for (i, f) in files.iter().enumerate() {
             list = list.child(self.song_row("la-s", i, f, ctx.clone(), src.clone(), false, false, cx));
         }
@@ -1197,52 +1052,6 @@ impl Player {
         }).detach();
     }
 
-    /// A popular song that isn't in the library: click streams it.
-    fn online_top_row(&self, ix: usize, tr: &crate::downloader::SpotifyTrackSpec, cx: &mut Context<Self>) -> AnyElement {
-        let spec = crate::Job::from_spec(tr, None);
-        let queued = self.eng.jobs.iter().any(|j| j.same_recording(&spec))
-            || self.eng.active_job.as_ref().is_some_and(|j| j.same_recording(&spec));
-        let art = match tr.cover_url.as_deref().and_then(|u| self.eng.thumbs.get(&format!("url:{u}")).cloned()) {
-            Some(p) => img(p).size(px(40.)).rounded(px(5.)).object_fit(ObjectFit::Cover).into_any_element(),
-            None => art_placeholder(40., 5.).into_any_element(),
-        };
-        let job = crate::Job::from_spec(tr, None);
-        div()
-            .id(("lar-top-online", ix))
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .h(px(54.))
-            .px(px(12.))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .hover(|s| s.bg(hover()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let mut job = job.clone();
-                job.play = true;
-                this.eng.request_track(job);
-                cx.notify();
-            }))
-            .child(art)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(tr.title.clone())))
-                    .child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(tr.artist.clone()))),
-            )
-            .child(div().w(px(220.)).truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(tr.album.clone())))
-            .child(if queued {
-                div().w(px(60.)).text_size(px(11.)).text_color(text3()).child("Getting…").into_any_element()
-            } else {
-                div().w(px(60.)).flex().justify_center().child(icon("play").size(px(14.)).text_color(text3())).into_any_element()
-            })
-            .child(div().w(px(44.)).text_size(px(12.)).text_color(text2()).child(fmt_time(tr.duration_sec as f64)))
-            .into_any_element()
-    }
-
     pub(super) fn load_catalog(&mut self, name: &str, cx: &mut Context<Self>) {
         if self.catalogs.contains_key(name) { return; }
         self.catalogs.insert(name.to_owned(), None);
@@ -1253,13 +1062,292 @@ impl Player {
             let result = bg.spawn(async move { crate::artist::artist_releases(&query) }).await;
             let _ = this.update(cx, |p, cx| {
                 let releases = result.or_else(|| p.eng.meta_cache.get_artist(&artist, None).map(|p| p.albums.clone())).unwrap_or_default();
-                let covers = releases.iter().filter(|a| a.record_type != "single")
+                // Singles can run into the hundreds: only the row on the artist's page.
+                let mut singles = 0;
+                let covers = releases.iter()
+                    .filter(|a| a.record_type != "single" || { singles += 1; singles <= 12 })
                     .filter_map(|a| a.cover_url.as_ref().map(|u| (format!("url:{u}"), u.clone()))).collect();
                 p.eng.prime_thumbs(covers);
                 p.catalogs.insert(artist, Some(releases));
                 cx.notify();
             });
         }).detach();
+    }
+
+    /// One of the artist's popular songs in the Top Songs grid: saved songs play from the
+    /// library, the rest stream on click.
+    #[allow(clippy::too_many_arguments)]
+    fn top_song_tile(
+        &mut self,
+        ix: usize,
+        tr: &crate::downloader::SpotifyTrackSpec,
+        file: Option<&str>,
+        ctx: Rc<Vec<String>>,
+        src: PlayContextSource,
+        last_in_col: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let playing = file.is_some_and(|f| self.eng.player.current_file.as_deref() == Some(f));
+        let art = match file.and_then(|f| self.thumbs.get(&self.eng, f)).or_else(|| tr.cover_url.as_deref().and_then(|u| self.eng.thumbs.get(&format!("url:{u}")).cloned())) {
+            Some(p) => img(p).size_full().rounded(px(5.)).object_fit(ObjectFit::Cover).into_any_element(),
+            None => art_placeholder(44., 5.).into_any_element(),
+        };
+        let spec = crate::Job::from_spec(tr, None);
+        let getting = file.is_none()
+            && (self.eng.jobs.iter().any(|j| j.same_recording(&spec)) || self.eng.active_job.as_ref().is_some_and(|j| j.same_recording(&spec)));
+        let streams = if self.eng.lib.ui.hide_listen_counts { None } else { self.listens.track(&tr.artist, &tr.title).and_then(|s| s.cell().0) };
+        let group = SharedString::from(format!("lar-ts{ix}"));
+        let file_owned = file.map(str::to_string);
+        let mut job = spec;
+        job.play = true;
+        let right_job = job.clone();
+        let (warm_file, warm_job) = (file_owned.clone(), job.clone());
+        let warm_key = SharedString::from(format!("lar-ts:{}", tr.title));
+        let sub = if getting { "Getting…".to_string() } else { tr.album.clone() };
+        div()
+            .id(("lar-ts", ix))
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .h(px(58.))
+            .px(px(8.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(|s| s.bg(hover()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| match &file_owned {
+                Some(f) => this.play_ctx(f, &ctx, src.clone(), cx),
+                None => {
+                    this.eng.request_track(job.clone());
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Right, self.remote_click(right_job, cx))
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                let (file, job) = (warm_file.clone(), warm_job.clone());
+                this.hover_warm(warm_key.clone(), *on, move |eng| match &file {
+                    Some(f) => eng.warm_file(f),
+                    None => eng.warm_job(&job),
+                }, cx);
+            }))
+            .child(
+                div()
+                    .relative()
+                    .size(px(44.))
+                    .flex_none()
+                    .child(art)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(hsla(0., 0., 0., 0.45))
+                            .when(!playing, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+                            .child(if playing { self.now_playing_icon().into_any_element() } else { icon("play").size(px(15.)).text_color(text()).into_any_element() }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .justify_center()
+                    .when(!last_in_col, |d| d.border_b_1().border_color(separator()))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if playing { accent_h() } else { text() })
+                            .child(SharedString::from(tr.title.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(text2())
+                            .child(div().flex_1().min_w_0().truncate().child(SharedString::from(sub)))
+                            .when_some(streams, |d, s| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(icon("headphones").size(px(10.)).text_color(text3()))
+                                        .child(SharedString::from(s)),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// "Latest Release" card next to Top Songs.
+    fn latest_release(&self, a: &crate::artist::AlbumSummary, cx: &mut Context<Self>) -> AnyElement {
+        let cover = a.cover_url.as_deref().and_then(|u| self.eng.thumbs.get(&format!("url:{u}")).cloned());
+        let (id, title) = (a.id, a.title.clone());
+        let kind = match a.record_type.as_str() {
+            "ep" => "EP".to_string(),
+            "single" => "Single".to_string(),
+            "compile" => "Compilation".to_string(),
+            _ => "Album".to_string(),
+        };
+        let songs = match a.track_count {
+            0 => String::new(),
+            1 => " · 1 song".to_string(),
+            n => format!(" · {n} songs"),
+        };
+        div()
+            .id("lar-latest")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(8.))
+            .w(px(LATEST_W))
+            .cursor_pointer()
+            .group("lar-latest")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.eng.view == View::Album {
+                    this.open_page(Page::Engine, cx);
+                }
+                this.eng.open_album_by_id(id, &title);
+                cx.notify();
+            }))
+            .child(Self::section("Latest Release").pt(px(0.)))
+            .child(
+                div()
+                    .size(px(LATEST_W))
+                    .rounded(px(10.))
+                    .shadow_lg()
+                    .child(match cover {
+                        Some(p) => img(p).size_full().rounded(px(10.)).object_fit(ObjectFit::Cover).into_any_element(),
+                        None => art_placeholder_icon(LATEST_W, 10., "album").into_any_element(),
+                    }),
+            )
+            .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(text3()).child(SharedString::from(a.release_year.clone())))
+            .child(div().truncate().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).group_hover("lar-latest", |s| s.underline()).child(SharedString::from(a.title.clone())))
+            .child(div().text_size(px(12.)).text_color(text2()).child(format!("{kind}{songs}")))
+            .into_any_element()
+    }
+
+    /// A section title with a "See All" link on the right.
+    fn section_see_all(&self, title: &str, id: &'static str, name: &str, cx: &mut Context<Self>) -> Div {
+        let n = name.to_string();
+        div().flex().items_end().justify_between().child(Self::section(title)).child(
+            div()
+                .id(id)
+                .pb(px(4.))
+                .text_size(px(13.))
+                .text_color(accent_h())
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .child("See All")
+                .on_click(cx.listener(move |this, _, _, cx| this.goto_artist_online(&n, cx))),
+        )
+    }
+
+    /// Which of the artist's top songs are already saved. Matching scans the library, so the
+    /// answer is kept until the library or the top list changes.
+    fn top_saved(&mut self, name: &str, top: &[crate::downloader::SpotifyTrackSpec]) -> Vec<Option<String>> {
+        let sig = (self.eng.lib.entries.len(), top.len());
+        if let Some((s, rows)) = self.top_saved.get(name) {
+            if *s == sig {
+                return rows.clone();
+            }
+        }
+        let rows: Vec<Option<String>> = top.iter().map(|tr| self.eng.find_saved(&crate::Job::from_spec(tr, None))).collect();
+        self.top_saved.insert(name.to_string(), (sig, rows.clone()));
+        self.eng.warm_top(top);
+        rows
+    }
+
+    /// Full-bleed photo header with the name over it, like Apple Music's artist pages.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn artist_banner(
+        &self,
+        id: &'static str,
+        name: &str,
+        photo: Option<std::path::PathBuf>,
+        tint: Hsla,
+        on_play: Option<Box<dyn Fn(&mut Self, &mut Context<Self>) + 'static>>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let h = (self.page_w.get().max(600.) * 0.36).clamp(250., 400.);
+        let base: Hsla = bg().into();
+        let play = on_play.map(|f| {
+            div()
+                .id((id, 1usize))
+                .size(px(54.))
+                .flex_none()
+                .rounded_full()
+                .bg(accent_h())
+                .flex()
+                .items_center()
+                .justify_center()
+                .shadow_lg()
+                .cursor_pointer()
+                .hover(|s| s.bg(accent_h().opacity(0.85)))
+                .active(|s| s.opacity(0.7))
+                .child(icon("play").size(px(22.)).text_color(hsla(0., 0., 1., 1.)))
+                .on_click(cx.listener(move |this, _, _, cx| f(this, cx)))
+        });
+        div()
+            .relative()
+            .w_full()
+            .h(px(h))
+            .overflow_hidden()
+            .bg(tint.opacity(0.55))
+            .when_some(photo, |d, p| d.child(img(p).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover)))
+            // Darken towards the page below and behind the name so it always reads.
+            .child(
+                div().absolute().top_0().left_0().size_full().bg(gpui::linear_gradient(
+                    180.,
+                    gpui::linear_color_stop(hsla(0., 0., 0., 0.), 0.35),
+                    gpui::linear_color_stop(base, 1.),
+                )),
+            )
+            .child(
+                div().absolute().top_0().left_0().size_full().bg(gpui::linear_gradient(
+                    90.,
+                    gpui::linear_color_stop(hsla(0., 0., 0., 0.35), 0.),
+                    gpui::linear_color_stop(hsla(0., 0., 0., 0.), 0.55),
+                )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(32.))
+                    .right(px(32.))
+                    .bottom(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .children(play)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(font_display())
+                            .text_size(px(52.))
+                            .line_height(px(62.))
+                            .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                            .text_color(hsla(0., 0., 1., 1.))
+                            .child(SharedString::from(name.to_string())),
+                    ),
+            )
     }
 
     fn render_local_artist(&mut self, name: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -1269,137 +1357,303 @@ impl Player {
             return self.missing_page("No songs by this artist in your library.", cx);
         };
         let name = ar.name.clone();
-        let albums = ar.albums.clone();
+        let name_norm = crate::names::norm(&name);
+        let lib_albums = ar.albums.clone();
         let mut files = ar.files.clone();
-        files.sort_by_key(|f| self.eng.lib.entries.get(f).map(|e| e.title.to_lowercase()).unwrap_or_default());
-        let mut top = files.clone();
-        top.sort_by(|a, b| {
-            let pa = self.eng.lib.entries.get(a).map(|e| e.play_count).unwrap_or(0);
-            let pb = self.eng.lib.entries.get(b).map(|e| e.play_count).unwrap_or(0);
-            pb.cmp(&pa)
-        });
-        top.truncate(5);
+        files.sort_by_cached_key(|f| self.eng.lib.entries.get(f).map(|e| e.title.to_lowercase()).unwrap_or_default());
         let photo = self.thumbs.artist(&name).or_else(|| {
             files
                 .first()
                 .and_then(|f| self.thumbs.get_hero(&self.eng, f).or_else(|| self.thumbs.get_large(&self.eng, f)))
         });
         let following = self.eng.is_artist_liked(&name);
-        let plays: u32 = files.iter().filter_map(|f| self.eng.lib.entries.get(f)).map(|e| e.play_count).sum();
+        let (plays, secs) = files
+            .iter()
+            .filter_map(|f| self.eng.lib.entries.get(f))
+            .fold((0u32, 0u64), |(p, s), e| (p + e.play_count, s + e.play_count as u64 * e.duration_sec));
         let src = PlayContextSource::Artist { name: name.clone(), spotify_id: None };
-        let (n_follow, n_online) = (name.clone(), name.clone());
-        let hero = div()
+        let tint = files.first().and_then(|f| self.thumbs.tint(&self.eng, f)).unwrap_or(accent_h());
+        let epoch = self.view_epoch;
+        let page_w = self.page_w.get().max(600.);
+        let inner_w = page_w - 64.;
+
+        // ---- header ---------------------------------------------------------------------
+        let (play_files, play_src) = (files.clone(), src.clone());
+        let banner = self.artist_banner(
+            "lar-banner",
+            &name,
+            photo,
+            tint,
+            Some(Box::new(move |this: &mut Self, cx: &mut Context<Self>| this.play_list(play_files.clone(), false, play_src.clone(), cx))),
+            cx,
+        );
+        let mut meta = vec![if files.len() == 1 { "1 song in your library".to_string() } else { format!("{} songs in your library", files.len()) }];
+        if !lib_albums.is_empty() {
+            meta.push(if lib_albums.len() == 1 { "1 album".into() } else { format!("{} albums", lib_albums.len()) });
+        }
+        if plays > 0 {
+            meta.push(format!("you played {plays}× · {}", crate::stats::fmt_listen_duration(secs as f64)));
+        }
+        let (shuffle_files, shuffle_src, queue_files, n_follow, n_online) = (files.clone(), src.clone(), files.clone(), name.clone(), name.clone());
+        let actions = div()
             .flex()
-            .items_end()
-            .gap(px(28.))
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.))
+            .child(pill_button("lar-shuffle", "shuffle", "Shuffle", true).on_click(cx.listener(move |this, _, _, cx| this.play_list(shuffle_files.clone(), true, shuffle_src.clone(), cx))))
             .child(
-                div().size(px(200.)).flex_none().rounded_full().overflow_hidden().shadow_lg().child(match photo {
-                    Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
-                    None => art_placeholder_icon(200., 100., "mic-artist").into_any_element(),
-                }),
+                pill_button("lar-follow", if following { "check" } else { "plus" }, if following { "Following" } else { "Follow" }, false).on_click(cx.listener(move |this, _, _, cx| {
+                    let n = n_follow.clone();
+                    this.eng.edit(|lib| {
+                        if let Some(i) = lib.liked_artists.iter().position(|a| crate::names::same_artist(&a.name, &n)) {
+                            lib.liked_artists.remove(i);
+                        } else {
+                            lib.liked_artists.push(crate::cache::LikedArtist { name: n.clone(), spotify_id: None, image_url: None });
+                        }
+                    });
+                    cx.notify();
+                })),
             )
+            .child(soft_button("lar-queue", Some("queue"), "Add to Queue").h(px(32.)).on_click(cx.listener(move |this, _, _, cx| {
+                for f in &queue_files {
+                    this.eng.enqueue(f, false);
+                }
+                this.eng.set_notice(format!("Added {} songs to the queue", queue_files.len()));
+                cx.notify();
+            })))
+            .child(soft_button("lar-online", Some("external"), "Full Discography").h(px(32.)).on_click(cx.listener(move |this, _, _, cx| this.goto_artist_online(&n_online, cx))))
+            .child(div().flex_1())
+            .child(div().text_size(px(12.5)).text_color(text2()).child(SharedString::from(meta.join("  ·  "))));
+
+        let page_y = self.lar_page_y.clone();
+        let mut page = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .pb(px(48.))
             .child(
+                gpui::canvas(move |b, _, _| page_y.set(f32::from(b.origin.y)), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_0(),
+            )
+            .child(fade_up_delayed(banner, ("lar-banner", epoch), 420, 0, 10.));
+        let mut body = div().flex().flex_col().gap(px(26.)).px(px(32.)).pt(px(14.));
+        body = body.child(fade_up_delayed(actions, ("lar-actions", epoch), 420, 60, 10.));
+
+        // ---- latest release + top songs --------------------------------------------------
+        let releases = self.catalogs.get(&name).and_then(Option::as_ref).cloned();
+        let latest = releases.as_ref().and_then(|r| r.first().cloned());
+        let show_latest = latest.is_some() && inner_w >= LATEST_W + 32. + 300.;
+        let online = self.top_online.get(&name).cloned().flatten().filter(|t| !t.is_empty());
+        let top: Vec<(crate::downloader::SpotifyTrackSpec, Option<String>)> = match online {
+            Some(list) => {
+                let list: Vec<_> = list.into_iter().take(12).collect();
+                let saved = self.top_saved(&name, &list);
+                list.into_iter().zip(saved).collect()
+            }
+            None => {
+                // Offline: your most played songs by them.
+                let mut mine = files.clone();
+                mine.sort_by_key(|f| std::cmp::Reverse(self.eng.lib.entries.get(f).map(|e| e.play_count).unwrap_or(0)));
+                mine.into_iter()
+                    .take(8)
+                    .filter_map(|f| {
+                        let e = self.eng.lib.entries.get(&f)?;
+                        let spec = crate::downloader::SpotifyTrackSpec {
+                            title: e.title.clone(),
+                            artist: e.artist.clone(),
+                            album: e.album.clone(),
+                            duration_sec: e.duration_sec,
+                            cover_url: None,
+                        };
+                        Some((spec, Some(f)))
+                    })
+                    .collect()
+            }
+        };
+        let mut top_row = div().flex().gap(px(32.)).items_start();
+        if show_latest {
+            if let Some(a) = &latest {
+                top_row = top_row.child(self.latest_release(a, cx));
+            }
+        }
+        if !top.is_empty() {
+            let avail = if show_latest { inner_w - LATEST_W - 32. } else { inner_w };
+            let cols = ((avail + 24.) / (300. + 24.)).floor().clamp(1., 3.) as usize;
+            let per_col = top.len().div_ceil(cols).min(if cols == 1 { 6 } else { 4 });
+            let shown = (per_col * cols).min(top.len());
+            let ctx = Rc::new(top.iter().filter_map(|(_, f)| f.clone()).collect::<Vec<_>>());
+            let mut grid = div().flex().gap(px(24.));
+            for c in 0..cols {
+                let mut col = div().flex().flex_col().flex_1().min_w_0();
+                for r in 0..per_col {
+                    let i = c * per_col + r;
+                    if i >= shown {
+                        break;
+                    }
+                    let last = r + 1 == per_col || i + 1 == shown;
+                    let (tr, f) = top[i].clone();
+                    col = col.child(self.top_song_tile(i, &tr, f.as_deref(), ctx.clone(), src.clone(), last, cx));
+                }
+                grid = grid.child(col);
+            }
+            top_row = top_row.child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(6.))
-                    .pb(px(6.))
-                    .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(text3()).child("ARTIST"))
-                    .child(div().truncate().font_family(font_display()).text_size(px(42.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(name.clone())))
-                    .child(div().text_size(px(13.)).text_color(text2()).child(format!(
-                        "{} songs · {} albums in your library{}",
-                        files.len(),
-                        albums.len(),
-                        if plays > 0 { format!(" · you played {plays}×") } else { String::new() }
-                    )))
-                    .child(
-                        self.hero_buttons("lar-b", files.clone(), src.clone(), cx)
-                            .child(
-                                soft_button("lar-follow", Some(if following { "check" } else { "plus" }), if following { "Following" } else { "Follow" })
-                                    .h(px(32.))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let n = n_follow.clone();
-                                        this.eng.edit(|lib| {
-                                            if let Some(i) = lib.liked_artists.iter().position(|a| crate::names::same_artist(&a.name, &n)) {
-                                                lib.liked_artists.remove(i);
-                                            } else {
-                                                lib.liked_artists.push(crate::cache::LikedArtist { name: n.clone(), spotify_id: None, image_url: None });
-                                            }
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(soft_button("lar-online", Some("external"), "Discography").h(px(32.)).on_click(cx.listener(move |this, _, _, cx| {
-                                let n = n_online.clone();
-                                this.goto_artist_online(&n, cx)
-                            }))),
-                    ),
+                    .gap(px(8.))
+                    .child(Self::section(if self.top_online.get(&name).cloned().flatten().is_some_and(|t| !t.is_empty()) { "Top Songs" } else { "Your Top Songs" }).pt(px(0.)))
+                    .child(div().mx(px(-8.)).child(grid)),
             );
-        let tint = files.first().and_then(|f| self.thumbs.tint(&self.eng, f)).unwrap_or(accent_h());
-        let epoch = self.view_epoch;
-        let mut page = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .gap(px(20.))
-            .px(px(32.))
-            .pt(px(34.))
-            .pb(px(40.))
-            .child(Self::tint_wash(tint, 440.))
-            .child(fade_up_delayed(hero, ("lar-hero", epoch), 420, 0, 18.));
-        // The artist's popular songs (online top list): ones already saved play from the
-        // library, the rest stream on click. Offline falls back to your most played.
-        let online = self.top_online.get(&name).cloned().flatten();
-        if let Some(online) = online.filter(|t| !t.is_empty()) {
-            page = page.child(Self::section("Top Songs"));
-            let rows: Vec<(Option<String>, crate::downloader::SpotifyTrackSpec)> = online
-                .into_iter()
-                .take(10)
-                .map(|tr| (self.eng.find_saved(&crate::Job::from_spec(&tr, None)), tr))
-                .collect();
-            let ctx = Rc::new(rows.iter().filter_map(|(f, _)| f.clone()).collect::<Vec<_>>());
-            let mut list = div().flex().flex_col().mx(px(-12.));
-            let mut local_ix = 0;
-            for (i, (file, tr)) in rows.iter().enumerate() {
-                list = list.child(match file {
-                    Some(f) => {
-                        local_ix += 1;
-                        self.song_row("lar-top", local_ix - 1, f, ctx.clone(), src.clone(), true, true, cx).into_any_element()
-                    }
-                    None => self.online_top_row(i, tr, cx),
-                });
-            }
-            page = page.child(list);
-        } else if !top.is_empty() {
-            page = page.child(Self::section("Your Top Songs"));
-            let ctx = Rc::new(top.clone());
-            let mut list = div().flex().flex_col().mx(px(-12.));
-            for (i, f) in top.iter().enumerate() {
-                list = list.child(self.song_row("lar-top", i, f, ctx.clone(), src.clone(), true, true, cx));
-            }
-            page = page.child(list);
         }
-        let releases = self.catalogs.get(&name).and_then(Option::as_ref);
-        let records: Vec<_> = releases.into_iter().flatten().filter(|a| a.record_type != "single").cloned().collect();
-        if !records.is_empty() {
-            page = page.child(Self::section("Albums & EPs")).child(self.album_grid("library-release", &records, cx));
-        } else if !albums.is_empty() {
-            page = page.child(Self::section(if releases.is_none() { "Loading albums…" } else { "Albums in your library" }));
+        body = body.child(fade_up_delayed(top_row, ("lar-top", epoch), 420, 110, 12.));
+
+        // ---- discography -----------------------------------------------------------------
+        let per_row = (((inner_w + 22.) / (168. + 22.)).floor() as usize).max(1);
+        let records = releases.unwrap_or_default();
+        let albums: Vec<_> = records.iter().filter(|a| matches!(a.record_type.as_str(), "album" | "compile")).cloned().collect();
+        let singles: Vec<_> = records.iter().filter(|a| matches!(a.record_type.as_str(), "ep" | "single")).cloned().collect();
+        if !albums.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(if albums.len() > per_row * 2 { self.section_see_all("Albums", "lar-all-albums", &name, cx) } else { Self::section("Albums") })
+                    .child(self.album_grid("lar-albums", &albums[..albums.len().min(per_row * 2)], cx)),
+            );
+        }
+        if !singles.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(if singles.len() > per_row { self.section_see_all("Singles & EPs", "lar-all-singles", &name, cx) } else { Self::section("Singles & EPs") })
+                    .child(self.album_grid("lar-singles", &singles[..singles.len().min(per_row)], cx)),
+            );
+        }
+        if records.is_empty() && !lib_albums.is_empty() {
             let mut g = self.grid();
-            for i in albums {
+            for &i in lib_albums.iter().take(per_row * 2) {
                 g = g.child(self.album_tile(i, 160., cx));
             }
-            page = page.child(g);
+            let title = if self.catalogs.get(&name).is_some_and(Option::is_none) { "Loading albums…" } else { "Albums in Your Library" };
+            body = body.child(div().flex().flex_col().gap(px(10.)).child(Self::section(title)).child(g));
         }
-        page = page.child(Self::section("All Songs"));
+
+        // Albums by others that this artist is on.
+        let mut appears: Vec<usize> = Vec::new();
+        for f in &files {
+            let Some(e) = self.eng.lib.entries.get(f) else { continue };
+            if let Some(&ix) = self.index.album_by_key.get(&album_key(&e.artist, &e.album)) {
+                if crate::names::norm(&self.index.albums[ix].artist) != name_norm && !appears.contains(&ix) {
+                    appears.push(ix);
+                }
+            }
+            if appears.len() >= per_row {
+                break;
+            }
+        }
+        if !appears.is_empty() {
+            let mut g = self.grid();
+            for i in appears {
+                g = g.child(self.album_tile(i, 160., cx));
+            }
+            body = body.child(div().flex().flex_col().gap(px(10.)).child(Self::section("Appears On")).child(g));
+        }
+
+        // People they make music with, from the credits in your library.
+        let mut collabs: HashMap<usize, usize> = HashMap::new();
+        for f in &files {
+            let Some(e) = self.eng.lib.entries.get(f) else { continue };
+            for (other, link) in split_artists(&e.artist) {
+                let n = crate::names::norm(other.trim());
+                if !link || n.is_empty() || n == name_norm {
+                    continue;
+                }
+                if let Some(&ix) = self.index.artist_by_norm.get(&n) {
+                    *collabs.entry(ix).or_default() += 1;
+                }
+            }
+        }
+        if !collabs.is_empty() {
+            let mut by_count: Vec<(usize, usize)> = collabs.into_iter().collect();
+            by_count.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let fit = (((inner_w + 26.) / (132. + 26.)).floor() as usize).max(1);
+            let mut r = div().flex().gap(px(26.));
+            for (ix, _) in by_count.into_iter().take(fit) {
+                r = r.child(self.artist_tile(ix, 132., cx));
+            }
+            body = body.child(div().flex().flex_col().gap(px(12.)).child(Self::section("Featured Artists")).child(r));
+        }
+
+        // ---- every saved song, built only around the visible part ------------------------
+        const ROW: f32 = 52.;
+        let n = files.len();
+        let list_top = self.lar_list_top.get();
+        let off = self.list.offset;
+        let vh = self.list.viewport.get().max(600.);
+        let first = ((((off - list_top) / ROW).floor() - 6.).max(0.) as usize).min(n);
+        let last = ((((off + vh - list_top) / ROW).ceil() + 6.).max(0.) as usize).clamp(first, n);
+        let (page_y, top_cell) = (self.lar_page_y.clone(), self.lar_list_top.clone());
+        let probe = gpui::canvas(
+            move |b, window, _| {
+                let y = f32::from(b.origin.y) - page_y.get();
+                if (y - top_cell.get()).abs() > 0.5 {
+                    top_cell.set(y);
+                    // The rows built this frame assumed the old position: build again.
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_0();
         let ctx = Rc::new(files.clone());
-        let mut list = div().flex().flex_col().mx(px(-12.));
-        for (i, f) in files.iter().enumerate() {
-            list = list.child(self.song_row("lar-all", i, f, ctx.clone(), src.clone(), true, true, cx));
+        let mut list = div().relative().flex().flex_col().mx(px(-12.)).child(probe);
+        if first > 0 {
+            list = list.child(div().flex_none().h(px(first as f32 * ROW)));
         }
-        page = page.child(list);
+        for i in first..last {
+            list = list.child(self.song_row("lar-all", i, &files[i], ctx.clone(), src.clone(), true, true, cx));
+        }
+        if last < n {
+            list = list.child(div().flex_none().h(px((n - last) as f32 * ROW)));
+        }
+        let cols = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .h(px(28.))
+            .px(px(12.))
+            .mx(px(-12.))
+            .border_b_1()
+            .border_color(separator())
+            .text_size(px(11.5))
+            .text_color(text3())
+            .child(div().w(px(36.)).flex_none())
+            .child(div().flex_1().min_w_0().child("Title"))
+            .child(div().w(gpui::relative(0.28)).flex_none().child("Album"))
+            .child(streams_header())
+            .child(div().w(px(20.)).flex_none())
+            .child(div().w(px(42.)).flex_none().flex().justify_end().child(icon("clock").size(px(12.)).text_color(text3())));
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(Self::section(&format!("Songs in Your Library · {n}")))
+                .child(cols)
+                .child(list),
+        );
+        page = page.child(body);
         self.scroll_page("lartist", page, cx).into_any_element()
     }
 
@@ -1453,12 +1707,31 @@ impl Player {
     }
 }
 
-/// Worldwide listens for a row: "12M" (Last.fm) or a small popularity meter (Deezer).
-pub(super) fn listen_cell(stat: Option<super::listens::Stat>) -> Div {
-    let cell = div().w(px(64.)).flex_none().flex().items_center().justify_end().pr(px(8.));
-    let Some(stat) = stat else { return cell };
+/// Size of the "Latest Release" card on artist pages.
+const LATEST_W: f32 = 220.;
+
+/// Width of the Streams column in every song list.
+pub(super) const STREAM_W: f32 = 84.;
+
+/// "Streams" column title, aligned with [`listen_cell`].
+pub(super) fn streams_header() -> Div {
+    div().w(px(STREAM_W)).flex_none().flex().justify_end().pr(px(10.)).child("Streams")
+}
+
+/// Worldwide listens for a row: "12M" with a headphones mark, a small popularity meter
+/// (Deezer rank only), or faint dots while the lookup runs.
+pub(super) fn listen_cell(stat: Option<super::listens::Stat>, waiting: bool) -> Div {
+    let cell = div().w(px(STREAM_W)).flex_none().flex().items_center().justify_end().gap(px(5.)).pr(px(10.));
+    let Some(stat) = stat else {
+        return cell.when(waiting, |d| d.text_size(px(12.)).text_color(text3().opacity(0.5)).child("···"));
+    };
     match stat.cell() {
-        (Some(label), _) => cell.text_size(px(11.5)).text_color(text3()).child(SharedString::from(label)),
+        (Some(label), _) => cell
+            .text_size(px(12.5))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(text2())
+            .child(icon("headphones").size(px(11.)).text_color(text3()))
+            .child(SharedString::from(label)),
         (None, pop) if pop > 0. => {
             let mut bars = div().flex().items_end().gap(px(2.)).h(px(10.));
             for k in 0..5 {
@@ -1469,27 +1742,6 @@ pub(super) fn listen_cell(stat: Option<super::listens::Stat>) -> Div {
         }
         _ => cell,
     }
-}
-
-/// Local UTC offset in seconds (from `date`, cached), for the greeting.
-fn chrono_local_offset() -> i64 {
-    use std::sync::OnceLock;
-    static OFF: OnceLock<i64> = OnceLock::new();
-    *OFF.get_or_init(|| {
-        crate::proc::cmd("date")
-            .arg("+%z")
-            .output()
-            .ok()
-            .and_then(|o| {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                let sign = if s.starts_with('-') { -1 } else { 1 };
-                let d = s.trim_start_matches(['+', '-']);
-                let h: i64 = d.get(0..2)?.parse().ok()?;
-                let m: i64 = d.get(2..4)?.parse().ok()?;
-                Some(sign * (h * 3600 + m * 60))
-            })
-            .unwrap_or(0)
-    })
 }
 
 #[cfg(test)]
@@ -1503,5 +1755,7 @@ mod tests {
         assert_eq!(links, ["Yeat", "Drake", "Future", "Kodak"]);
         assert_eq!(p.iter().map(|(t, _)| t.as_str()).collect::<String>(), "Yeat, Drake & Future feat. Kodak");
         assert_eq!(split_artists("Lil Uzi Vert").len(), 1);
+        // Letters whose lower case is longer must not shift the cuts.
+        assert_eq!(split_artists("İİ Feat. Ünal").len(), 3);
     }
 }

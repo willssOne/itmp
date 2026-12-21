@@ -1,7 +1,7 @@
-//! Settings: storage, lyrics & audio options, scrobbling, Spotify links, and the look
-//! (effect presets, themes, visualizer and cinema styles, individual effects).
+//! Settings: storage, lyrics & audio options, scrobbling, Spotify links, and Appearance
+//! (accent colour, visualizer style, Cinema and motion).
 
-use gpui::{div, hsla, img, prelude::*, px, Context, Div, ObjectFit, SharedString, Window};
+use gpui::{div, hsla, img, prelude::*, px, Context, Div, MouseButton, ObjectFit, SharedString, Window};
 
 use super::{style::*, Player};
 use crate::{ButtonAction, SettingsTab};
@@ -22,7 +22,7 @@ impl Player {
                 this.list.reset();
                 this.act(ButtonAction::SettingsTab(SettingsTab::General), cx)
             })))
-            .child(segment("set-fx", "Look & Effects", tab == SettingsTab::Effects).on_click(cx.listener(|this, _, _, cx| {
+            .child(segment("set-fx", "Appearance", tab == SettingsTab::Effects).on_click(cx.listener(|this, _, _, cx| {
                 this.list.reset();
                 this.act(ButtonAction::SettingsTab(SettingsTab::Effects), cx)
             })));
@@ -353,6 +353,7 @@ impl Player {
             );
             for (i, tr) in self.eng.spotify_tracks.iter().enumerate() {
                 let saved = self.eng.is_saved(&tr.title, &tr.artist, tr.duration_sec);
+                let right_job = crate::Job::from_spec(tr, None);
                 card = card.child(
                     div()
                         .id(("sp-tr", i))
@@ -367,10 +368,11 @@ impl Player {
                             this.eng.start_spotify_download_track(i, true);
                             cx.notify();
                         }))
+                        .on_mouse_down(MouseButton::Right, self.remote_click(right_job, cx))
                         .child(div().w(px(24.)).text_size(px(11.5)).text_color(text3()).child(format!("{}", i + 1)))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(SharedString::from(tr.title.clone())))
                         .child(div().w(gpui::relative(0.3)).truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(tr.artist.clone())))
-                        .child(div().w(px(24.)).child(if saved { icon("check").size(px(13.)).text_color(accent_h()) } else { icon("download").size(px(13.)).text_color(text3()) }))
+                        .child(div().w(px(24.)).when(saved, |d| d.child(icon("check").size(px(13.)).text_color(accent_h()))))
                         .child(div().w(px(40.)).text_size(px(12.)).text_color(text2()).child(fmt_time(tr.duration_sec as f64))),
                 );
             }
@@ -441,42 +443,59 @@ impl Player {
     }
 
     fn settings_effects(&mut self, cx: &mut Context<Self>) -> Div {
-        use crate::effects::{EffectId, EffectPreset};
+        use crate::{effects::EffectId, theme::ThemePreset, visualizer::VizMode};
         let lib = &self.eng.lib;
+        let fx = lib.effects;
+        let current = if fx.mono_studio {
+            AccentPick::Mono
+        } else if fx.album_tint {
+            AccentPick::Cover
+        } else {
+            AccentPick::Preset(lib.theme_preset)
+        };
 
-        let mut presets = div().flex().flex_wrap().gap(px(8.)).p(px(14.));
-        for (i, p) in [EffectPreset::Minimal, EffectPreset::Studio, EffectPreset::Cinema, EffectPreset::MonoConsole].into_iter().enumerate() {
-            presets = presets.child(chip(("fxp", i), p.label(), false).on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::EffectPreset(p), cx))));
-        }
-
-        let mut themes = div().flex().flex_wrap().gap(px(8.)).p(px(14.));
-        for (i, t) in crate::theme::ThemePreset::ALL.into_iter().enumerate() {
-            themes = themes.child(chip(("theme", i), t.label(), t == lib.theme_preset).on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::ThemePreset(t), cx))));
-        }
-
-        let mut viz = div().flex().flex_wrap().gap(px(8.)).p(px(14.));
-        for (i, m) in crate::visualizer::VizMode::ALL.into_iter().enumerate() {
-            viz = viz.child(chip(("vizm", i), m.label(), m == lib.viz_mode).on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::VizMode(m), cx))));
-        }
-
-
-        let mut fx = group_card();
-        for (i, id) in EffectId::ALL.into_iter().enumerate() {
-            let on = lib.effects.get(id);
-            fx = fx.child(
-                group_row(id.name(), Some(id.description().to_string()))
-                    .id(("fx", i))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(hover()))
-                    .child(switch(on))
-                    .on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::ToggleEffect(id), cx))),
+        // Column counts divide the tile counts (12 accents, 6 visualizers) so every row is full.
+        let width = (self.page_w.get() - 64.).clamp(1., 860.);
+        let mut accents = tile_grid(match width {
+            w if w >= 660. => 4,
+            w if w >= 480. => 3,
+            w if w >= 300. => 2,
+            _ => 1,
+        });
+        let picks = ThemePreset::ALL.into_iter().map(AccentPick::Preset).chain([AccentPick::Cover, AccentPick::Mono]);
+        for (i, pick) in picks.enumerate() {
+            let tint = pick.swatch(self.eng.cover_accent);
+            accents = accents.child(
+                option_tile(("accent", i), pick.icon(), tint, pick.label(), None, pick == current)
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_accent(pick, cx))),
             );
         }
 
-        let ui = self.eng.lib.ui.clone();
+        let mut viz = tile_grid(match width {
+            w if w >= 640. => 3,
+            w if w >= 400. => 2,
+            _ => 1,
+        });
+        for (i, m) in VizMode::ALL.into_iter().enumerate() {
+            viz = viz.child(
+                option_tile(("vizm", i), viz_icon(m), accent_h(), m.label(), Some(viz_caption(m)), m == lib.viz_mode)
+                    .on_click(cx.listener(move |this, _, _, cx| this.act(ButtonAction::VizMode(m), cx))),
+            );
+        }
+        let rainbow = group_card().mt(px(10.)).child(
+            row_switch("viz-rainbow", "Rainbow colours", Some("Paint the visualizer across the colour wheel instead of your accent colour".into()), fx.rainbow_spectrum)
+                .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleEffect(EffectId::RainbowSpectrum), cx))),
+        );
+
+        let cinema = group_card().child(
+            row_switch("cine-hud", "Always show song info", Some("Keeps the title and Exit button on screen in Cinema. When off, they appear on hover".into()), self.eng.cinema.show_hud)
+                .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCinemaHud, cx))),
+        );
+
+        let ui = &lib.ui;
         let motion = group_card()
             .child(
-                row_switch("reduced", "Reduce Motion", Some("Turns off slides, bounces, drifting backgrounds and Cinema shake; things fade instead".into()), ui.reduced_motion)
+                row_switch("reduced", "Reduce motion", Some("Swaps slides, bounces and Cinema shake for simple fades".into()), ui.reduced_motion)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.eng.edit(|lib| lib.ui.reduced_motion = !lib.ui.reduced_motion);
                         this.apply_theme();
@@ -484,7 +503,7 @@ impl Player {
                     })),
             )
             .child(
-                row_switch("static-bg", "Still backgrounds", Some("Keep the blurred artwork behind the full player from drifting".into()), ui.static_backdrop)
+                row_switch("static-bg", "Still artwork background", Some("Stops the blurred album art behind the player from drifting".into()), ui.static_backdrop)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.eng.edit(|lib| lib.ui.static_backdrop = !lib.ui.static_backdrop);
                         cx.notify();
@@ -494,17 +513,154 @@ impl Player {
         div()
             .flex()
             .flex_col()
+            .child(described("Accent colour", "Colours buttons, switches, the progress bar and the visualizer", accents))
+            .child(described("Visualizer", "The animation on the EQ & Visualizer page", div().flex().flex_col().child(viz).child(rainbow)))
+            .child(section("Cinema", cinema))
             .child(section("Motion", motion))
-            .child(section("Presets", group_card().child(presets)))
-            .child(section("Theme · tints the accent colour", group_card().child(themes)))
-            .child(section("Visualizer", group_card().child(viz)))
-            .child(section(
-                "Cinema",
-                group_card()
-                    .child(row_switch("cine-hud", "Show HUD", Some("Song info and timing overlay in Cinema".into()), self.eng.cinema.show_hud).on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCinemaHud, cx)))),
-            ))
-            .child(section("Effects", fx))
     }
+
+    /// Theme presets, album-art colour and Monochrome are one choice: picking one turns the others off.
+    fn pick_accent(&mut self, pick: AccentPick, cx: &mut Context<Self>) {
+        use crate::effects::EffectId;
+        let fx = self.eng.lib.effects;
+        if fx.mono_studio != (pick == AccentPick::Mono) {
+            self.eng.trigger_button(ButtonAction::ToggleEffect(EffectId::MonoStudio));
+        }
+        if fx.album_tint != (pick == AccentPick::Cover) {
+            self.eng.trigger_button(ButtonAction::ToggleEffect(EffectId::AlbumTint));
+        }
+        if let AccentPick::Preset(t) = pick {
+            self.eng.trigger_button(ButtonAction::ThemePreset(t));
+        }
+        self.eng.set_notice(format!("Accent colour: {}", pick.label()));
+        self.apply_theme();
+        cx.notify();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AccentPick {
+    Preset(crate::theme::ThemePreset),
+    Cover,
+    Mono,
+}
+
+impl AccentPick {
+    fn label(self) -> &'static str {
+        use crate::theme::ThemePreset;
+        match self {
+            // The app's own red; "Auto" only means the Omarchy theme in the terminal UI.
+            AccentPick::Preset(ThemePreset::Auto) => "Pear",
+            AccentPick::Preset(t) => t.label(),
+            AccentPick::Cover => "Album art",
+            AccentPick::Mono => "Monochrome",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        use crate::theme::ThemePreset::*;
+        match self {
+            AccentPick::Preset(Auto) => "theme-pear",
+            AccentPick::Preset(Midnight) => "theme-midnight",
+            AccentPick::Preset(Catppuccin) => "theme-cat",
+            AccentPick::Preset(TokyoNight) => "theme-city",
+            AccentPick::Preset(RosePine) => "theme-rose",
+            AccentPick::Preset(Cyberpunk) => "theme-chip",
+            AccentPick::Preset(Forest) => "theme-tree",
+            AccentPick::Preset(Sunset) => "theme-sunset",
+            AccentPick::Preset(Nord) => "theme-snow",
+            AccentPick::Preset(Obsidian) => "theme-gem",
+            AccentPick::Cover => "theme-cover",
+            AccentPick::Mono => "theme-mono",
+        }
+    }
+
+    /// The accent this choice gives the app (matches `Player::apply_theme`).
+    fn swatch(self, cover: Option<ratatui::style::Color>) -> gpui::Hsla {
+        use crate::theme::{Theme, ThemePreset};
+        let hex = match self {
+            AccentPick::Mono => Some(0xd8d8dc),
+            AccentPick::Cover => cover.and_then(tui_color).map(super::lift_accent),
+            AccentPick::Preset(ThemePreset::Auto) => Some(0xfa2d48),
+            AccentPick::Preset(t) => tui_color(Theme::for_preset(t).accent).map(super::lift_accent),
+        };
+        hex.map(|h| gpui::rgb(h).into()).unwrap_or_else(text2)
+    }
+}
+
+fn viz_icon(m: crate::visualizer::VizMode) -> &'static str {
+    use crate::visualizer::VizMode::*;
+    match m {
+        Bars => "viz-bars",
+        Mirror => "viz-mirror",
+        Wave => "viz-wave",
+        Pulse => "viz-pulse",
+        Waterfall => "viz-waterfall",
+        Starfield => "viz-stars",
+    }
+}
+
+fn viz_caption(m: crate::visualizer::VizMode) -> &'static str {
+    use crate::visualizer::VizMode::*;
+    match m {
+        Bars => "Spectrum bars with falling peaks",
+        Mirror => "Bars mirrored around the centre",
+        Wave => "Layered waves that swell with the bass",
+        Pulse => "Rings that pulse out from the centre",
+        Waterfall => "The spectrum scrolling up over time",
+        Starfield => "Stars that rush past on the beat",
+    }
+}
+
+fn tile_grid(cols: u16) -> Div {
+    div().grid().grid_cols(cols).gap(px(8.))
+}
+
+/// A selectable card: tinted icon badge, name, optional one-line explanation.
+fn option_tile(id: impl Into<gpui::ElementId>, glyph: &'static str, tint: gpui::Hsla, label: &'static str, caption: Option<&'static str>, on: bool) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(10.))
+        .p(px(10.))
+        .rounded(px(10.))
+        .border_1()
+        .cursor_pointer()
+        .when(on, |d| d.bg(accent_h().opacity(0.14)).border_color(accent_h().opacity(0.7)))
+        .when(!on, |d| d.bg(card()).border_color(separator()).hover(|s| s.bg(hover())))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(34.))
+                .rounded(px(8.))
+                .bg(tint.opacity(0.16))
+                .child(icon(glyph).size(px(19.)).text_color(tint)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(label))
+                .when_some(caption, |d, c| d.child(div().text_size(px(11.)).text_color(text2()).child(c))),
+        )
+        .when(on, |d| d.child(icon("check").size(px(14.)).text_color(accent_h())))
+}
+
+/// A section heading with a short plain-language line under it.
+fn described(label: &'static str, note: &'static str, body: Div) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .child(section_label(label).pb(px(2.)))
+        .child(div().px(px(4.)).pb(px(10.)).text_size(px(11.5)).text_color(text3()).child(note))
+        .child(body)
 }
 
 /// (sync ready, AI Surround ready, GPU it runs on, GPU it could switch to).

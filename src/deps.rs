@@ -1,5 +1,7 @@
 //! First-run setup of the command-line tools Pear Music drives: yt-dlp (search and downloads),
-//! ffmpeg/ffprobe (analysis and conversion) and, on Windows, mpv (playback). A tool that is not
+//! deno (yt-dlp needs a JavaScript runtime for full-speed YouTube audio), ffmpeg/ffprobe
+//! (analysis and conversion), on Windows mpv (playback), and on demand uv (the Python
+//! environments behind lyric sync and AI Surround). A tool that is not
 //! already on PATH is downloaded from its official GitHub release into `<data>/itmp-tools/<tool>/`.
 //! `add_to_path` puts those folders at the end of PATH, so tools the user installed always win,
 //! and every `proc::cmd("yt-dlp")` finds ours otherwise. Like `update.rs`, HTTP goes through
@@ -15,15 +17,14 @@ use std::time::{Duration, SystemTime};
 /// Anything smaller than this is not a real download (an error page, a truncated file...).
 const MIN_DOWNLOAD_BYTES: u64 = 1_048_576;
 /// How often our own yt-dlp checks for a new version. YouTube changes break old ones quickly.
-const YT_DLP_REFRESH: Duration = Duration::from_secs(3 * 24 * 3600);
+const REFRESH_EVERY: Duration = Duration::from_secs(2 * 24 * 3600);
 
 enum Source {
     /// A ready-to-run file.
     File(&'static str),
     /// A `.zip` or `.tar.xz`: `bins` and the DLLs next to `bins[0]` are copied out.
     Archive(&'static str),
-    // Only Windows (mpv) needs it today.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[allow(dead_code)]
     /// Like `Archive`, but the file name changes with each version, so the latest release of
     /// `repo` is asked for the asset whose name starts with `prefix` and ends with `suffix`.
     LatestAsset { repo: &'static str, prefix: &'static str, suffix: &'static str },
@@ -37,15 +38,46 @@ struct Tool {
     /// Argument that makes `bins[0]` print its version and exit 0, to check the install.
     version_arg: &'static str,
     source: Source,
+    /// Name of `bins[0]` inside the archive when it differs (renamed on install).
+    archived_as: Option<&'static str>,
+    /// Keep everything next to `bins[0]`: PyInstaller folder builds need their `_internal/`.
+    whole_dir: bool,
+    /// Installed only when a feature asks for it (`require`), not at startup.
+    on_demand: bool,
+    /// GitHub repo whose latest tag is compared with `bins[0] --version` to refresh our copy.
+    refresh_repo: Option<&'static str>,
 }
 
+/// Defaults for the optional `Tool` fields.
+const PLAIN: Tool = Tool {
+    name: "",
+    bins: &[],
+    version_arg: "--version",
+    source: Source::File(""),
+    archived_as: None,
+    whole_dir: false,
+    on_demand: false,
+    refresh_repo: None,
+};
+
+// yt-dlp's folder builds start about twice as fast as the single-file ones, which unpack
+// themselves on every run (and get scanned by Windows Defender each time).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const TOOLS: &[Tool] = &[
     Tool {
         name: "yt-dlp",
         bins: &["yt-dlp"],
-        version_arg: "--version",
-        source: Source::File("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"),
+        source: Source::Archive("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux.zip"),
+        archived_as: Some("yt-dlp_linux"),
+        whole_dir: true,
+        refresh_repo: Some("yt-dlp/yt-dlp"),
+        ..PLAIN
+    },
+    Tool {
+        name: "deno",
+        bins: &["deno"],
+        source: Source::Archive("https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"),
+        ..PLAIN
     },
     Tool {
         name: "ffmpeg",
@@ -54,6 +86,14 @@ const TOOLS: &[Tool] = &[
         source: Source::Archive(
             "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
         ),
+        ..PLAIN
+    },
+    Tool {
+        name: "uv",
+        bins: &["uv"],
+        source: Source::Archive("https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-gnu.tar.gz"),
+        on_demand: true,
+        ..PLAIN
     },
 ];
 
@@ -62,14 +102,22 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "yt-dlp",
         bins: &["yt-dlp"],
-        version_arg: "--version",
-        source: Source::File("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"),
+        source: Source::Archive("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip"),
+        whole_dir: true,
+        refresh_repo: Some("yt-dlp/yt-dlp"),
+        ..PLAIN
+    },
+    Tool {
+        name: "deno",
+        bins: &["deno"],
+        source: Source::Archive("https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"),
+        ..PLAIN
     },
     Tool {
         name: "mpv",
         bins: &["mpv"],
-        version_arg: "--version",
         source: Source::LatestAsset { repo: "mpv-player/mpv", prefix: "mpv-v", suffix: "-x86_64-pc-windows-msvc.zip" },
+        ..PLAIN
     },
     Tool {
         name: "ffmpeg",
@@ -78,6 +126,14 @@ const TOOLS: &[Tool] = &[
         source: Source::Archive(
             "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip",
         ),
+        ..PLAIN
+    },
+    Tool {
+        name: "uv",
+        bins: &["uv"],
+        source: Source::Archive("https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"),
+        on_demand: true,
+        ..PLAIN
     },
 ];
 
@@ -130,6 +186,16 @@ fn enabled() -> bool {
     env::var_os("PEAR_NO_TOOLS").is_none() && env::var_os("PEAR_TEST").is_none()
 }
 
+/// True if `tool` has to be (re)installed: a program is missing, or our copy is an old
+/// single-file yt-dlp that the faster folder build replaces.
+fn needs_install(tool: &Tool, dir: &Path) -> bool {
+    if tool.bins.iter().any(|b| find_on_path(b).is_none()) {
+        return true;
+    }
+    let own = dir.join(tool.name);
+    tool.whole_dir && own.join(exe_name(tool.bins[0])).is_file() && !own.join("_internal").is_dir()
+}
+
 /// Installs every missing tool and refreshes our own yt-dlp. Meant to run once at startup on a
 /// background thread; `notify` gets short progress lines for the on-screen notice.
 pub fn ensure(mut notify: impl FnMut(String)) {
@@ -137,19 +203,51 @@ pub fn ensure(mut notify: impl FnMut(String)) {
         return;
     }
     let dir = tools_dir();
-    for tool in TOOLS {
-        if tool.bins.iter().all(|b| find_on_path(b).is_some()) {
-            if tool.name == "yt-dlp" {
-                refresh_yt_dlp(&dir.join(tool.name));
-            }
+    for tool in TOOLS.iter().filter(|t| !t.on_demand) {
+        if !needs_install(tool, &dir) {
+            refresh(tool, &dir);
             continue;
         }
+        let t0 = std::time::Instant::now();
         notify(format!("Setting up {}…", tool.name));
         match install(tool, &dir) {
-            Ok(()) => notify(format!("{} is ready", tool.name)),
-            Err(e) => notify(format!("Could not set up {}: {e}. Pear Music will try again next launch.", tool.name)),
+            Ok(()) => {
+                crate::devstats::event(format!("installed {} in {:.1}s", tool.name, t0.elapsed().as_secs_f64()));
+                notify(format!("{} is ready", tool.name))
+            }
+            Err(e) => {
+                crate::devstats::event(format!("could not install {}: {e}", tool.name));
+                notify(format!("Could not set up {}: {e}. Pear Music will try again next launch.", tool.name))
+            }
         }
     }
+}
+
+/// The path of tool `name` (an on-demand one such as uv included), installing it first if
+/// needed. For features that need a tool right now, such as lyric sync setup.
+pub fn require(name: &str, mut notify: impl FnMut(String)) -> Result<PathBuf, String> {
+    let tool = TOOLS.iter().find(|t| t.name == name);
+    if let Some(path) = find_on_path(name) {
+        if tool.is_none_or(|t| !needs_install(t, &tools_dir())) {
+            return Ok(path);
+        }
+    }
+    let tool = tool.ok_or_else(|| format!("{name} is not installed"))?;
+    notify(format!("Setting up {name}…"));
+    install(tool, &tools_dir())?;
+    find_on_path(name).ok_or_else(|| format!("{name} is not installed"))
+}
+
+/// True if a real Python 3 runs (not Windows' Microsoft Store placeholder, which exits 9009).
+pub fn has_python() -> bool {
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    crate::proc::cmd(py)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// `pear-music setup-tools`: the same as `ensure`, printing to the terminal, then each tool's path.
@@ -159,7 +257,7 @@ pub fn setup_cli() -> Result<(), String> {
         failed |= msg.starts_with("Could not");
         eprintln!("{msg}");
     });
-    for tool in TOOLS {
+    for tool in TOOLS.iter().filter(|t| !t.on_demand) {
         for bin in tool.bins {
             match find_on_path(bin) {
                 Some(p) => println!("{bin}: {}", p.display()),
@@ -177,23 +275,41 @@ pub fn setup_cli() -> Result<(), String> {
     }
 }
 
-/// Runs `yt-dlp -U` on our own copy every few days. A user-installed yt-dlp is left alone.
-fn refresh_yt_dlp(own_dir: &Path) {
-    let exe = own_dir.join(exe_name("yt-dlp"));
-    if find_on_path("yt-dlp").as_deref() != Some(exe.as_path()) {
+/// Every couple of days, reinstalls our own copy of `tool` when its GitHub release has moved on.
+/// A copy the user installed is left alone.
+fn refresh(tool: &Tool, dir: &Path) {
+    let Some(repo) = tool.refresh_repo else {
+        return;
+    };
+    let own_dir = dir.join(tool.name);
+    let exe = own_dir.join(exe_name(tool.bins[0]));
+    if find_on_path(tool.bins[0]).as_deref() != Some(exe.as_path()) {
         return;
     }
-    let stamp = own_dir.join(".checked");
+    let stamp = dir.join(format!(".{}-checked", tool.name));
     let fresh = fs::metadata(&stamp)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .is_some_and(|age| age < YT_DLP_REFRESH);
+        .is_some_and(|age| age < REFRESH_EVERY);
     if fresh {
         return;
     }
-    let _ = crate::proc::cmd(&exe).arg("-U").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    let _ = fs::write(stamp, b"");
+    let _ = fs::write(&stamp, b"");
+    let Ok(latest) = latest_tag(repo) else {
+        return;
+    };
+    let current = crate::proc::cmd(&exe)
+        .arg(tool.version_arg)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    if current != latest.trim_start_matches('v') {
+        let res = install(tool, dir);
+        crate::devstats::event(format!("{} {current} -> {latest}: {}", tool.name, if res.is_ok() { "updated" } else { "update failed" }));
+    }
 }
 
 fn install(tool: &Tool, dir: &Path) -> Result<(), String> {
@@ -231,8 +347,19 @@ fn fill(tool: &Tool, stage: &Path) -> Result<(), String> {
     fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
     extract(&archive, &unpacked)?;
     let _ = fs::remove_file(&archive);
-    let bin_dir = find_dir_with(&unpacked, &exe_name(tool.bins[0]), 4)
+    let archived = exe_name(tool.archived_as.unwrap_or(tool.bins[0]));
+    let bin_dir = find_dir_with(&unpacked, &archived, 4)
         .ok_or_else(|| format!("{} is not in the download", tool.bins[0]))?;
+    if tool.whole_dir {
+        for entry in fs::read_dir(&bin_dir).map_err(|e| e.to_string())?.flatten() {
+            let name = entry.file_name();
+            let to = stage.join(if name == archived { exe_name(tool.bins[0]) } else { name });
+            fs::rename(entry.path(), &to).map_err(|e| e.to_string())?;
+        }
+        make_executable(&stage.join(exe_name(tool.bins[0])));
+        let _ = fs::remove_dir_all(&unpacked);
+        return Ok(());
+    }
     // The tool's own executables and the DLLs they load; extras such as ffplay stay behind.
     let wanted: Vec<OsString> = tool.bins.iter().map(|b| exe_name(b)).collect();
     for entry in fs::read_dir(&bin_dir).map_err(|e| e.to_string())?.flatten() {
@@ -289,8 +416,8 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
     }
 }
 
-/// Download URL of the newest asset of `repo` named `<prefix>...<suffix>`.
-fn latest_asset(repo: &str, prefix: &str, suffix: &str) -> Result<String, String> {
+/// The latest release of `repo`, from the GitHub API.
+fn latest_release(repo: &str) -> Result<serde_json::Value, String> {
     let out = crate::proc::cmd("curl")
         .args(["-sfL", "--connect-timeout", "20", "--max-time", "30", "-A", "pear-music"])
         .args(["-H", "Accept: application/vnd.github+json"])
@@ -299,9 +426,20 @@ fn latest_asset(repo: &str, prefix: &str, suffix: &str) -> Result<String, String
         .stderr(Stdio::null())
         .output()
         .map_err(|e| format!("curl is not available ({e})"))?;
-    let release: serde_json::Value =
-        serde_json::from_slice(&out.stdout).map_err(|_| "could not look up the latest version".to_string())?;
-    release
+    serde_json::from_slice(&out.stdout).map_err(|_| "could not look up the latest version".to_string())
+}
+
+fn latest_tag(repo: &str) -> Result<String, String> {
+    latest_release(repo)?
+        .get("tag_name")
+        .and_then(|t| t.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "could not look up the latest version".to_string())
+}
+
+/// Download URL of the newest asset of `repo` named `<prefix>...<suffix>`.
+fn latest_asset(repo: &str, prefix: &str, suffix: &str) -> Result<String, String> {
+    latest_release(repo)?
         .get("assets")
         .and_then(|a| a.as_array())
         .into_iter()
@@ -312,26 +450,36 @@ fn latest_asset(repo: &str, prefix: &str, suffix: &str) -> Result<String, String
         .ok_or_else(|| "could not find a download for this computer".to_string())
 }
 
-/// Unpacks with the system `tar`: GNU tar reads `.tar.xz`, and Windows 10/11's built-in
-/// bsdtar reads `.zip`. On Windows the System32 copy is named so Git's GNU tar is never used.
+/// Unpacks a `.zip`, `.tar.gz` or `.tar.xz`. Windows 10/11's built-in bsdtar reads all three
+/// (the System32 copy is named so Git's GNU tar is never used). On Linux, GNU tar handles the
+/// tarballs, and zips go through whichever of unzip, bsdtar or Python is installed.
 fn extract(archive: &Path, into: &Path) -> Result<(), String> {
+    let run = |program: &Path, args: &[&std::ffi::OsStr]| {
+        crate::proc::cmd(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let (a, i) = (archive.as_os_str(), into.as_os_str());
     #[cfg(windows)]
-    let tar = env::var_os("SystemRoot")
-        .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("tar"));
+    let ok = {
+        let tar = env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("tar"));
+        run(&tar, &["-xf".as_ref(), a, "-C".as_ref(), i])
+    };
     #[cfg(not(windows))]
-    let tar = PathBuf::from("tar");
-    let ok = crate::proc::cmd(&tar)
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(into)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let ok = if archive.extension().is_some_and(|e| e == "zip") {
+        run(Path::new("unzip"), &["-oq".as_ref(), a, "-d".as_ref(), i])
+            || run(Path::new("bsdtar"), &["-xf".as_ref(), a, "-C".as_ref(), i])
+            || run(Path::new("python3"), &["-m".as_ref(), "zipfile".as_ref(), "-e".as_ref(), a, i])
+    } else {
+        run(Path::new("tar"), &["-xf".as_ref(), a, "-C".as_ref(), i])
+    };
     if ok {
         Ok(())
     } else {

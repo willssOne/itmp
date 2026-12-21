@@ -6,6 +6,7 @@ mod cache;
 mod censor;
 mod cinema;
 mod deps;
+mod devstats;
 mod dna;
 mod downloader;
 mod dsp;
@@ -15,6 +16,7 @@ mod connect;
 mod genius;
 mod proc;
 mod preview;
+mod plcover;
 mod stream;
 mod jobs;
 mod gui;
@@ -31,6 +33,8 @@ mod scrobble;
 mod spotify;
 mod stats;
 mod surround;
+mod search;
+mod songart;
 mod sync;
 mod tempo;
 mod transitions;
@@ -42,7 +46,7 @@ mod xfade;
 
 use artist::{
     fetch_album_detail, fetch_artist_profile, find_and_fetch_album_by_name,
-    parse_spotify_artist_id, search_albums, AlbumDetail, AlbumSummary, ArtistProfile,
+    parse_spotify_artist_id, AlbumDetail, AlbumSummary, ArtistProfile,
 };
 use cache::{
     add_track_to_playlist, audio_dir, clean_artist_name, edit_library_fast, fmt_mb, fmt_time,
@@ -271,12 +275,13 @@ enum InputMode {
 
 enum WorkerMsg {
     StreamReady(u64, String, bool, bool, Result<stream::Stream, String>),
-    StreamCover(String, String),
+    /// Artwork found for songs saved without any.
+    Artwork(Vec<songart::Found>),
     PreviewSource(u64, Result<String, String>),
     Progress(String),
-    SearchDone(u64, String, Result<downloader::SongPage, String>),
+    SearchDone(u64, String, Result<search::SearchPage, String>),
     MoreSongs(u64, Result<downloader::SongPage, String>),
-    SearchAlbumsDone(u64, String, Result<Vec<AlbumSummary>, String>),
+    Suggested(u64, String, search::Suggestions),
     ThumbReady(String, PathBuf),
     DownloadDone(Box<Job>, Result<(String, String), String>), // (filename, msg)
     ImportDone(Result<String, String>),
@@ -327,6 +332,8 @@ struct Job {
     artist: String,
     album: String,
     cover: Option<String>,
+    /// Picture shown with the search result: only used when there's no better art.
+    thumb: Option<String>,
     duration_sec: u64,
     playlist: Option<String>,
     liked: bool,
@@ -383,13 +390,14 @@ impl Job {
         let (title, artist) = item.song_name();
         Job {
             source: item.source_url(),
-            source_id: Some(item.id.clone()),
+            source_id: item.source_id().map(str::to_string),
             title,
             artist,
             album: item.album.clone(),
             // Use catalog square cover art when available; otherwise let the download supply full-res art.
             cover: (!item.thumbnail.is_empty() && item.official_audio)
                 .then(|| item.thumbnail.clone()),
+            thumb: Some(item.thumbnail.clone()).filter(|t| !t.is_empty()),
             duration_sec: item.seconds(),
             ..Job::default()
         }
@@ -651,6 +659,15 @@ struct App {
     search_state: ListState,
     search_albums_list: Vec<AlbumSummary>,
     search_album_state: ListState,
+    /// Best match for the query (an artist, song or album), shown big above the results.
+    search_top: Option<search::TopHit>,
+    search_artists: Vec<search::ArtistHit>,
+    /// Library songs (file names) matching the query, shown before online results.
+    search_library: Vec<String>,
+    /// Typeahead: latest request id, the text the suggestions answer, and the suggestions.
+    suggest_req: u64,
+    suggest_for: String,
+    suggestions: search::Suggestions,
     playlist_pick_state: ListState,
 
     // Spotify linking & playlist browser (lives in Settings!)
@@ -660,6 +677,8 @@ struct App {
     spotify_cols: Vec<SpotifyCollection>,
     spotify_col_state: ListState,
     spotify_open_col: Option<SpotifyCollection>,
+    /// A Spotify collection picked in the New Playlist sheet: imported as soon as its tracks load.
+    spotify_import_pending: Option<String>,
     spotify_tracks: Vec<SpotifyTrackSpec>,
     spotify_track_state: ListState,
 
@@ -883,6 +902,12 @@ impl App {
             search_state: ListState::default(),
             search_albums_list: Vec::new(),
             search_album_state: ListState::default(),
+            search_top: None,
+            search_artists: Vec::new(),
+            search_library: Vec::new(),
+            suggest_req: 0,
+            suggest_for: String::new(),
+            suggestions: Default::default(),
             playlist_pick_state: ListState::default(),
             settings_tab: SettingsTab::General,
             effects_state,
@@ -890,6 +915,7 @@ impl App {
             spotify_cols: initial_sp_cols,
             spotify_col_state: initial_sp_state,
             spotify_open_col: None,
+            spotify_import_pending: None,
             spotify_tracks: Vec::new(),
             spotify_track_state: ListState::default(),
             artist_profile: None,
@@ -987,6 +1013,37 @@ impl App {
                 })
             })
             .unwrap_or(false)
+    }
+
+    /// Gets an online song ready to play at once (see `stream::warm`).
+    fn warm_entry(&self, entry: cache::TrackEntry) {
+        let limit = self.max_bytes.saturating_sub(cache::playback_cache_bytes(&self.lib));
+        stream::warm(entry, self.dir.clone(), limit);
+    }
+
+    /// Like `warm_entry`, for a song that may not be in the library yet.
+    pub(crate) fn warm_job(&self, job: &Job) {
+        if self.find_saved(job).is_none() {
+            self.warm_entry(stream::entry_for(job));
+        }
+    }
+
+    /// Gets the first songs of a page that just opened ready to play.
+    pub(crate) fn warm_top(&self, tracks: &[SpotifyTrackSpec]) {
+        for tr in tracks.iter().take(6) {
+            let job = Job::from_spec(tr, None);
+            match self.find_saved(&job) {
+                Some(file) => self.warm_file(&file),
+                None => self.warm_entry(stream::entry_for(&job)),
+            }
+        }
+    }
+
+    /// Warms a library song if it is an online one.
+    pub(crate) fn warm_file(&self, file: &str) {
+        if let Some(e) = self.lib.entries.get(file).filter(|e| e.stream.is_some()) {
+            self.warm_entry(e.clone());
+        }
     }
 
     fn find_saved(&self, job: &Job) -> Option<String> {
@@ -2011,7 +2068,7 @@ impl App {
         }
         let n = tracks.len();
         let name = name.to_string();
-        self.edit(|lib| lib.playlists.push(Playlist { name, tracks }));
+        self.edit(|lib| lib.playlists.push(Playlist { name, tracks, cover: None }));
         n
     }
 
@@ -2032,6 +2089,7 @@ impl App {
             let token = self.next_job_id;
             self.play_when_ready = Some(token);
             self.set_notice(format!("Buffering · {}", entry.title));
+            self.player.prestart();
             let (tx, dir) = (self.tx.clone(), self.dir.clone());
             let limit = self.max_bytes.saturating_sub(cache::playback_cache_bytes(&self.lib));
             thread::spawn(move || {
@@ -2225,8 +2283,9 @@ impl App {
 
     fn prime_thumbs(&mut self, jobs: Vec<(String, String)>) {
         let mut missing = Vec::new();
+        let mut queued = HashSet::new();
         for (key, url) in jobs {
-            if self.thumbs.contains_key(&key) {
+            if !queued.insert(key.clone()) || self.thumbs.contains_key(&key) {
                 continue;
             }
             if let Some(path) = cached_remote_image(&key) {
@@ -2292,6 +2351,7 @@ impl App {
                 });
             }
         }
+        self.warm_top(&prof.top_tracks);
         self.artist_profile = Some(prof);
         self.prime_thumbs(jobs);
         self.set_notice(format!("Artist: {name} ({n} top tracks, {al_n} releases)"));
@@ -2436,12 +2496,23 @@ impl App {
 
     // Small library edits shared by the terminal and desktop UIs.
 
+    // Playlist edits store references only. Audio is resolved on playback.
+    fn save_playlist_tracks(&mut self, name: &str, jobs: Vec<Job>, files: Vec<String>) {
+        let mut art: Vec<_> = jobs.iter().map(|job| songart::Want::new(stream::entry_for(job).filename, job)).collect();
+        self.edit(|lib| insert_playlist_tracks(lib, name, jobs, files));
+        // Songs that were saved before have theirs.
+        art.retain(|w| self.lib.entries.get(&w.file).is_some_and(|e| e.cover.is_none()));
+        songart::fetch(&self.dir, art, self.tx.clone());
+        self.rebuild_track_list();
+        self.set_notice(format!("Added to playlist '{name}'"));
+    }
+
     fn create_playlist(&mut self, name: &str) -> bool {
         let name = name.trim().to_string();
         if name.is_empty() {
             return false;
         }
-        self.edit(|lib| lib.playlists.push(Playlist { name: name.clone(), tracks: Vec::new() }));
+        self.edit(|lib| lib.playlists.push(Playlist { name: name.clone(), tracks: Vec::new(), cover: None }));
         self.set_notice(format!("Created playlist '{name}'"));
         true
     }
@@ -2475,9 +2546,13 @@ impl App {
         let Some(name) = self.lib.playlists.get(pl_idx).map(|p| p.name.clone()) else {
             return;
         };
+        let cover = self.lib.playlists[pl_idx].cover.clone();
         self.edit(|lib| {
             lib.playlists.remove(pl_idx);
         });
+        if let Some(cover) = cover {
+            plcover::remove_files(&cover, &plcover::covers_dir(&self.dir));
+        }
         if let View::Playlist(i) = self.view {
             if i == pl_idx {
                 self.view = View::AllTracks;
@@ -2642,6 +2717,7 @@ impl App {
                 let _ = tx.send(WorkerMsg::AlbumCredits(req, album.credits, true));
             });
         }
+        self.warm_top(&det.tracks);
         self.album_detail = Some(det);
         self.prime_thumbs(thumb_jobs);
         self.set_notice(format!("Album: {title} ({n} tracks)"));
@@ -3008,7 +3084,10 @@ impl App {
     fn prepare_next(&mut self) {
         let next = self.queue.front().or_else(|| self.upcoming.front());
         if let Some(file) = next {
-            if file.ends_with(".stream") { return; }
+            if file.ends_with(".stream") {
+                self.warm_file(file);
+                return;
+            }
             if sync::available() && sync::needs_alignment(&self.dir, file) {
                 self.aligner.request_later(file);
             }
@@ -3787,13 +3866,18 @@ impl App {
                         Err(e) => self.set_notice(format!("Streaming failed: {e}")),
                     }
                 }
-                WorkerMsg::StreamCover(file, cover) => {
-                    if !self.lib.entries.contains_key(&file) { continue; }
+                WorkerMsg::Artwork(found) => {
+                    let current = self.player.current_file.clone()
+                        .filter(|c| found.iter().any(|f| &f.file == c));
                     self.edit(|lib| {
-                        if let Some(e) = lib.entries.get_mut(&file) { e.cover = Some(cover); }
+                        for f in found {
+                            let Some(e) = lib.entries.get_mut(&f.file) else { continue };
+                            e.cover = Some(f.cover);
+                            if let Some(album) = f.album.filter(|_| e.album.is_empty()) { e.album = album; }
+                        }
                     });
-                    if self.player.current_file.as_ref() == Some(&file) {
-                        self.refresh_cover_accent(Some(&file));
+                    if current.is_some() {
+                        self.refresh_cover_accent(current.as_deref());
                     }
                 }
                 WorkerMsg::PreviewSource(token, source) => self.start_sample(token, source.map(Into::into)),
@@ -3808,8 +3892,12 @@ impl App {
                     match result {
                         Ok((songs, cursor)) => {
                             self.song_cursor = cursor;
-                            self.prime_thumbs(songs.iter().filter(|r| !r.thumbnail.is_empty())
-                                .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone())).collect());
+                            let jobs = songs
+                                .iter()
+                                .filter(|r| !r.thumbnail.is_empty())
+                                .map(|r| (format!("url:{}", r.thumbnail), r.thumbnail.clone()))
+                                .collect();
+                            self.prime_thumbs(jobs);
                             self.search_results.extend(songs.iter().filter(|r| self.song_filter.matches(r)).cloned());
                             self.song_pool.extend(songs);
                             if self.search_state.selected().is_none() && !self.search_results.is_empty() {
@@ -3822,39 +3910,18 @@ impl App {
                         }
                     }
                 }
-                WorkerMsg::SearchDone(req_id, query, Ok((list, cursor))) => {
-                    if req_id != self.search_req_id { continue; }
-                    self.song_cursor = cursor;
-                    if !list.is_empty() {
-                        self.meta_cache.put_search_songs(&self.dir, &query, list.clone(), self.song_cursor.clone());
+                WorkerMsg::SearchDone(req_id, query, Ok(page)) => {
+                    if !page.songs.is_empty() || !page.albums.is_empty() {
+                        self.meta_cache.put_search(&self.dir, &query, &page);
                     }
+                    if req_id != self.search_req_id { continue; }
                     self.busy = false;
-                    if list.is_empty() && self.search_albums_list.is_empty() {
+                    if page.songs.is_empty() && page.albums.is_empty() && page.artists.is_empty() {
                         self.set_notice("No results found. Click Search or press / to try again.");
                         self.input_mode = InputMode::Normal;
                     } else {
-                        let jobs: Vec<(String, String)> = list
-                            .iter()
-                            .filter(|r| !r.thumbnail.is_empty())
-                            .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone()))
-                            .collect();
-                        self.song_pool = list;
-                        self.search_results = self.song_pool.clone();
-                        self.prime_thumbs(jobs);
-                        if !self.search_results.is_empty() {
-                            self.search_state.select(Some(0));
-                        } else if !self.search_albums_list.is_empty() {
-                            self.search_tab = SearchTab::AllReleases;
-                        }
-                        self.view = View::Search;
-                        self.focus = Focus::Main;
-                        self.input_mode = InputMode::SearchResults;
-                        self.set_notice(format!(
-                            "{} songs, {} releases for '{}'",
-                            self.search_results.len(),
-                            self.search_albums_list.len(),
-                            self.last_search_query
-                        ));
+                        // Browsing play counts must not start fetching audio blocks.
+                        self.apply_search_page(page);
                     }
                 }
                 WorkerMsg::SearchDone(req_id, _, Err(e)) => {
@@ -3863,37 +3930,28 @@ impl App {
                     }
                     self.busy = false;
                     self.set_notice(format!("Search failed: {e}"));
-                    if self.search_albums_list.is_empty() {
+                    if self.search_albums_list.is_empty() && self.search_library.is_empty() {
                         self.input_mode = InputMode::Normal;
                     }
                 }
-                WorkerMsg::SearchAlbumsDone(req_id, query, Ok(list)) => {
-                    if !list.is_empty() {
-                        self.meta_cache
-                            .put_search_albums(&self.dir, &query, list.clone());
-                    }
-                    if req_id != self.search_req_id {
-                        continue;
-                    }
-                    let jobs: Vec<(String, String)> = list
+                WorkerMsg::Suggested(req, input, suggestions) => {
+                    if req != self.suggest_req { continue; }
+                    self.suggest_for = input;
+                    let jobs = suggestions
+                        .entities
                         .iter()
-                        .filter_map(|a| {
-                            let u = a.cover_url.as_ref()?;
-                            Some((format!("url:{u}"), u.clone()))
+                        .filter_map(|e| {
+                            let thumb = match e {
+                                search::SuggestEntity::Artist { thumb, .. } => thumb.as_str(),
+                                search::SuggestEntity::Song(r) => r.thumbnail.as_str(),
+                                search::SuggestEntity::Album { thumb, .. } => thumb.as_str(),
+                            };
+                            (!thumb.trim().is_empty()).then(|| (format!("url:{thumb}"), thumb.to_string()))
                         })
                         .collect();
-                    self.search_albums_list = list;
+                    self.suggestions = suggestions;
                     self.prime_thumbs(jobs);
-                    self.search_album_state
-                        .select(if self.search_albums_list.is_empty() { None } else { Some(0) });
-                    if !self.search_albums_list.is_empty() && matches!(self.view, View::Search) {
-                        if !self.busy && self.song_pool.is_empty() {
-                            self.search_tab = SearchTab::AllReleases;
-                            self.input_mode = InputMode::SearchResults;
-                        }
-                    }
                 }
-                WorkerMsg::SearchAlbumsDone(_, _, Err(_)) => {}
                 WorkerMsg::DownloadDone(job, res) => {
                     let active = self.active_job.take().unwrap_or_else(|| (*job).clone());
                     match res {
@@ -3929,6 +3987,10 @@ impl App {
                 WorkerMsg::Jobs(label, jobs) => {
                     self.busy = false;
                     let n = jobs.len();
+                    if jobs.first().is_some_and(|j| j.playlist.is_some()) {
+                        self.save_playlist_tracks(&label, jobs, Vec::new());
+                        continue;
+                    }
                     self.request_tracks(&label, jobs);
                     self.set_notice(format!("Importing {n} songs from '{label}'"));
                 }
@@ -4116,9 +4178,13 @@ impl App {
                     self.spotify_tracks = tracks;
                     self.spotify_track_state.select(if n > 0 { Some(0) } else { None });
                     self.status = format!("Spotify: {name} ({n} tracks)");
+                    if self.spotify_import_pending.take().is_some_and(|p| p == name) {
+                        self.save_spotify_playlist();
+                    }
                 }
                 WorkerMsg::SpotifyTracksDone(Err(e)) => {
                     self.busy = false;
+                    self.spotify_import_pending = None;
                     self.status = format!("Spotify tracks error: {e}");
                 }
                 WorkerMsg::SpotifyPublicUrlAdded(Ok((link, tracks))) => {
@@ -4558,6 +4624,34 @@ impl App {
         });
     }
 
+    fn save_spotify_playlist(&mut self) {
+        let Some(col) = self.spotify_open_col.as_ref() else { return };
+        let name = col.name.clone();
+        let jobs = collection_jobs(&self.spotify_tracks, None, None, false);
+        self.save_playlist_tracks(&name, jobs, Vec::new());
+    }
+
+    fn start_spotify_import_collection(&mut self, idx: usize) {
+        let Some(col) = self.spotify_cols.get(idx).cloned() else { return };
+        if self.busy {
+            self.set_notice("Busy — try again in a moment");
+            return;
+        }
+        if !matches!(col.kind, SpotifyCollectionKind::PublicUrl { .. }) && !self.spotify.is_logged_in() {
+            self.set_notice("Log in to Spotify in Settings to import this");
+            return;
+        }
+        self.spotify_import_pending = Some(col.name.clone());
+        self.start_spotify_open_collection(idx);
+        if !self.busy {
+            // The tracks were cached: nothing to wait for.
+            self.spotify_import_pending = None;
+            self.save_spotify_playlist();
+        } else {
+            self.set_notice(format!("Loading '{}' from Spotify…", col.name));
+        }
+    }
+
     fn start_spotify_add_public_url(&mut self, raw: String) {
         let input = raw.trim().to_string();
         if input.is_empty() {
@@ -4618,7 +4712,7 @@ impl App {
             return;
         };
         let col = self.spotify_open_col.clone();
-        let mut job = Job::from_spec(&tr, col.as_ref().and_then(|c| c.cover_url.as_deref()));
+        let mut job = Job::from_spec(&tr, None);
         job.play = auto_play;
         if let Some(c) = col {
             match c.kind {
@@ -4720,7 +4814,7 @@ impl App {
         };
         let liked = matches!(col.kind, SpotifyCollectionKind::LikedSongs);
         let playlist = (!liked).then(|| col.name.clone());
-        self.queue_collection(self.spotify_tracks.clone(), col.cover_url, playlist, liked, col.name);
+        self.queue_collection(self.spotify_tracks.clone(), None, playlist, liked, col.name);
     }
 
     fn start_artist_import_all(&mut self) {
@@ -4728,7 +4822,7 @@ impl App {
             return;
         };
         let label = format!("{} Top Tracks", prof.name);
-        self.queue_collection(prof.top_tracks, prof.image_url, Some(label.clone()), false, label);
+        self.queue_collection(prof.top_tracks, None, Some(label.clone()), false, label);
     }
 
     fn queue_collection(
@@ -4797,6 +4891,7 @@ impl App {
             self.start_smart_import(q);
             return;
         }
+        self.remember_search(&q);
         self.run_search(q, false);
     }
 
@@ -4807,51 +4902,25 @@ impl App {
         self.more_pending = false;
         self.more_failed = false;
         self.search_req_id += 1;
+        // A finished search makes any pending typeahead stale.
+        self.suggest_req += 1;
         let req_id = self.search_req_id;
         self.last_search_query = q.clone();
         self.search_tab = SearchTab::Songs;
         self.view = View::Search;
         self.focus = Focus::Main;
+        self.search_library = self.library_matches(&q, 6);
 
         if !force_refresh {
             if let Some(cached) = self.meta_cache.get_search(&q).cloned() {
                 self.busy = false;
-                let mut jobs: Vec<(String, String)> = cached
-                    .songs
-                    .iter()
-                    .filter(|r| !r.thumbnail.is_empty())
-                    .map(|r| (format!("yt:{}", r.id), r.thumbnail.clone()))
-                    .collect();
-                jobs.extend(cached.albums.iter().filter_map(|a| {
-                    let u = a.cover_url.as_ref()?;
-                    Some((format!("url:{u}"), u.clone()))
-                }));
-                self.song_cursor = cached.cursor;
-                self.song_pool = cached.songs;
-                self.search_results = self.song_pool.clone();
-                self.search_albums_list = cached.albums;
-                self.search_state.select(if self.search_results.is_empty() {
-                    None
-                } else {
-                    Some(0)
+                self.apply_search_page(search::SearchPage {
+                    songs: cached.songs,
+                    cursor: cached.cursor,
+                    top: cached.top,
+                    artists: cached.artists,
+                    albums: cached.albums,
                 });
-                self.search_album_state
-                    .select(if self.search_albums_list.is_empty() {
-                        None
-                    } else {
-                        Some(0)
-                    });
-                if self.search_results.is_empty() && !self.search_albums_list.is_empty() {
-                    self.search_tab = SearchTab::AllReleases;
-                }
-                self.input_mode = InputMode::SearchResults;
-                self.prime_thumbs(jobs);
-                self.set_notice(format!(
-                    "{} songs, {} releases for '{}'",
-                    self.search_results.len(),
-                    self.search_albums_list.len(),
-                    self.last_search_query
-                ));
                 return;
             }
         }
@@ -4859,20 +4928,185 @@ impl App {
         self.search_results.clear();
         self.search_albums_list.clear();
         self.search_album_state.select(None);
+        self.search_top = None;
+        self.search_artists.clear();
         self.busy = true;
         self.input_mode = InputMode::Normal;
         self.set_notice(format!("Searching for '{q}'..."));
-        let tx_yt = self.tx.clone();
-        let q_yt = q.clone();
+        let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = downloader::first_page(&q_yt);
-            let _ = tx_yt.send(WorkerMsg::SearchDone(req_id, q_yt, res));
+            let res = search::search(&q);
+            let _ = tx.send(WorkerMsg::SearchDone(req_id, q, res));
         });
-        let tx_al = self.tx.clone();
-        let q_al = q;
+    }
+
+    /// Shows a finished (or cached) first page of results.
+    fn apply_search_page(&mut self, page: search::SearchPage) {
+        let mut jobs: Vec<(String, String)> = Vec::new();
+        for r in &page.songs {
+            if r.thumbnail.is_empty() {
+                continue;
+            }
+            jobs.push((format!("url:{}", r.thumbnail), r.thumbnail.clone()));
+        }
+        let art = page
+            .top
+            .as_ref()
+            .and_then(|t| t.art())
+            .or_else(|| page.songs.iter().find(|r| !r.thumbnail.is_empty()).map(|r| (r.thumbnail.as_str(), false)))
+            .map(|(url, artist)| cache::SearchArt { url: url.to_string(), artist, page: None });
+        if let Some(art) = art {
+            let q = self.last_search_query.clone();
+            self.remember_search_art(&q, art);
+        }
+        // The best matches are the likeliest clicks: have them ready to play.
+        let top = match &page.top {
+            Some(search::TopHit::Song(r)) => Some(r),
+            _ => None,
+        };
+        for r in top.into_iter().chain(page.songs.iter().take(4)) {
+            self.warm_job(&Job::from_upload(r));
+        }
+        let remote = page
+            .albums
+            .iter()
+            .filter_map(|a| a.cover_url.clone())
+            .chain(page.artists.iter().filter_map(|a| a.picture.clone()))
+            .chain(match &page.top {
+                Some(search::TopHit::Artist(a)) => a.picture.clone(),
+                Some(search::TopHit::Album(a)) => a.cover_url.clone(),
+                _ => None,
+            });
+        jobs.extend(remote.map(|u| (format!("url:{u}"), u)));
+        self.song_cursor = page.cursor;
+        self.song_pool = page.songs;
+        self.search_results = self.song_pool.clone();
+        self.search_albums_list = page.albums;
+        self.search_top = page.top;
+        self.search_artists = page.artists;
+        self.search_state.select((!self.search_results.is_empty()).then_some(0));
+        self.search_album_state.select((!self.search_albums_list.is_empty()).then_some(0));
+        if self.search_results.is_empty() && !self.search_albums_list.is_empty() {
+            self.search_tab = SearchTab::AllReleases;
+        }
+        self.view = View::Search;
+        self.focus = Focus::Main;
+        self.input_mode = InputMode::SearchResults;
+        self.prime_thumbs(jobs);
+        self.set_notice(format!(
+            "{} songs, {} releases for '{}'",
+            self.search_results.len(),
+            self.search_albums_list.len(),
+            self.last_search_query
+        ));
+    }
+
+    /// Library songs matching every word of `q` (title, artist or album), best first.
+    fn library_matches(&self, q: &str, limit: usize) -> Vec<String> {
+        let tokens = downloader::folded_words(q);
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let q_norm = names::norm(q);
+        let mut hits: Vec<(u8, u32, &str)> = self
+            .lib
+            .entries
+            .values()
+            .filter_map(|e| {
+                let text = format!("{} {} {}", e.title, e.artist, e.album);
+                let words = downloader::folded_words(&text);
+                let norm = names::norm(&text);
+                tokens
+                    .iter()
+                    .all(|t| downloader::query_token_matches(t, &words, &norm))
+                    .then(|| {
+                        let title = names::norm(&e.title);
+                        // An artist's own songs rank with a song of that name, most played first.
+                        let class = if title == q_norm || names::norm(&e.artist) == q_norm {
+                            0
+                        } else if title.starts_with(&q_norm) {
+                            1
+                        } else {
+                            2
+                        };
+                        (class, e.play_count, e.filename.as_str())
+                    })
+            })
+            .collect();
+        hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(b.2)));
+        hits.into_iter().take(limit).map(|h| h.2.to_string()).collect()
+    }
+
+    /// Asks for typeahead suggestions; the answer arrives as `WorkerMsg::Suggested`.
+    /// The input changed: ignore the answer to an older request, but keep its suggestions
+    /// until the next one arrives (see `Suggestions::fitting`).
+    pub fn outdate_suggestions(&mut self) {
+        self.suggest_req += 1;
+    }
+
+    pub fn request_suggestions(&mut self, input: &str) {
+        self.suggest_req += 1;
+        let req = self.suggest_req;
+        let q = input.trim().to_string();
+        if q.is_empty() || q.starts_with("http") || q.starts_with("spotify:") {
+            self.suggestions = Default::default();
+            self.suggest_for.clear();
+            return;
+        }
+        let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = search_albums(&q_al);
-            let _ = tx_al.send(WorkerMsg::SearchAlbumsDone(req_id, q_al, res));
+            let s = search::suggest(&q);
+            let _ = tx.send(WorkerMsg::Suggested(req, q, s));
+        });
+    }
+
+    /// Remembers a query for the empty search field (newest first, no repeats).
+    fn remember_search(&mut self, q: &str) {
+        let q = q.trim().to_string();
+        if q.is_empty() || q.starts_with("http") {
+            return;
+        }
+        if self.lib.ui.recent_searches.first().is_some_and(|r| r.eq_ignore_ascii_case(&q)) {
+            return;
+        }
+        self.edit(|lib| {
+            let recent = &mut lib.ui.recent_searches;
+            recent.retain(|r| !r.eq_ignore_ascii_case(&q));
+            recent.insert(0, q);
+            recent.truncate(12);
+            let kept: HashSet<String> = recent.iter().map(|r| r.to_lowercase()).collect();
+            lib.ui.recent_art.retain(|q, _| kept.contains(q));
+        });
+    }
+
+    /// Remembers a page opened from the suggestions among the recent searches.
+    pub fn remember_page(&mut self, q: &str, art: cache::SearchArt) {
+        self.remember_search(q);
+        self.remember_search_art(q, art);
+    }
+
+    /// Keeps the artwork of what the search `q` found, for its row under Recent searches.
+    fn remember_search_art(&mut self, q: &str, art: cache::SearchArt) {
+        let q = q.trim().to_lowercase();
+        let ui = &self.lib.ui;
+        if ui.recent_art.get(&q) == Some(&art) || !ui.recent_searches.iter().any(|r| r.to_lowercase() == q) {
+            return;
+        }
+        self.edit(|lib| {
+            lib.ui.recent_art.insert(q, art);
+        });
+    }
+
+    /// Loads the artwork of recent searches, so it's there when the search field gets focus.
+    pub fn prime_recent_art(&mut self) {
+        let jobs = self.lib.ui.recent_art.values().filter(|a| !a.url.is_empty()).map(|a| (format!("url:{}", a.url), a.url.clone())).collect();
+        self.prime_thumbs(jobs);
+    }
+
+    pub fn forget_searches(&mut self) {
+        self.edit(|lib| {
+            lib.ui.recent_searches.clear();
+            lib.ui.recent_art.clear();
         });
     }
 
@@ -4889,9 +5123,9 @@ impl App {
         let query = self.last_search_query.clone();
         let cursor = self.song_cursor.clone();
         let filter = self.song_filter;
-        let seen = self.song_pool.iter().map(|r| r.id.clone()).collect();
+        let seen = search::seen_keys(&self.song_pool);
         thread::spawn(move || {
-            let _ = tx.send(WorkerMsg::MoreSongs(id, downloader::more_songs(&query, cursor, filter, seen)));
+            let _ = tx.send(WorkerMsg::MoreSongs(id, search::more_songs(&query, cursor, filter, seen)));
         });
     }
 
@@ -4956,7 +5190,7 @@ impl App {
                 let msg = match fetched {
                     Ok(b) => {
                         let playlist = (b.kind != "track").then_some(b.collection_name.as_str());
-                        let jobs = collection_jobs(&b.tracks, b.cover_url.as_deref(), playlist, false);
+                        let jobs = collection_jobs(&b.tracks, None, playlist, false);
                         WorkerMsg::Jobs(b.collection_name.clone(), jobs)
                     }
                     Err(e) => WorkerMsg::ImportDone(Err(e)),
@@ -6162,6 +6396,41 @@ impl App {
     }
 }
 
+fn insert_playlist_tracks(lib: &mut Library, name: &str, jobs: Vec<Job>, files: Vec<String>) {
+    for file in files {
+        add_track_to_playlist(lib, name, &file);
+    }
+    for job in jobs {
+        let file = cache::find_cached_track(lib, &job.title, &job.artist, job.duration_sec,
+            job.source_id.as_deref()).unwrap_or_else(|| {
+            let mut entry = stream::entry_for(&job);
+            entry.last_used = cache::now_ts();
+            let file = entry.filename.clone();
+            lib.entries.entry(file.clone()).or_insert(entry);
+            file
+        });
+        add_track_to_playlist(lib, name, &file);
+    }
+}
+
+#[test]
+fn playlist_import_keeps_order_without_downloading() {
+    let mut lib = Library::default();
+    let track = |title: &str| Job {
+        title: title.into(),
+        artist: "Artist".into(),
+        source: "audiosearch:".into(),
+        ..Job::default()
+    };
+    insert_playlist_tracks(&mut lib, "Mix", vec![track("Two"), track("One"), track("Two")], vec![]);
+    let tracks = &lib.playlists[0].tracks;
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(lib.entries[&tracks[0]].title, "Two");
+    assert_eq!(lib.entries[&tracks[1]].title, "One");
+    assert!(lib.entries.values().all(|e| !e.downloaded && e.size_bytes == 0
+        && e.stream.as_deref() == Some("audiosearch:")));
+}
+
 fn collection_jobs(
     tracks: &[SpotifyTrackSpec],
     cover: Option<&str>,
@@ -7114,6 +7383,45 @@ fn main() {
     let max_bytes = max_mb * 1_048_576;
 
     match args[0].as_str() {
+        "match-test" => {
+            // Developer check: `pear-music match-test "Artist - Title" [seconds]` lists every audio
+            // source the matcher accepts for a song, best first.
+            let secs = args.last().and_then(|a| a.parse::<u64>().ok());
+            let words = &args[1..args.len() - secs.is_some() as usize];
+            let q = words.join(" ");
+            let (artist, title) = q.split_once(" - ").unwrap_or(("", q.as_str()));
+            let found = downloader::audio_candidates(title.trim(), artist.trim(), secs.unwrap_or(0));
+            if found.is_empty() { println!("no match"); }
+            for (score, url, label) in found { println!("{score:>5}  {label}  {url}"); }
+        }
+        "stream-test" => {
+            // Developer check: `pear-music stream-test "Artist - Title"` times finding the audio,
+            // the first block and the full download, then a second, warm start.
+            let q = args[1..].join(" ");
+            let (artist, title) = q.split_once(" - ").unwrap_or(("", q.as_str()));
+            let job = Job { source: "audiosearch:".into(), title: title.trim().into(), artist: artist.trim().into(), ..Job::default() };
+            let entry = stream::entry_for(&job);
+            for round in ["cold", "warm"] {
+                let t0 = std::time::Instant::now();
+                match stream::Stream::open(&entry, dir.clone(), 0) {
+                    Ok(s) => {
+                        let first = t0.elapsed().as_millis();
+                        let full = loop {
+                            if let Some(ms) = devstats::snapshot().stream.and_then(|st| st.complete_ms) {
+                                break Some(ms);
+                            }
+                            if t0.elapsed().as_secs() > 60 { break None; }
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        };
+                        let st = devstats::snapshot().stream.unwrap_or_default();
+                        println!("{round}: first audio {first} ms, whole song {} ms, resolve {} ms, {} blocks, {} [{}]",
+                            full.map_or("-".into(), |m| m.to_string()), st.resolve_ms, st.ready.len(), st.format, st.source);
+                        drop(s);
+                    }
+                    Err(e) => { eprintln!("{round}: {e}"); std::process::exit(1); }
+                }
+            }
+        }
         "setup-tools" => {
             if let Err(e) = deps::setup_cli() {
                 eprintln!("error: {e}");
@@ -7321,7 +7629,7 @@ fn main() {
                             match download_and_cache_track(
                                 &dir,
                                 &url,
-                                Some(&item.id),
+                                item.source_id(),
                                 &title,
                                 &artist,
                                 &item.album,
@@ -7363,7 +7671,7 @@ fn main() {
                     match download_and_cache_track(
                         &dir,
                         &url,
-                        Some(&first.id),
+                        first.source_id(),
                         &title,
                         &artist,
                         &first.album,

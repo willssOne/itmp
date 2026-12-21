@@ -1,6 +1,16 @@
 //! A seekable, single-track loopback endpoint for mpv. Provider URLs and headers
 //! expire and stay in memory. Only complete, validated byte ranges go to disk.
-use crate::{cache, proc};
+//!
+//! Speed: `warm` resolves a song (and fetches its first blocks) before it is played, for the
+//! first songs of a page, the song under the pointer, the next one in the queue and songs a
+//! menu was opened on. YouTube is asked for the audio URL directly; yt-dlp, which takes ten
+//! times as long, is the fallback. Resolved URLs are shared, so a song is only ever resolved
+//! once while its URL is valid. Once a song plays, three workers pull the whole file into
+//! memory, and mpv is fed from there at full speed.
+use crate::{cache, devstats, proc};
+use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
+use std::time::Instant;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -75,6 +85,7 @@ pub fn prune(dir: &Path, limit: u64) -> (usize, u64, u64) {
 
 // Plain VOD playlists only. Never pass remote playlist directives or signed
 // URLs to the player. Every referenced object goes through the same cache.
+#[derive(Clone)]
 struct Playlist {
     manifest: String,
     segments: Vec<String>,
@@ -122,9 +133,13 @@ impl Playlist {
     }
 }
 
+#[derive(Clone)]
 struct Media {
     playlist: Option<Playlist>,
-    url: String,
+    /// Shared by every clone, so a renewed URL reaches all of them (see `renew`).
+    url: Arc<Mutex<String>>,
+    origin: Option<Arc<Origin>>,
+    renewals: Arc<AtomicU64>,
     headers: Vec<String>,
     length: u64,
     prefix: String,
@@ -132,18 +147,296 @@ struct Media {
     limit: Arc<AtomicU64>,
     paused: Arc<AtomicBool>,
     bytes_per_sec: u64,
+    /// Pause before each attempt at a range (see `fetch`).
+    retry_ms: &'static [u64],
+    format: String,
+}
+
+/// What a URL was resolved from, to ask for another one.
+struct Origin {
+    entry: cache::TrackEntry,
+    source: String,
+    via: Via,
+}
+
+/// Who turns a page URL into an audio URL.
+#[derive(Clone, Copy, PartialEq)]
+enum Via {
+    /// One request to YouTube's player API, in about a tenth of the time yt-dlp takes.
+    Direct,
+    YtDlp,
+}
+
+/// Fresh URLs one song may ask for while it plays.
+const MAX_RENEWALS: u64 = 3;
+
+/// The YouTube client `Via::Direct` asks as (yt-dlp calls it `ios_producer`). It gets direct
+/// audio URLs that need no player script and serve every byte range at once.
+const IOS_PRODUCER_AGENT: &str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+/// The video ID in a YouTube link.
+fn youtube_id(source: &str) -> Option<String> {
+    let url = url::Url::parse(source).ok()?;
+    let host = url.host_str()?;
+    let id = if host == "youtu.be" {
+        url.path_segments()?.next()?.to_string()
+    } else if host == "youtube.com" || host.ends_with(".youtube.com") {
+        url.query_pairs().find(|(k, _)| k == "v")?.1.into_owned()
+    } else {
+        return None;
+    };
+    (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then_some(id)
+}
+
+/// The best audio format in a player API answer, described the way yt-dlp does (`-J`).
+fn direct_info(id: &str, doc: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let status = &doc["playabilityStatus"];
+    if status["status"] != "OK" || doc["videoDetails"]["videoId"] != id {
+        return Err(status["reason"].as_str().unwrap_or("This recording is unavailable for streaming").to_owned());
+    }
+    let best = doc["streamingData"]["adaptiveFormats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["url"].is_string() && f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/")))
+        // Dubbed videos list every language; only take the original.
+        .filter(|f| f["audioTrack"]["audioIsDefault"].as_bool().unwrap_or(true))
+        .max_by_key(|f| f["averageBitrate"].as_u64().or_else(|| f["bitrate"].as_u64()).unwrap_or(0))
+        .ok_or("No direct audio stream available. Try Download.")?;
+    let number = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<u64>().ok());
+    let codec = best["mimeType"].as_str().and_then(|m| m.split("codecs=\"").nth(1)).map(|c| c.trim_end_matches('"'));
+    Ok(serde_json::json!({
+        "id": id,
+        "extractor_key": "Youtube",
+        "url": best["url"],
+        "protocol": "https",
+        "format_id": best["itag"].as_u64().map(|i| i.to_string()),
+        "acodec": codec,
+        "abr": best["averageBitrate"].as_f64().map(|b| b / 1000.),
+        "filesize": number(&best["contentLength"]),
+        "duration": number(&doc["videoDetails"]["lengthSeconds"]),
+        "http_headers": {"User-Agent": IOS_PRODUCER_AGENT},
+    }))
+}
+
+/// Recently fetched blocks, shared by every stream: a replayed or warmed song starts from memory.
+struct Mem {
+    map: HashMap<String, Arc<Vec<u8>>>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+const MEM_CAP: usize = 96 * 1024 * 1024;
+
+fn mem() -> &'static Mutex<Mem> {
+    static M: OnceLock<Mutex<Mem>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(Mem { map: HashMap::new(), order: VecDeque::new(), bytes: 0 }))
+}
+
+fn mem_get(key: &str) -> Option<Arc<Vec<u8>>> {
+    mem().lock().ok()?.map.get(key).cloned()
+}
+
+fn mem_put(key: String, data: Arc<Vec<u8>>) {
+    let Ok(mut m) = mem().lock() else { return };
+    if m.map.contains_key(&key) {
+        return;
+    }
+    m.bytes += data.len();
+    m.order.push_back(key.clone());
+    m.map.insert(key, data);
+    while m.bytes > MEM_CAP {
+        let Some(old) = m.order.pop_front() else { break };
+        if let Some(d) = m.map.remove(&old) {
+            m.bytes -= d.len();
+        }
+    }
+}
+
+/// Resolved songs: (valid until, media). Keyed by `resolve_key`.
+fn resolved() -> &'static Mutex<HashMap<String, (Instant, Media)>> {
+    static R: OnceLock<Mutex<HashMap<String, (Instant, Media)>>> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// One lock per song being resolved, so a warm-up and a click never run yt-dlp twice.
+fn resolving(key: &str) -> Arc<Mutex<()>> {
+    static G: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut map = G.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, g| Arc::strong_count(g) > 1);
+    }
+    map.entry(key.to_string()).or_default().clone()
+}
+
+fn resolve_key(entry: &cache::TrackEntry) -> String {
+    match entry.stream.as_deref() {
+        Some("audiosearch:") | None => {
+            format!("audiosearch:{}\0{}\0{}", entry.artist, entry.title, entry.duration_sec)
+        }
+        Some(source) => format!("{source}\0{}", entry.source_id.as_deref().unwrap_or("")),
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Splits curl's stdout into `(body, Some((http_code, header_json)))`, handling curl's
+/// multi-line `--write-out "\n%{http_code} %{header_json}"` trailer.
+fn split_writeout(data: &[u8]) -> (&[u8], Option<(u16, &[u8])>) {
+    for i in (0..data.len()).rev() {
+        if data[i] != b'\n' || i + 5 >= data.len() {
+            continue;
+        }
+        let digits = &data[i + 1..i + 4];
+        if !digits.iter().all(u8::is_ascii_digit) || data[i + 4] != b' ' || data[i + 5] != b'{' {
+            continue;
+        }
+        let code = std::str::from_utf8(digits).ok().and_then(|s| s.parse::<u16>().ok());
+        if let Some(code) = code {
+            return (&data[..i], Some((code, &data[i + 5..])));
+        }
+    }
+    (data, None)
+}
+
+fn url_expire(url: &str) -> Option<u64> {
+    url.split(['?', '&', '/'])
+        .find_map(|part| part.strip_prefix("expire="))
+        .and_then(|v| v.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u64>().ok())
+}
+
+/// How long a resolved URL stays usable: until a little before its `expire=` time (YouTube),
+/// otherwise half an hour. An already-expired URL is never cached.
+fn url_lifetime(url: &str) -> Duration {
+    match url_expire(url) {
+        Some(expire) => {
+            let now = now_unix();
+            if expire <= now + 120 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs((expire - now - 120).min(4 * 3600))
+            }
+        }
+        None => Duration::from_secs(1800),
+    }
 }
 
 impl Media {
-    fn resolve(entry: &cache::TrackEntry, dir: PathBuf, limit: u64) -> Result<Self, String> {
-        let mut source = entry.stream.clone().ok_or("Missing source")?;
-        if source == "audiosearch:" {
-            source = crate::downloader::pick_best_audio_source(
-                &entry.title,
-                &entry.artist,
-                entry.duration_sec,
-            )?;
+    /// Drops the cached resolution for `entry`, so the next resolve asks the provider for a
+    /// fresh URL (used after a cached URL stops working).
+    fn forget(entry: &cache::TrackEntry) {
+        if let Ok(mut r) = resolved().lock() {
+            r.remove(&resolve_key(entry));
         }
+    }
+
+    /// The song's media, from the shared cache when it was resolved recently. The second value
+    /// is how long yt-dlp took, or `None` when the cache had it.
+    fn resolve(entry: &cache::TrackEntry, dir: PathBuf, limit: u64) -> Result<(Self, Option<Duration>), String> {
+        let key = resolve_key(entry);
+        let gate = resolving(&key);
+        let _held = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let reuse = |m: &Media| {
+            let mut m = m.clone();
+            m.dir = dir.clone();
+            m.limit = Arc::new(AtomicU64::new(limit));
+            m.paused = Arc::new(AtomicBool::new(false));
+            m.renewals = Arc::default();
+            m
+        };
+        if let Some((until, m)) = resolved().lock().ok().and_then(|r| r.get(&key).cloned()) {
+            if Instant::now() < until {
+                devstats::RESOLVE_HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok((reuse(&m), None));
+            }
+        }
+        devstats::RESOLVE_MISSES.fetch_add(1, Ordering::Relaxed);
+        let t0 = Instant::now();
+        let fresh = Self::resolve_fresh(entry, dir.clone(), limit);
+        let took = t0.elapsed();
+        devstats::event(format!("resolved '{}' in {} ms", entry.title, took.as_millis()));
+        let media = fresh?;
+        if let Ok(mut r) = resolved().lock() {
+            let now = Instant::now();
+            r.retain(|_, (until, _)| *until > now);
+            let lifetime = url_lifetime(&media.current_url());
+            if !lifetime.is_zero() {
+                r.insert(key, (now + lifetime, media.clone()));
+            }
+        }
+        Ok((media, Some(took)))
+    }
+
+    /// Number of blocks (or HLS segments) in the song.
+    fn blocks(&self) -> usize {
+        match &self.playlist {
+            Some(p) => p.segments.len(),
+            None => self.length.div_ceil(BLOCK) as usize,
+        }
+    }
+
+    /// Start offset of block `i`, as `block` takes it.
+    fn block_start(&self, i: usize) -> u64 {
+        if self.playlist.is_some() { i as u64 } else { i as u64 * BLOCK }
+    }
+
+    fn resolve_fresh(entry: &cache::TrackEntry, dir: PathBuf, limit: u64) -> Result<Self, String> {
+        let source = entry.stream.as_deref().ok_or("Missing source")?;
+        crate::downloader::try_audio(source, &entry.title, &entry.artist, entry.duration_sec,
+            |url| Self::resolve_url(entry, dir.clone(), limit, url))
+    }
+
+    /// Resolves `source` and fetches its first block. The provider can hand out a URL that then
+    /// refuses to serve, so a source only counts once audio arrived. Otherwise the next way
+    /// (and then the next recording, see `try_audio`) gets its turn.
+    fn resolve_url(entry: &cache::TrackEntry, dir: PathBuf, limit: u64, source: &str) -> Result<Self, String> {
+        let ways: &[Via] = if youtube_id(source).is_some() { &[Via::Direct, Via::YtDlp] } else { &[Via::YtDlp] };
+        let mut failure = String::new();
+        for via in ways {
+            match Self::resolve_with(entry, dir.clone(), limit, source, *via).and_then(|m| m.block(0).map(|_| m)) {
+                Ok(media) => return Ok(media),
+                Err(e) => failure = e,
+            }
+        }
+        Err(failure)
+    }
+
+    fn ask_youtube(source: &str) -> Result<serde_json::Value, String> {
+        let id = youtube_id(source).ok_or("Not a YouTube link")?;
+        let body = serde_json::json!({
+            "context": {"client": {
+                "clientName": "IOS_PRODUCER", "clientVersion": "0.147.945", "userAgent": IOS_PRODUCER_AGENT,
+                "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82",
+                "hl": "en", "gl": "US",
+            }},
+            "videoId": id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+        let out = proc::cmd("curl")
+            .args([
+                "-q", "-fsS", "--max-time", "5",
+                "-H", "Content-Type: application/json",
+                "-H", "Origin: https://www.youtube.com",
+                "-H", "X-YouTube-Client-Name: 92",
+                "-H", "X-YouTube-Client-Version: 0.147.945",
+                "-A", IOS_PRODUCER_AGENT,
+                "--data-raw", &body.to_string(),
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            ])
+            .output()
+            .map_err(|e| format!("Cannot run curl: {e}"))?;
+        let doc = serde_json::from_slice(&out.stdout).map_err(|_| "YouTube did not answer")?;
+        direct_info(&id, &doc)
+    }
+
+    fn ask_ytdlp(source: &str) -> Result<serde_json::Value, String> {
+        let t0 = Instant::now();
         let output = proc::cmd("yt-dlp")
             .args([
                 "--ignore-config",
@@ -156,12 +449,24 @@ impl Media {
                 "bestaudio[protocol=https]/bestaudio[protocol=http]/bestaudio[protocol^=m3u8]/best[protocol=https]",
                 "-J",
                 "--",
-                &source,
+                source,
             ])
             .output()
             .map_err(|e| format!("Cannot run yt-dlp: {e}"))?;
-        let info: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| "No direct audio stream available. Try Download.")?;
+        devstats::ytdlp(source, t0.elapsed());
+        if !output.status.success() || output.stdout.trim_ascii() == b"null" {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(stderr.lines().rev().find(|line| line.starts_with("ERROR:"))
+                .unwrap_or("This recording is unavailable for streaming").to_owned());
+        }
+        serde_json::from_slice(&output.stdout).map_err(|_| "No direct audio stream available. Try Download.".into())
+    }
+
+    fn resolve_with(entry: &cache::TrackEntry, dir: PathBuf, limit: u64, source: &str, via: Via) -> Result<Self, String> {
+        let info = match via {
+            Via::Direct => Self::ask_youtube(source)?,
+            Via::YtDlp => Self::ask_ytdlp(source)?,
+        };
         let id = info["id"].as_str().ok_or("Missing recording ID")?;
         if entry
             .source_id
@@ -184,7 +489,9 @@ impl Media {
             .collect();
         let mut media = Self {
             playlist: None,
-            url: info["url"].as_str().ok_or("No audio URL")?.into(),
+            url: Arc::new(Mutex::new(info["url"].as_str().ok_or("No audio URL")?.into())),
+            origin: Some(Arc::new(Origin { entry: entry.clone(), source: source.into(), via })),
+            renewals: Arc::default(),
             headers,
             length: info["filesize"].as_u64().unwrap_or_default(),
             bytes_per_sec: 0,
@@ -192,12 +499,22 @@ impl Media {
             dir,
             limit: Arc::new(AtomicU64::new(limit)),
             paused: Arc::new(AtomicBool::new(false)),
+            retry_ms: if via == Via::Direct { &[0, 300] } else { &[0, 500, 1200, 2600] },
+            format: format!(
+                "{} {} {}",
+                info["format_id"].as_str().unwrap_or("?"),
+                info["acodec"].as_str().unwrap_or("?"),
+                info["abr"].as_f64().map(|k| format!("{k:.0} kbps")).unwrap_or_default()
+            ),
         };
         if info["protocol"]
             .as_str()
             .is_some_and(|p| p.starts_with("m3u8"))
         {
-            let playlist = Playlist::parse(&media.url, &media.object(&media.url)?)?;
+            let playlist = {
+                let url = media.current_url();
+                Playlist::parse(&url, &media.object(&url)?)?
+            };
             media.prefix = key(&format!(
                 "hls:{}:{id}:{}:{}",
                 info["extractor_key"], info["format_id"], playlist.manifest
@@ -232,8 +549,6 @@ impl Media {
             "=https,http",
             "--max-time",
             "20",
-            "--retry",
-            "1",
             "--max-filesize",
             &size.to_string(),
         ]);
@@ -241,6 +556,44 @@ impl Media {
             cmd.arg("-H").arg(h);
         }
         cmd
+    }
+
+    fn current_url(&self) -> String {
+        self.url.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replaces a URL that stopped serving. YouTube sometimes cuts one off after the first
+    /// megabyte, and URLs die when the network address changes. The new one must be for the
+    /// very same file, so playback carries on at the same byte.
+    fn renew(&self, dead: &str) -> Result<(), String> {
+        let refused = || "Source did not serve the requested audio range".to_string();
+        let origin = self.origin.as_ref().filter(|_| self.playlist.is_none()).ok_or_else(refused)?;
+        // Held while resolving: the other workers wait for the new URL instead of asking too.
+        let mut url = self.url.lock().unwrap_or_else(|e| e.into_inner());
+        if *url != dead {
+            return Ok(());
+        }
+        if self.renewals.fetch_add(1, Ordering::Relaxed) >= MAX_RENEWALS {
+            return Err(refused());
+        }
+        let fresh = Self::resolve_with(&origin.entry, self.dir.clone(), 0, &origin.source, origin.via)?;
+        if fresh.prefix != self.prefix {
+            return Err(refused());
+        }
+        *url = fresh.current_url();
+        devstats::event(format!("renewed the URL of '{}'", origin.entry.title));
+        Ok(())
+    }
+
+    /// `block`, with a fresh URL if the current one gave up.
+    fn block_renewing(&self, start: u64) -> Result<Arc<Vec<u8>>, String> {
+        loop {
+            let url = self.current_url();
+            match self.block(start) {
+                Ok(data) => return Ok(data),
+                Err(_) => self.renew(&url)?,
+            }
+        }
     }
 
     fn object(&self, url: &str) -> Result<Vec<u8>, String> {
@@ -255,8 +608,10 @@ impl Media {
         Ok(output.stdout)
     }
 
-    fn fetch(&self, start: u64, end: u64) -> Result<(u64, Vec<u8>), String> {
-        let size = end - start + 1;
+    /// One range request. The bool says whether retrying the same URL can help (transient
+    /// throttling/network errors) rather than the URL having expired or ignoring ranges.
+    fn fetch_once(&self, start: u64, end: u64, size: u64) -> Result<(u64, Vec<u8>), (String, bool)> {
+        let url = self.current_url();
         let mut cmd = self.request(size);
         cmd.args([
             "--range",
@@ -265,29 +620,56 @@ impl Media {
             "\n%{http_code} %{header_json}",
         ]);
         let out = cmd
-            .args(["--", &self.url])
+            .args(["--", &url])
             .output()
-            .map_err(|e| e.to_string())?;
-        let mut data = out.stdout;
-        let meta = data
-            .get(size as usize..)
-            .and_then(|b| b.strip_prefix(b"\n206 "))
-            .filter(|_| out.status.success())
-            .ok_or("Source did not serve the requested audio range")?;
-        let headers: serde_json::Value = serde_json::from_slice(meta).map_err(|e| e.to_string())?;
-        let total = headers["content-range"][0]
-            .as_str()
-            .and_then(|s| s.strip_prefix(&format!("bytes {start}-{end}/")))
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| n > end && (self.length == 0 || n == self.length))
-            .ok_or("Invalid audio range")?;
-        data.truncate(size as usize);
-        Ok((total, data))
+            .map_err(|e| (e.to_string(), true))?;
+        // curl writes `\n<code> <header_json>` after the body; header_json is multi-line, so
+        // find the status marker rather than assuming the last newline starts it.
+        let (body, status) = split_writeout(&out.stdout);
+        let code = status.map_or(0, |(code, _)| code);
+        if out.status.success() && code == 206 && body.len() == size as usize {
+            let raw_headers = status.map_or(&[][..], |(_, headers)| headers);
+            let headers: serde_json::Value =
+                serde_json::from_slice(raw_headers).map_err(|e| (e.to_string(), false))?;
+            let total = headers["content-range"][0]
+                .as_str()
+                .and_then(|s| s.strip_prefix(&format!("bytes {start}-{end}/")))
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > end && (self.length == 0 || n == self.length))
+                .ok_or(("Invalid audio range".to_string(), false))?;
+            return Ok((total, body.to_vec()));
+        }
+        let expired = url_expire(&url).is_some_and(|expire| expire <= now_unix() + 2);
+        let retryable = !expired
+            && (code == 0 || matches!(code, 403 | 408 | 425 | 429 | 500..=599));
+        Err(("Source did not serve the requested audio range".into(), retryable))
     }
 
-    fn block(&self, start: u64) -> Result<Vec<u8>, String> {
+    fn fetch(&self, start: u64, end: u64) -> Result<(u64, Vec<u8>), String> {
+        let size = end - start + 1;
+        // Googlevideo can briefly reject a URL from the default clients while it propagates
+        // (~4 s); retry transient failures until it is accepted.
+        let mut failure = String::new();
+        for delay in self.retry_ms {
+            thread::sleep(Duration::from_millis(*delay));
+            match self.fetch_once(start, end, size) {
+                Ok(result) => return Ok(result),
+                Err((error, true)) => failure = error,
+                Err((error, false)) => return Err(error),
+            }
+        }
+        Err(failure)
+    }
+
+    fn block(&self, start: u64) -> Result<Arc<Vec<u8>>, String> {
+        let index = if self.playlist.is_some() { start } else { start / BLOCK } as usize;
+        let name = format!("{}-{start}", self.prefix);
+        if let Some(data) = mem_get(&name) {
+            devstats::block(&self.prefix, index, data.len(), None);
+            return Ok(data);
+        }
         let folder = self.dir.join("streams");
-        let path = folder.join(format!("{}-{start}.chunk", self.prefix));
+        let path = folder.join(format!("{name}.chunk"));
         let size = self.length.saturating_sub(start).min(BLOCK);
         let max = if self.playlist.is_some() {
             8 * 1024 * 1024
@@ -305,9 +687,13 @@ impl Media {
                 && (self.playlist.is_some() || data.len() as u64 == size)
             {
                 let _ = file.set_modified(std::time::SystemTime::now());
+                let data = Arc::new(data);
+                devstats::block(&self.prefix, index, data.len(), None);
+                mem_put(name, data.clone());
                 return Ok(data);
             }
         }
+        let t0 = Instant::now();
         let data = if let Some(playlist) = &self.playlist {
             self.object(
                 playlist
@@ -318,10 +704,11 @@ impl Media {
         } else {
             self.fetch(start, start + size - 1)?.1
         };
+        devstats::block(&self.prefix, index, data.len(), Some(t0.elapsed()));
         if self.limit.load(Ordering::Relaxed) >= data.len() as u64
             && fs::create_dir_all(folder).is_ok()
         {
-            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            let tmp = path.with_extension(format!("{}.{index}.tmp", std::process::id()));
             {
                 let _guard = DISK.lock().unwrap();
                 if fs::write(&tmp, &data).is_err() || fs::rename(&tmp, path).is_err() {
@@ -330,6 +717,8 @@ impl Media {
             }
             prune(&self.dir, self.limit.load(Ordering::Relaxed));
         }
+        let data = Arc::new(data);
+        mem_put(name, data.clone());
         Ok(data)
     }
 
@@ -361,7 +750,7 @@ impl Media {
                 else {
                     return Ok(());
                 };
-                Some(self.block(index as u64).map_err(io::Error::other)?)
+                Some(self.block(index as u64).map_err(io::Error::other)?.to_vec())
             }
         } else if resource.is_empty() {
             None
@@ -414,29 +803,22 @@ impl Media {
         if let Some(data) = object {
             return socket.write_all(&data[pos as usize..=end as usize]);
         }
-        // TCP receive buffers can grow to several megabytes on localhost. Allow an
-        // immediate probe, then pace delivery with headroom for 2x and VBR audio.
+        // Blocks come from memory (the prefetcher fills it), so send as fast as mpv reads.
         let initial = pos;
-        let rate = self.bytes_per_sec.clamp(12000, 4_000_000) * 3;
         while pos <= end && !stop.load(Ordering::Relaxed) {
             if pos > initial && self.paused.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
             let offset = pos % BLOCK;
-            let block = self.block(pos - offset).map_err(io::Error::other)?;
+            let block = self.block_renewing(pos - offset).map_err(io::Error::other)?;
             let n = (block.len() as u64 - offset).min(end - pos + 1);
             let mut remaining = &block[offset as usize..(offset + n) as usize];
             while !remaining.is_empty() && !stop.load(Ordering::Relaxed) {
                 let packet = &remaining[..remaining.len().min(8192)];
                 match socket.write(packet) {
                     Ok(0) => return Ok(()),
-                    Ok(sent) => {
-                        remaining = &remaining[sent..];
-                        if pos + n - remaining.len() as u64 > initial + 128 * 1024 {
-                            thread::sleep(Duration::from_secs_f64(sent as f64 / rate as f64));
-                        }
-                    }
+                    Ok(sent) => remaining = &remaining[sent..],
                     // A paused player stops reading. Keep this range open until resume or skip.
                     Err(e)
                         if matches!(
@@ -477,8 +859,35 @@ impl Stream {
     }
 
     pub fn open(entry: &cache::TrackEntry, dir: PathBuf, limit: u64) -> Result<Self, String> {
-        let media = Media::resolve(entry, dir, limit)?;
+        let t0 = Instant::now();
+        let (mut media, mut resolve) = Media::resolve(entry, dir.clone(), limit)?;
+        if media.block(0).is_err() {
+            // The cached URL stopped working (it is tied to this network address, for example).
+            // A fresh resolve has already fetched the first block when it succeeds.
+            Media::forget(entry);
+            (media, resolve) = Media::resolve(entry, dir, limit)?;
+        }
+        devstats::set_stream(devstats::StreamInfo {
+            title: entry.title.clone(),
+            source: entry.source_id.clone().or_else(|| entry.stream.clone()).unwrap_or_default(),
+            format: media.format.clone(),
+            length: media.length,
+            bytes_per_sec: media.bytes_per_sec,
+            ready: vec![false; media.blocks()],
+            start_ms: 0,
+            resolve_ms: resolve.map(|d| d.as_millis() as u64).unwrap_or(0),
+            complete_ms: None,
+            opened: Some(t0),
+            prefix: media.prefix.clone(),
+        });
         media.block(0)?;
+        let start_ms = t0.elapsed().as_millis() as u64;
+        devstats::set_start(start_ms);
+        devstats::event(format!(
+            "play '{}': first audio in {start_ms} ms ({})",
+            entry.title,
+            if resolve.is_some() { "resolved now" } else { "was warm" }
+        ));
         Self::listen(media).map_err(|e| e.to_string())
     }
 
@@ -502,6 +911,7 @@ impl Stream {
             paused: media.paused.clone(),
         };
         let media = Arc::new(media);
+        prefetch(media.clone(), stop.clone());
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -512,13 +922,95 @@ impl Stream {
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(40))
+                        thread::sleep(Duration::from_millis(5))
                     }
                     Err(_) => break,
                 }
             }
         });
         Ok(handle)
+    }
+}
+
+/// Pulls every block of `media` into memory with three parallel workers, in playback order,
+/// until the stream is closed.
+fn prefetch(media: Arc<Media>, stop: Arc<AtomicBool>) {
+    let next = Arc::new(AtomicU64::new(1));
+    let total = media.blocks() as u64;
+    for _ in 0..3 {
+        let (media, stop, next) = (media.clone(), stop.clone(), next.clone());
+        thread::spawn(move || loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= total || stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Err(e) = media.block_renewing(media.block_start(i as usize)) {
+                devstats::event(format!("prefetch block {i} failed: {e}"));
+                // Don't reuse this URL the next time the song is played.
+                if let Ok(mut r) = resolved().lock() {
+                    r.retain(|_, (_, m)| m.prefix != media.prefix);
+                }
+            }
+        });
+    }
+}
+
+/// Resolves a song and fetches its first blocks in the background, so pressing play on it
+/// starts at once. Cheap to call repeatedly: work already done or in flight is skipped.
+pub fn warm(entry: cache::TrackEntry, dir: PathBuf, limit: u64) {
+    static IN_FLIGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if entry.stream.is_none() {
+        return;
+    }
+    let key = resolve_key(&entry);
+    if resolved().lock().is_ok_and(|r| r.get(&key).is_some_and(|(until, _)| *until > Instant::now())) {
+        return;
+    }
+    {
+        let Ok(mut busy) = IN_FLIGHT.lock() else { return };
+        // A few at a time: warming must never slow down what is playing. Leaves room for the
+        // song under the pointer while a page's first songs are still loading.
+        if busy.contains(&key) || busy.len() >= 8 {
+            return;
+        }
+        busy.push(key.clone());
+    }
+    devstats::WARMS.fetch_add(1, Ordering::Relaxed);
+    thread::spawn(move || {
+        let t0 = Instant::now();
+        let res = Media::resolve(&entry, dir, limit).and_then(|(media, _)| {
+            if media.blocks() > 1 {
+                media.block_renewing(media.block_start(1))?;
+            }
+            Ok(())
+        });
+        match res {
+            Ok(()) => devstats::event(format!("warmed '{}' in {} ms", entry.title, t0.elapsed().as_millis())),
+            Err(e) => devstats::event(format!("warm '{}' failed: {e}", entry.title)),
+        }
+        if let Ok(mut busy) = IN_FLIGHT.lock() {
+            busy.retain(|k| k != &key);
+        }
+    });
+}
+
+/// The library entry a stream of `job` gets (see `request_stream`), for `warm`.
+pub fn entry_for(job: &crate::Job) -> cache::TrackEntry {
+    cache::TrackEntry {
+        filename: format!("{}.stream", stem(job)),
+        title: job.title.clone(),
+        artist: job.artist.clone(),
+        album: job.album.clone(),
+        duration_sec: job.duration_sec,
+        source_id: job.source_id.clone(),
+        stream: Some(job.source.clone()),
+        size_bytes: 0,
+        cover: None,
+        liked: false,
+        downloaded: false,
+        play_count: 0,
+        last_used: 0,
+        lrc_offset_ms: 0,
     }
 }
 
@@ -565,11 +1057,32 @@ fn promote(lib: &mut cache::Library, old: &str, file: &str) {
 
 impl crate::App {
     pub(super) fn stream_downloaded(&mut self, job: &crate::Job, file: &str) {
+        // The album isn't always the one it was saved with: it can be filled in later.
         let old = format!("{}.stream", stem(job));
-        if !self.lib.entries.contains_key(&old) {
-            return;
-        }
-        self.edit(|lib| promote(lib, &old, file));
+        let old = if self.lib.entries.contains_key(&old) {
+            old
+        } else {
+            let same = self.lib.entries.values().find(|e| {
+                e.stream.as_ref() == Some(&job.source)
+                    && e.title == job.title
+                    && e.artist == job.artist
+                    && e.duration_sec == job.duration_sec
+            });
+            let Some(e) = same else { return };
+            e.filename.clone()
+        };
+        // The album art found for the stream beats the frame of the video it was downloaded from.
+        let art = self.lib.entries.get(&old).and_then(|e| e.cover.clone());
+        let art = art.and_then(|art| {
+            let name = Path::new(file).with_extension("jpg").to_string_lossy().into_owned();
+            fs::rename(self.dir.join(art), self.dir.join(&name)).is_ok().then_some(name)
+        });
+        self.edit(|lib| {
+            promote(lib, &old, file);
+            if let (Some(e), Some(art)) = (lib.entries.get_mut(file), art) {
+                e.cover = Some(art);
+            }
+        });
         for track in self
             .queue
             .iter_mut()
@@ -585,8 +1098,8 @@ impl crate::App {
     }
 
     pub(super) fn request_stream(&mut self, job: crate::Job) {
-        let stem = stem(&job);
-        let file = format!("{stem}.stream");
+        let file = format!("{}.stream", stem(&job));
+        let art = crate::songart::Want::new(file.clone(), &job);
         self.edit(|lib| {
             let entry = lib
                 .entries
@@ -612,18 +1125,8 @@ impl crate::App {
                 cache::add_track_to_playlist(lib, &name, &file);
             }
         });
-        if let Some(url) = job.cover.filter(|_| {
-            self.lib
-                .entries
-                .get(&file)
-                .is_some_and(|e| e.cover.is_none())
-        }) {
-            let (tx, dir, name) = (self.tx.clone(), self.dir.clone(), file.clone());
-            thread::spawn(move || {
-                if let Some(cover) = crate::downloader::download_cover_image(&dir, &stem, &url) {
-                    let _ = tx.send(crate::WorkerMsg::StreamCover(name, cover));
-                }
-            });
+        if self.lib.entries.get(&file).is_some_and(|e| e.cover.is_none()) {
+            crate::songart::fetch(&self.dir, vec![art], self.tx.clone());
         }
         self.rebuild_track_list();
         if let Some(next) = job.enqueue {
@@ -676,6 +1179,65 @@ mod tests {
             b"#EXTM3U\nfile:///wrong\n#EXT-X-ENDLIST"
         )
         .is_err());
+    }
+
+    #[test]
+    fn finds_the_video_id_of_youtube_links_only() {
+        for yes in ["https://music.youtube.com/watch?v=mjcX-5lKdeg", "https://www.youtube.com/watch?list=x&v=mjcX-5lKdeg", "https://youtu.be/mjcX-5lKdeg?t=3"] {
+            assert_eq!(youtube_id(yes).as_deref(), Some("mjcX-5lKdeg"), "{yes}");
+        }
+        for no in ["https://soundcloud.com/youtube.com/x", "https://notyoutube.com/watch?v=mjcX-5lKdeg", "https://youtube.com/watch?v=short", "ytsearch1:a song"] {
+            assert_eq!(youtube_id(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn direct_answers_pick_the_best_original_audio() {
+        let format = |itag: u64, mime: &str, rate: u64| serde_json::json!({
+            "itag": itag, "mimeType": mime, "averageBitrate": rate, "contentLength": "4025466", "url": format!("https://host/{itag}"),
+        });
+        let mut dubbed = format(141, "audio/mp4; codecs=\"mp4a.40.2\"", 256_000);
+        dubbed["audioTrack"] = serde_json::json!({"audioIsDefault": false});
+        let mut no_url = format(251, "audio/webm; codecs=\"opus\"", 160_000);
+        no_url.as_object_mut().unwrap().remove("url");
+        let mut doc = serde_json::json!({
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"videoId": "mjcX-5lKdeg", "lengthSeconds": "236"},
+            "streamingData": {"adaptiveFormats": [
+                format(137, "video/mp4; codecs=\"avc1\"", 4_000_000), format(139, "audio/mp4; codecs=\"mp4a.40.5\"", 48_827),
+                format(140, "audio/mp4; codecs=\"mp4a.40.2\"", 129_562), dubbed, no_url,
+            ]},
+        });
+        let info = direct_info("mjcX-5lKdeg", &doc).unwrap();
+        assert_eq!((&info["format_id"], &info["acodec"], &info["filesize"], &info["duration"], &info["url"]),
+            (&"140".into(), &"mp4a.40.2".into(), &4_025_466.into(), &236.into(), &"https://host/140".into()));
+        assert!(direct_info("other-video", &doc).is_err());
+        doc["playabilityStatus"] = serde_json::json!({"status": "UNPLAYABLE", "reason": "This video is not available"});
+        assert_eq!(direct_info("mjcX-5lKdeg", &doc), Err("This video is not available".into()));
+    }
+
+    #[test]
+    fn writeout_trailer_splits_body_and_status_json() {
+        let mut data = b"audio\nbytes".to_vec();
+        data.extend_from_slice(b"\n206 {\n\"content-range\": [\"bytes 0-9/10\"]\n}");
+        let (body, status) = split_writeout(&data);
+        assert_eq!(body, b"audio\nbytes");
+        let (code, json) = status.expect("status trailer");
+        assert_eq!(code, 206);
+        let headers: serde_json::Value = serde_json::from_slice(json).unwrap();
+        assert_eq!(headers["content-range"][0], "bytes 0-9/10");
+        assert_eq!(split_writeout(b"no trailer here"), (b"no trailer here".as_slice(), None));
+    }
+
+    #[test]
+    fn resolved_url_lifetime_follows_expiry_and_rejects_stale_urls() {
+        assert_eq!(url_expire("https://host/videoplayback?expire=12345&id=x"), Some(12345));
+        assert_eq!(url_expire("https://host/videoplayback"), None);
+        let now = now_unix();
+        assert!(url_lifetime(&format!("https://host/v?expire={}", now.saturating_sub(10))).is_zero());
+        let life = url_lifetime(&format!("https://host/v?expire={}", now + 600));
+        assert!(life <= Duration::from_secs(480) && life >= Duration::from_secs(470));
+        assert_eq!(url_lifetime("https://host/v"), Duration::from_secs(1800));
     }
 
     #[test]
@@ -797,7 +1359,9 @@ mod tests {
         });
         let media = || Media {
             playlist: None,
-            url: url.clone(),
+            url: Arc::new(Mutex::new(url.clone())),
+            origin: None,
+            renewals: Arc::default(),
             headers: vec![],
             length,
             prefix: key("test"),
@@ -805,6 +1369,8 @@ mod tests {
             limit: Arc::new(AtomicU64::new(10 * BLOCK)),
             paused: Arc::new(AtomicBool::new(false)),
             bytes_per_sec: 176400,
+            retry_ms: &[0],
+            format: String::new(),
         };
         let stream = Stream::listen(media()).unwrap();
         let status = proc::cmd("mpv")

@@ -1,10 +1,10 @@
 //! How much the rest of the world listens to a song or album.
 //!
 //! Songs get a worldwide stream count: YouTube views and SoundCloud plays of the best matching
-//! upload, found with yt-dlp searches. Spotify has no keyless play count, so it stays empty.
+//! upload, found with a search on each site. Spotify has no keyless play count, so it stays empty.
 //! Last.fm (`track.getInfo`, with a key configured under Settings → Connect Last.fm) and Deezer's
 //! popularity rank are the fallbacks; Deezer ranks are labelled as popularity, never as plays.
-//! Albums use `album.getInfo` or Deezer fans. Lookups run one at a time on a background thread
+//! Albums use `album.getInfo` or Deezer fans. A few lookups run at a time on background threads
 //! and are cached on disk for a week.
 
 use std::{
@@ -12,7 +12,10 @@ use std::{
     io::Read,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::mpsc::{channel, Receiver, Sender},
+    sync::{
+        mpsc::{channel, Receiver, Sender},
+        Arc, Condvar, Mutex,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -28,6 +31,9 @@ const UA: &str = "pear-music/0.5";
 const STAT_VERSION: u32 = 2;
 /// Upper bound for one yt-dlp search. A search that runs longer is killed and counts as no hit.
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(15);
+const SAVE_EVERY: Duration = Duration::from_secs(15);
+/// Songs looked up at the same time.
+const WORKERS: usize = 3;
 const TRACK_TAG: &str = "t\u{1f}";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -69,13 +75,62 @@ enum Req {
     Album { key: String, artist: String, album: String },
 }
 
+impl Req {
+    fn key(&self) -> &str {
+        match self {
+            Req::Track { key, .. } | Req::Album { key, .. } => key,
+        }
+    }
+}
+
+/// Lookups waiting for a worker, tagged with the frame that last asked for them. The newest
+/// frame's requests go first, top to bottom, so the page on screen fills in before the long
+/// tail left behind by pages visited earlier.
+#[derive(Default)]
+struct Stack {
+    reqs: Mutex<Vec<(u64, Req)>>,
+    ready: Condvar,
+}
+
+impl Stack {
+    fn push(&self, frame: u64, req: Req) {
+        if let Ok(mut q) = self.reqs.lock() {
+            q.push((frame, req));
+            self.ready.notify_one();
+        }
+    }
+
+    /// Marks a waiting lookup as wanted by `frame` again.
+    fn bump(&self, frame: u64, key: &str) {
+        if let Ok(mut q) = self.reqs.lock() {
+            if let Some(r) = q.iter_mut().find(|r| r.1.key() == key) {
+                r.0 = r.0.max(frame);
+            }
+        }
+    }
+
+    fn pop(&self) -> Option<Req> {
+        let mut q = self.reqs.lock().ok()?;
+        loop {
+            if let Some(newest) = q.iter().map(|r| r.0).max() {
+                let i = q.iter().position(|r| r.0 == newest)?;
+                return Some(q.remove(i).1);
+            }
+            q = self.ready.wait(q).ok()?;
+        }
+    }
+}
+
 pub struct Listens {
     map: HashMap<String, (Option<Stat>, u64)>,
     pending: HashSet<String>,
-    tx: Option<Sender<Req>>,
+    tx: Option<Arc<Stack>>,
     rx: Option<Receiver<(String, Option<Stat>)>>,
     path: Option<PathBuf>,
     dirty: bool,
+    saved: Instant,
+    /// Counts `pump` calls (once per frame), to order lookups by when they were last wanted.
+    frame: u64,
     pub enabled: bool,
 }
 
@@ -122,15 +177,18 @@ impl Listens {
             .and_then(|s| serde_json::from_str::<Disk>(&s).ok())
             .map(|d| d.entries)
             .unwrap_or_default();
-        Self { map, pending: HashSet::new(), tx: None, rx: None, path: Some(path), dirty: false, enabled: true }
+        Self { map, pending: HashSet::new(), tx: None, rx: None, path: Some(path), dirty: false, saved: Instant::now(), frame: 0, enabled: true }
     }
 
-    fn ensure_worker(&mut self) -> &Sender<Req> {
+    fn ensure_worker(&mut self) -> &Stack {
         if self.tx.is_none() {
-            let (tx, req_rx) = channel::<Req>();
+            let stack = Arc::new(Stack::default());
             let (done_tx, rx) = channel();
-            thread::spawn(move || worker(req_rx, done_tx));
-            self.tx = Some(tx);
+            for _ in 0..WORKERS {
+                let (reqs, done) = (stack.clone(), done_tx.clone());
+                thread::spawn(move || worker(&reqs, done));
+            }
+            self.tx = Some(stack);
             self.rx = Some(rx);
         }
         self.tx.as_ref().unwrap()
@@ -145,9 +203,11 @@ impl Listens {
                 return stat.clone();
             }
         }
+        let frame = self.frame;
         if self.pending.insert(key.clone()) {
-            let tx = self.ensure_worker();
-            let _ = tx.send(req(key.clone()));
+            self.ensure_worker().push(frame, req(key.clone()));
+        } else if let Some(stack) = &self.tx {
+            stack.bump(frame, &key);
         }
         self.map.get(&key).and_then(|(s, _)| s.clone())
     }
@@ -170,8 +230,14 @@ impl Listens {
         self.get(key, move |key| Req::Album { key, artist: a, album: al })
     }
 
+    /// Whether a song's figures are still being looked up.
+    pub fn waiting(&self, artist: &str, title: &str) -> bool {
+        self.enabled && self.pending.contains(&track_key(artist, title))
+    }
+
     /// Collects finished lookups; returns true when something new arrived.
     pub fn pump(&mut self) -> bool {
+        self.frame += 1;
         let Some(rx) = &self.rx else { return false };
         let mut got = false;
         while let Ok((key, stat)) = rx.try_recv() {
@@ -180,7 +246,8 @@ impl Listens {
             got = true;
             self.dirty = true;
         }
-        if self.dirty && self.pending.is_empty() {
+        // Now and then on a long list too, or closing the app would lose what was found so far.
+        if self.dirty && (self.pending.is_empty() || self.saved.elapsed() > SAVE_EVERY) {
             self.save();
         }
         got
@@ -188,6 +255,7 @@ impl Listens {
 
     fn save(&mut self) {
         self.dirty = false;
+        self.saved = Instant::now();
         let Some(path) = &self.path else { return };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -202,19 +270,21 @@ impl Listens {
     }
 }
 
-fn worker(rx: Receiver<Req>, tx: Sender<(String, Option<Stat>)>) {
-    while let Ok(req) = rx.recv() {
+fn worker(reqs: &Stack, tx: Sender<(String, Option<Stat>)>) {
+    while let Some(req) = reqs.pop() {
         let key_api = crate::scrobble::load_config().lastfm.api_key.trim().to_string();
         let (key, stat) = match req {
             Req::Track { key, artist, title } => {
-                let base = (!key_api.is_empty())
-                    .then(|| lastfm_track(&key_api, &artist, &title))
-                    .flatten()
-                    .or_else(|| deezer_track(&artist, &title));
-                // One search after the other, YouTube first.
-                let youtube = ytdlp_views(Site::YouTube, &artist, &title);
-                let soundcloud = ytdlp_views(Site::SoundCloud, &artist, &title);
-                (key, combine_track(base, youtube, soundcloud))
+                let stat = thread::scope(|s| {
+                    let youtube = s.spawn(|| youtube_views(&artist, &title));
+                    let soundcloud = s.spawn(|| ytdlp_views(Site::SoundCloud, &artist, &title));
+                    let base = (!key_api.is_empty())
+                        .then(|| lastfm_track(&key_api, &artist, &title))
+                        .flatten()
+                        .or_else(|| deezer_track(&artist, &title));
+                    combine_track(base, youtube.join().ok().flatten(), soundcloud.join().ok().flatten())
+                });
+                (key, stat)
             }
             Req::Album { key, artist, album } => {
                 let s = (!key_api.is_empty())
@@ -318,6 +388,64 @@ enum Site {
     SoundCloud,
 }
 
+fn upload_query(artist: &str, title: &str) -> String {
+    format!("{} - {}", first_artist(artist), crate::names::clean_title(title, artist))
+}
+
+/// YouTube views from the site's own search, several times quicker than starting yt-dlp. That is
+/// the fallback for when YouTube doesn't answer.
+fn youtube_views(artist: &str, title: &str) -> Option<u64> {
+    match youtube_hits(&upload_query(artist, title)) {
+        Some(hits) => best_views(&hits, artist, title),
+        None => ytdlp_views(Site::YouTube, artist, title),
+    }
+}
+
+/// The first videos YouTube finds; `None` when the answer can't be read.
+fn youtube_hits(query: &str) -> Option<Vec<Hit>> {
+    let body = serde_json::json!({
+        "context": {"client": {"clientName": "WEB", "clientVersion": "2.20260101.00.00", "hl": "en", "gl": "US"}},
+        "query": query,
+        // Videos only: no channels, playlists or shorts shelves.
+        "params": "EgIQAfABAQ==",
+    });
+    let out = crate::proc::cmd("curl")
+        .args(["-s", "--compressed", "--max-time", "8", "-H", "Content-Type: application/json", "--data-raw"])
+        .arg(body.to_string())
+        .arg("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .output()
+        .ok()?;
+    let mut hits = Vec::new();
+    collect_videos(&serde_json::from_slice(&out.stdout).ok()?, &mut hits);
+    (!hits.is_empty()).then_some(hits)
+}
+
+/// Reads the `videoRenderer`s of a YouTube search answer, best three first.
+fn collect_videos(v: &Value, out: &mut Vec<Hit>) {
+    if out.len() >= 3 {
+        return;
+    }
+    match v {
+        Value::Object(map) => {
+            if let Some(video) = map.get("videoRenderer") {
+                let text = |key: &str| video.pointer(&format!("/{key}/runs/0/text")).and_then(Value::as_str);
+                let Some(title) = text("title") else { return };
+                let views = video.pointer("/viewCountText/simpleText").and_then(Value::as_str);
+                out.push(Hit {
+                    title: title.to_string(),
+                    people: text("ownerText").map(str::to_string).into_iter().collect(),
+                    // "33,520,569 views"
+                    views: views.and_then(|s| s.chars().filter(char::is_ascii_digit).collect::<String>().parse().ok()),
+                });
+            } else {
+                map.values().for_each(|x| collect_videos(x, out));
+            }
+        }
+        Value::Array(list) => list.iter().for_each(|x| collect_videos(x, out)),
+        _ => {}
+    }
+}
+
 /// Views (YouTube) or plays (SoundCloud) of the best upload of this song, from a yt-dlp search
 /// for "artist - title" over the top three hits.
 fn ytdlp_views(site: Site, artist: &str, title: &str) -> Option<u64> {
@@ -325,7 +453,7 @@ fn ytdlp_views(site: Site, artist: &str, title: &str) -> Option<u64> {
         Site::YouTube => "ytsearch3",
         Site::SoundCloud => "scsearch3",
     };
-    let query = format!("{} - {}", first_artist(artist), crate::names::clean_title(title, artist));
+    let query = upload_query(artist, title);
     let target = format!("{prefix}:{query}");
     let stdout = run_timed(
         crate::proc::cmd("yt-dlp").args(["--flat-playlist", "--dump-json", "--no-warnings", &target]),
@@ -438,6 +566,11 @@ impl Stat {
         (total > 0).then_some(total)
     }
 
+    /// The figure a song counts towards an album's total: streams, else Last.fm plays.
+    pub fn total(&self) -> Option<u64> {
+        self.streams().or(self.plays.filter(|p| *p > 0))
+    }
+
     /// Short label for a table cell, plus a 0..1 popularity for the bar meter (used only when
     /// there is no label). Streams first, then Last.fm plays, then the Deezer rank.
     pub fn cell(&self) -> (Option<String>, f32) {
@@ -512,6 +645,27 @@ not json at all
         assert_eq!(hits.len(), 4);
         assert_eq!(hits[0], hit("Playboi Carti - Location (Audio)", &["Playboi Carti", "Playboi Carti"], Some(33_520_569)));
         assert_eq!(hits[3].views, None);
+    }
+
+    #[test]
+    fn reads_youtube_search_answers() {
+        let video = |title: &str, owner: &str, views: &str| {
+            serde_json::json!({"videoRenderer": {
+                "title": {"runs": [{"text": title}]},
+                "ownerText": {"runs": [{"text": owner}]},
+                "viewCountText": {"simpleText": views},
+            }})
+        };
+        let answer = serde_json::json!({"contents": {"list": [
+            {"adSlotRenderer": {}},
+            video("Playboi Carti - Location (Audio)", "Playboi Carti", "33,520,569 views"),
+            video("Playboi Carti - Location(432hz)", "Katsuo's Music", "No views"),
+        ]}});
+        let mut hits = Vec::new();
+        collect_videos(&answer, &mut hits);
+        assert_eq!(hits[0], hit("Playboi Carti - Location (Audio)", &["Playboi Carti"], Some(33_520_569)));
+        assert_eq!(hits[1].views, None);
+        assert_eq!(best_views(&hits, "Playboi Carti", "Location"), Some(33_520_569));
     }
 
     #[test]
@@ -613,6 +767,23 @@ not json at all
     }
 
     #[test]
+    fn newest_page_is_looked_up_first_in_order() {
+        let t = |k: &str| Req::Track { key: k.into(), artist: String::new(), title: String::new() };
+        let st = Stack::default();
+        st.push(1, t("old-a"));
+        st.push(1, t("old-b"));
+        st.push(2, t("new-a"));
+        st.push(2, t("new-b"));
+        let next = |st: &Stack| st.pop().map(|r| r.key().to_string()).unwrap();
+        assert_eq!(next(&st), "new-a");
+        assert_eq!(next(&st), "new-b");
+        // Seen again on screen: jumps ahead of the rest of its old page.
+        st.bump(3, "old-b");
+        assert_eq!(next(&st), "old-b");
+        assert_eq!(next(&st), "old-a");
+    }
+
+    #[test]
     fn combine_needs_at_least_one_figure() {
         assert_eq!(combine_track(None, None, None), None);
 
@@ -627,7 +798,7 @@ not json at all
     #[test]
     #[ignore = "searches YouTube and SoundCloud through yt-dlp"]
     fn live_views_for_a_known_song() {
-        let yt = ytdlp_views(Site::YouTube, "Playboi Carti", "Location");
+        let yt = youtube_hits(&upload_query("Playboi Carti", "Location")).and_then(|h| best_views(&h, "Playboi Carti", "Location"));
         let sc = ytdlp_views(Site::SoundCloud, "Playboi Carti", "Location");
         eprintln!("youtube={yt:?} soundcloud={sc:?}");
         assert!(yt.is_some_and(|v| v > 1_000_000));

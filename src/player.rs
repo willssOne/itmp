@@ -245,6 +245,8 @@ pub struct CrossfadeJob {
 pub struct MpvPlayer {
     sock_path: PathBuf,
     child: Option<Child>,
+    /// An mpv launched ahead of time whose socket isn't up yet (see `prestart`).
+    booting: Option<Child>,
     #[cfg(windows)]
     job: Option<win_ipc::KillOnCloseJob>,
     #[cfg(target_os = "linux")]
@@ -287,6 +289,7 @@ impl MpvPlayer {
         Self {
             sock_path,
             child: None,
+            booting: None,
             #[cfg(windows)]
             job: win_ipc::KillOnCloseJob::new(),
             #[cfg(target_os = "linux")]
@@ -340,7 +343,7 @@ impl MpvPlayer {
         if self.child.is_some() && self.ipc_ready() {
             let _ = self.send_cmd_raw(json!(["quit"]), Duration::from_millis(100));
         }
-        if let Some(mut ch) = self.child.take() {
+        for mut ch in [self.child.take(), self.booting.take()].into_iter().flatten() {
             let _ = ch.kill();
             let _ = ch.wait();
         }
@@ -437,12 +440,19 @@ impl MpvPlayer {
         Some(stream)
     }
 
-    fn ensure_started(&mut self) -> Result<(), String> {
-        if let Some(ch) = self.child.as_mut() {
-            if ch.try_wait().ok().flatten().is_none() && self.ipc_ready() {
-                return Ok(());
-            }
+    fn mpv_running(&mut self) -> bool {
+        self.child.as_mut().is_some_and(|ch| ch.try_wait().ok().flatten().is_none()) && self.ipc_ready()
+    }
+
+    /// Launches mpv without waiting for it, for a song that is still being resolved.
+    pub fn prestart(&mut self) {
+        let booting = self.booting.as_mut().is_some_and(|ch| ch.try_wait().ok().flatten().is_none());
+        if !booting && !self.mpv_running() {
+            self.booting = self.spawn_mpv().ok();
         }
+    }
+
+    fn spawn_mpv(&self) -> Result<Child, String> {
         #[cfg(unix)]
         let _ = fs::remove_file(&self.sock_path);
         #[cfg(target_os = "linux")]
@@ -505,14 +515,26 @@ impl MpvPlayer {
             });
         }
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|e| format!("failed to launch mpv: {e}"))?;
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.assign(&child);
         }
-        for _ in 0..100 {
+        Ok(child)
+    }
+
+    fn ensure_started(&mut self) -> Result<(), String> {
+        if self.mpv_running() {
+            return Ok(());
+        }
+        let mut child = match self.booting.take() {
+            Some(ch) => ch,
+            None => self.spawn_mpv()?,
+        };
+        let give_up = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < give_up {
             #[cfg(unix)]
             let ready = self.sock_path.exists();
             #[cfg(windows)]
@@ -534,7 +556,7 @@ impl MpvPlayer {
                 }
                 return Err("mpv exited before IPC initialized".into());
             }
-            thread::sleep(Duration::from_millis(30));
+            thread::sleep(Duration::from_millis(5));
         }
         let _ = child.kill();
         let _ = child.wait();
@@ -651,7 +673,7 @@ impl MpvPlayer {
                 )
                 .is_ok()
             {
-                if self.child.is_some() {
+                if self.child.is_some() || self.booting.is_some() {
                     self.stop_mpv_child();
                 }
                 self.use_native = true;
@@ -728,7 +750,7 @@ impl MpvPlayer {
                 )
                 .is_ok()
             {
-                if self.child.is_some() {
+                if self.child.is_some() || self.booting.is_some() {
                     self.stop_mpv_child();
                 }
                 self.use_native = true;

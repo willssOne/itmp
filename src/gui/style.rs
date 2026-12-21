@@ -147,6 +147,14 @@ pub fn font_display() -> SharedString {
     fonts()[1].clone()
 }
 
+/// Family of Home's big titles: a true bold everywhere (bundled on Linux, see `glyphs.rs`).
+pub fn font_title() -> SharedString {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    return font_display();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    return SharedString::new_static("Inter Display");
+}
+
 /// Monospace family.
 pub fn font_mono() -> SharedString {
     fonts()[2].clone()
@@ -164,6 +172,9 @@ macro_rules! with_icon_names {
             "zap", "minus", "grid", "mic", "palette", "grip", "home", "clock-plus", "album",
             "mic-artist", "more-h", "eye-off", "radio", "save", "chevron-up", "arrow-up-top", "mini", "share",
             "copy", "headphones",
+            "theme-pear", "theme-midnight", "theme-cat", "theme-city", "theme-rose", "theme-chip",
+            "theme-tree", "theme-sunset", "theme-snow", "theme-gem", "theme-cover", "theme-mono",
+            "viz-bars", "viz-mirror", "viz-wave", "viz-pulse", "viz-waterfall", "viz-stars",
         )
     };
 }
@@ -189,6 +200,7 @@ impl gpui::AssetSource for Assets {
             ($($name:literal),* $(,)?) => {
                 match path {
                     $(concat!("icons/", $name, ".svg") => Some(include_bytes!(concat!("../../assets/icons/", $name, ".svg")).as_slice()),)*
+                    "pear-music.svg" => Some(include_bytes!("../../assets/pear-music.svg").as_slice()),
                     // Unknown names fall back to the note glyph instead of drawing nothing.
                     _ if path.starts_with("icons/") => Some(include_bytes!("../../assets/icons/note.svg").as_slice()),
                     _ => None,
@@ -521,6 +533,13 @@ thread_local! {
 /// instead of busting all 4 cached panes via `window.refresh()`.
 pub fn set_sole_hover_ticker(id: gpui::EntityId) {
     SOLE_HOVER_TICKER.with(|t| t.set(Some(id)));
+}
+
+/// `text` in the UI font, shortened with "…" to fit `width`. GPUI's own `truncate()` only cuts
+/// text off when it sits inside a flex row, because it is measured without a width first.
+pub fn ellipsize(text: &str, width: f32, size: f32, cx: &gpui::App) -> SharedString {
+    let mut wrapper = cx.text_system().line_wrapper(gpui::font(font()), px(size));
+    wrapper.truncate_line(SharedString::from(text.to_string()), px(width), "…", &mut Vec::new())
 }
 
 /// Forgets the hovered menu item (call when a menu opens).

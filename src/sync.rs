@@ -286,11 +286,12 @@ pub fn setup() -> Result<(), String> {
         pkgs.push("nvidia-cublas-cu12");
         pkgs.push("nvidia-cudnn-cu12");
     }
-    let has_uv = crate::proc::cmd("uv")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .status()
-        .is_ok();
+    // uv brings its own Python, so this works on a PC without one (Windows' `python` is often
+    // only the Microsoft Store stub, which exits with code 9009). Downloaded if missing.
+    let has_uv = crate::deps::require("uv", |_| {}).is_ok();
+    if !has_uv && !crate::deps::has_python() {
+        return Err("Python is not installed and uv could not be downloaded. Check your internet connection and try again.".into());
+    }
     if has_uv {
         if !available() {
             run(crate::proc::cmd("uv").args(["venv", "--python", "3.12"]).arg(&venv))?;

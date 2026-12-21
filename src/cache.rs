@@ -45,6 +45,9 @@ pub struct TrackEntry {
 pub struct Playlist {
     pub name: String,
     pub tracks: Vec<String>,
+    /// A picture, GIF or video loop chosen for it (see `plcover.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<crate::plcover::PlaylistCover>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +139,11 @@ pub struct UiPrefs {
     /// Replace slides, glides and pops with simple fades / instant changes.
     #[serde(default)]
     pub reduced_motion: bool,
+    /// Widths the sidebar and the right panel (lyrics / queue) were dragged to. 0 = default.
+    #[serde(default)]
+    pub sidebar_w: f32,
+    #[serde(default)]
+    pub panel_w: f32,
     /// Moves every song's lyrics earlier (-) or later (+), on top of per-song nudges.
     #[serde(default)]
     pub lyrics_offset_ms: i32,
@@ -151,6 +159,32 @@ pub struct UiPrefs {
     /// What was playing last time, so Home can offer to pick up where you left off.
     #[serde(default)]
     pub session: Option<SavedSession>,
+    /// Window zoom (Ctrl + scroll, Ctrl +/-/0). 0 means 100%.
+    #[serde(default)]
+    pub zoom: f32,
+    /// Latest searches, newest first (shown when the search field is empty).
+    #[serde(default)]
+    pub recent_searches: Vec<String>,
+    /// Artwork of what each recent search found, by lowercase query.
+    #[serde(default)]
+    pub recent_art: std::collections::BTreeMap<String, SearchArt>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SearchArt {
+    pub url: String,
+    /// An artist photo, drawn as a circle.
+    #[serde(default)]
+    pub artist: bool,
+    /// The page that was opened straight from the suggestions, to open it again.
+    #[serde(default)]
+    pub page: Option<PageLink>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum PageLink {
+    Artist(String),
+    Album { id: u64, title: String },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -515,6 +549,7 @@ pub fn add_track_to_playlist(lib: &mut Library, playlist_name: &str, filename: &
         lib.playlists.push(Playlist {
             name: playlist_name.to_string(),
             tracks: vec![filename.to_string()],
+            cover: None,
         });
     }
 }

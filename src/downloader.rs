@@ -15,7 +15,7 @@ use std::{
     thread,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResult {
     pub id: String,
     pub duration: String,
@@ -36,6 +36,9 @@ pub struct SearchResult {
     /// True when parsed from a structured official audio-track catalog (title & artist already clean).
     #[serde(default)]
     pub official_audio: bool,
+    /// Catalog popularity (Deezer rank, 0..~1,000,000) when the row came from the music catalog.
+    #[serde(default)]
+    pub rank: u64,
 }
 
 impl SearchResult {
@@ -55,9 +58,22 @@ impl SearchResult {
         }
     }
 
+    /// A catalog-only row (`dz:<id>`): metadata without a known upload yet. Playing or saving it
+    /// lets the downloader pick the best official audio (`audiosearch:`).
+    pub fn is_catalog(&self) -> bool {
+        self.id.starts_with("dz:")
+    }
+
+    /// The upload id to remember in the library, if this row points at a concrete upload.
+    pub fn source_id(&self) -> Option<&str> {
+        (!self.is_catalog() && !self.id.is_empty()).then_some(self.id.as_str())
+    }
+
     /// Direct audio-source URL for downloading this track.
     pub fn source_url(&self) -> String {
-        if !self.url.trim().is_empty() {
+        if self.is_catalog() && self.url.trim().is_empty() {
+            "audiosearch:".to_string()
+        } else if !self.url.trim().is_empty() {
             self.url.clone()
         } else {
             format!("https://music.youtube.com/watch?v={}", self.id)
@@ -157,7 +173,7 @@ const JUNK_VARIANTS: &[&str] = &[
     "8 bit",
 ];
 
-fn has_word_phrase(folded_text: &str, phrase: &str) -> bool {
+pub(crate) fn has_word_phrase(folded_text: &str, phrase: &str) -> bool {
     let padded = format!(
         " {} ",
         folded_text
@@ -169,7 +185,7 @@ fn has_word_phrase(folded_text: &str, phrase: &str) -> bool {
     padded.contains(&format!(" {phrase} "))
 }
 
-fn is_duration_token(s: &str) -> bool {
+pub(crate) fn is_duration_token(s: &str) -> bool {
     let t = s.trim();
     let parts: Vec<&str> = t.split(':').collect();
     if parts.len() != 2 && parts.len() != 3 {
@@ -183,7 +199,7 @@ fn is_duration_token(s: &str) -> bool {
         .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn parse_play_count(text: &str) -> u64 {
+pub(crate) fn parse_play_count(text: &str) -> u64 {
     let lower = text.trim().to_ascii_lowercase();
     if !lower.contains("play") {
         return 0;
@@ -209,7 +225,7 @@ fn parse_play_count(text: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn upgrade_ytm_thumb(url: &str) -> String {
+pub(crate) fn upgrade_ytm_thumb(url: &str) -> String {
     if let Some(eq_pos) = url.rfind("=w") {
         let tail = &url[eq_pos..];
         if tail.contains("-h") {
@@ -399,6 +415,7 @@ fn parse_ytm_song_item(item: &Value) -> Option<SearchResult> {
         album,
         plays,
         official_audio: true,
+        rank: 0,
     })
 }
 
@@ -418,7 +435,7 @@ fn continuation(value: &Value) -> Option<&str> {
     }
 }
 
-fn ytm_page(query: &str, token: Option<&str>) -> Result<(Vec<SearchResult>, Option<String>), String> {
+pub(crate) fn ytm_page(query: &str, token: Option<&str>) -> Result<(Vec<SearchResult>, Option<String>), String> {
     let q = query.trim();
     let mut body = serde_json::json!({
         "context": {
@@ -525,6 +542,7 @@ fn parse_flat_ytdlp_lines(stdout: &str, default_yt_thumb: bool) -> Vec<SearchRes
                 url,
                 plays: 0,
                 official_audio: false,
+                rank: 0,
             });
         }
     }
@@ -532,11 +550,11 @@ fn parse_flat_ytdlp_lines(stdout: &str, default_yt_thumb: bool) -> Vec<SearchRes
 }
 
 /// Searches SoundCloud (audio-only platform) for unreleased / underground / indie tracks not on streaming.
-fn search_soundcloud(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
+pub(crate) fn search_soundcloud(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
     soundcloud_page(query, 0, limit)
 }
 
-fn soundcloud_page(query: &str, offset: usize, limit: usize) -> Result<Vec<SearchResult>, String> {
+pub(crate) fn soundcloud_page(query: &str, offset: usize, limit: usize) -> Result<Vec<SearchResult>, String> {
     let target = format!("scsearch{}:{}", offset + limit, query.trim());
     let out = crate::proc::cmd("yt-dlp")
         .args([
@@ -562,7 +580,7 @@ fn soundcloud_page(query: &str, offset: usize, limit: usize) -> Result<Vec<Searc
 }
 
 /// Extracts track(s) from a directly pasted URL (e.g. YouTube Music, SoundCloud, Bandcamp).
-fn extract_url_tracks(url: &str) -> Result<Vec<SearchResult>, String> {
+pub(crate) fn extract_url_tracks(url: &str) -> Result<Vec<SearchResult>, String> {
     let out = crate::proc::cmd("yt-dlp")
         .args([
             // A song URL may contain a playlist context. Standalone playlist URLs still expand.
@@ -586,7 +604,7 @@ fn extract_url_tracks(url: &str) -> Result<Vec<SearchResult>, String> {
     ))
 }
 
-fn edit_distance_le_one(a: &str, b: &str) -> bool {
+pub(crate) fn edit_distance_le_one(a: &str, b: &str) -> bool {
     let ca: Vec<char> = a.chars().collect();
     let cb: Vec<char> = b.chars().collect();
     let (la, lb) = (ca.len(), cb.len());
@@ -616,7 +634,7 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
     edits + (la - i) + (lb - j) <= 1
 }
 
-fn folded_words(s: &str) -> Vec<String> {
+pub(crate) fn folded_words(s: &str) -> Vec<String> {
     names::fold_str(s)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -624,7 +642,7 @@ fn folded_words(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn query_token_matches(token: &str, candidate_words: &[String], candidate_norm: &str) -> bool {
+pub(crate) fn query_token_matches(token: &str, candidate_words: &[String], candidate_norm: &str) -> bool {
     if candidate_words.iter().any(|w| w == token) {
         return true;
     }
@@ -638,7 +656,7 @@ fn query_token_matches(token: &str, candidate_words: &[String], candidate_norm: 
     false
 }
 
-fn unrequested_variant_penalty(item: &SearchResult, wanted_folded: &str) -> i64 {
+pub(crate) fn unrequested_variant_penalty(item: &SearchResult, wanted_folded: &str) -> i64 {
     let combined = names::fold_str(&format!("{} {} {}", item.title, item.uploader, item.album));
     let mut penalty = 0i64;
     for bad in DEGRADED_VARIANTS {
@@ -649,7 +667,7 @@ fn unrequested_variant_penalty(item: &SearchResult, wanted_folded: &str) -> i64 
     penalty
 }
 
-fn is_unrequested_junk(item: &SearchResult, wanted_folded: &str) -> bool {
+pub(crate) fn is_unrequested_junk(item: &SearchResult, wanted_folded: &str) -> bool {
     let combined = names::fold_str(&format!("{} {} {}", item.title, item.uploader, item.album));
     JUNK_VARIANTS
         .iter()
@@ -664,7 +682,7 @@ fn plays_bonus(plays: u64, scale: f64) -> i64 {
     }
 }
 
-fn has_strong_match(query: &str, results: &[SearchResult]) -> bool {
+pub(crate) fn has_strong_match(query: &str, results: &[SearchResult]) -> bool {
     let q_folded = names::fold_str(query);
     let q_tokens: Vec<String> = folded_words(query)
         .into_iter()
@@ -705,7 +723,7 @@ fn has_strong_match(query: &str, results: &[SearchResult]) -> bool {
     })
 }
 
-fn score_search_candidate(item: &SearchResult, source_rank: usize, query: &str) -> i64 {
+pub(crate) fn score_search_candidate(item: &SearchResult, source_rank: usize, query: &str) -> i64 {
     let q_folded = names::fold_str(query);
     let q_tokens = folded_words(query);
     let (title, artist) = item.song_name();
@@ -768,7 +786,7 @@ fn score_search_candidate(item: &SearchResult, source_rank: usize, query: &str) 
     score
 }
 
-fn rank_and_dedupe_songs(query: &str, items: Vec<(usize, SearchResult)>) -> Vec<SearchResult> {
+pub(crate) fn rank_and_dedupe_songs(query: &str, items: Vec<(usize, SearchResult)>) -> Vec<SearchResult> {
     let q_folded = names::fold_str(query);
     let mut scored: Vec<(i64, usize, SearchResult)> = items
         .into_iter()
@@ -809,44 +827,23 @@ fn rank_and_dedupe_songs(query: &str, items: Vec<(usize, SearchResult)>) -> Vec<
     out
 }
 
-/// Searches for the highest-quality official audio versions of any song.
-/// Uses YouTube Music Songs-only (official Art Tracks, strictly NO YouTube videos)
-/// and supplements with SoundCloud audio when a song isn't on official streaming catalogs.
+/// Searches songs the way the app's search page does (see `crate::search`): catalog relevance
+/// first, playable official audio, SoundCloud only when nothing official matches.
 pub fn search_songs(query: &str) -> Result<Vec<SearchResult>, String> {
-    first_page(query).map(|page| page.0)
+    crate::search::search(query).map(|page| page.songs)
 }
 
+/// Where the next page of each song source starts.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SongCursor {
-    youtube: Option<String>,
-    soundcloud: Option<usize>,
+    pub(crate) youtube: Option<String>,
+    pub(crate) soundcloud: Option<usize>,
+    /// Next `index` into the Deezer catalog search.
+    #[serde(default)]
+    pub(crate) deezer: Option<usize>,
 }
 
 pub type SongPage = (Vec<SearchResult>, SongCursor);
-
-pub fn first_page(query: &str) -> Result<SongPage, String> {
-    let q = query.trim();
-    if q.is_empty() { return Ok(SongPage::default()); }
-    if q.starts_with("http://") || q.starts_with("https://") {
-        return Ok((extract_url_tracks(q)?, SongCursor::default()));
-    }
-    let yt = ytm_page(q, None);
-    let (hits, youtube) = yt.as_ref().cloned().unwrap_or_default();
-    let strong = has_strong_match(q, &hits);
-    let mut combined: Vec<_> = hits.into_iter().enumerate().collect();
-    let mut soundcloud = Some(0);
-    if !strong {
-        match search_soundcloud(q, 12) {
-            Ok(sc) => {
-                soundcloud = (sc.len() >= 12).then_some(12);
-                combined.extend(sc.into_iter().enumerate());
-            }
-            Err(err) if combined.is_empty() => return Err(yt.err().unwrap_or(err)),
-            Err(_) => {}
-        }
-    }
-    Ok((rank_and_dedupe_songs(q, combined), SongCursor { youtube, soundcloud }))
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SongFilter {
@@ -859,7 +856,7 @@ impl SongFilter {
         let version = names::fold_str(&format!("{} {}", song.title, song.album));
         match self {
             Self::All => true,
-            Self::YouTube => song.source_label().is_none(),
+            Self::YouTube => !song.is_catalog() && song.source_label().is_none(),
             Self::SoundCloud => song.source_label() == Some("SoundCloud"),
             Self::Live => has_word_phrase(&version, "live"),
             Self::Remix => ["remix", "mix", "rework", "edit"].iter().any(|w| has_word_phrase(&version, w)),
@@ -870,61 +867,9 @@ impl SongFilter {
     }
 
     pub fn can_fetch(self, cursor: &SongCursor) -> bool {
-        (self != Self::SoundCloud && cursor.youtube.is_some())
+        (self != Self::SoundCloud && (cursor.youtube.is_some() || (self != Self::YouTube && cursor.deezer.is_some())))
             || (self != Self::YouTube && cursor.soundcloud.is_some())
     }
-}
-
-/// A page can overlap earlier results or contain no matches for a narrow filter.
-/// Look ahead one extra page at most per scroll, keeping the visible order stable.
-pub fn more_songs(query: &str, mut cursor: SongCursor, filter: SongFilter,
-                  mut seen: std::collections::HashSet<String>) -> Result<SongPage, String> {
-    let mut fresh = Vec::new();
-    for _ in 0..2 {
-        if !filter.can_fetch(&cursor) { break; }
-        match next_page(query, cursor.clone(), filter) {
-            Ok((songs, next)) => {
-                cursor = next;
-                fresh.extend(songs.into_iter().filter(|song| seen.insert(song.id.clone())));
-                if fresh.iter().any(|song| filter.matches(song)) { break; }
-            }
-            Err(_) if !fresh.is_empty() => break,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok((fresh, cursor))
-}
-
-/// Fetch only providers relevant to the active filter. Keep the other cursor intact.
-fn next_page(query: &str, mut cursor: SongCursor, filter: SongFilter) -> Result<SongPage, String> {
-    let mut items = Vec::new();
-    let mut error = None;
-    if filter != SongFilter::SoundCloud {
-        if let Some(token) = &cursor.youtube {
-            match ytm_page(query, Some(token)) {
-                Ok((songs, next)) => {
-                    cursor.youtube = next;
-                    items.extend(songs.into_iter().enumerate());
-                }
-                Err(e) => error = Some(e),
-            }
-        }
-    }
-    if filter != SongFilter::YouTube {
-        if let Some(offset) = cursor.soundcloud {
-            match soundcloud_page(query, offset, 16) {
-                Ok(songs) => {
-                    cursor.soundcloud = (songs.len() >= 16).then_some(offset + 16);
-                    items.extend(songs.into_iter().enumerate());
-                }
-                Err(e) => error = Some(e),
-            }
-        }
-    }
-    if items.is_empty() {
-        if let Some(err) = error { return Err(err); }
-    }
-    Ok((rank_and_dedupe_songs(query, items), cursor))
 }
 
 #[allow(dead_code)]
@@ -1093,7 +1038,8 @@ pub fn fetch_spotify_metadata(input: &str) -> Result<SpotifyImportBundle, String
                     String::new()
                 },
                 duration_sec: dur_ms / 1000,
-                cover_url: cover_url.clone(),
+                // A playlist's picture isn't the song's.
+                cover_url: cover_url.clone().filter(|_| kind == "album"),
             });
         }
     }
@@ -1110,7 +1056,7 @@ pub fn fetch_spotify_metadata(input: &str) -> Result<SpotifyImportBundle, String
     })
 }
 
-pub(crate) fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
+fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
     let fname = format!("{stem}.jpg");
     let dest = dir.join(&fname);
     if dest.is_file() {
@@ -1405,11 +1351,11 @@ fn score_song_match(hit: &SearchResult, title: &str, artist: &str, dur: u64) -> 
     Some(score)
 }
 
-/// Picks the highest-quality official audio source matching `(title, artist, dur)`.
-/// Searches YouTube Music Songs-only (official Art Tracks, never YouTube videos) first,
-/// then falls back to SoundCloud audio if the track isn't on official streaming catalogs.
-pub(crate) fn pick_best_audio_source(title: &str, artist: &str, dur: u64) -> Result<String, String> {
-    let mut best: Option<(i64, String)> = None;
+/// Every audio source that matches `(title, artist, dur)`, best first, as (score, URL, label).
+/// YouTube Music Songs (official Art Tracks, never YouTube videos) come first; SoundCloud is
+/// only searched when the catalog has no good match. Scores of 40 or less are not a match.
+pub(crate) fn audio_candidates(title: &str, artist: &str, dur: u64) -> Vec<(i64, String, String)> {
+    let mut found: Vec<(i64, String, String)> = Vec::new();
     let first_artist = artist.split(',').next().unwrap_or(artist).trim();
     let clean_t = names::clean_title(title, artist);
     let mut queries = vec![format!("{artist} {title}").trim().to_string()];
@@ -1417,42 +1363,88 @@ pub(crate) fn pick_best_audio_source(title: &str, artist: &str, dur: u64) -> Res
     if !alt.is_empty() && alt != queries[0] {
         queries.push(alt);
     }
-
+    // Artist-prefixed searches sometimes omit the original single entirely.
+    // Keep the artist check in score_song_match for title-only results.
+    if !clean_t.is_empty() && !queries.contains(&clean_t) {
+        queries.push(clean_t);
+    }
+    let push = |found: &mut Vec<(i64, String, String)>, hits: &[SearchResult], label: &str| {
+        for (rank, hit) in hits.iter().enumerate() {
+            let Some(score) = score_song_match(hit, title, artist, dur) else { continue };
+            let url = hit.source_url();
+            if found.iter().all(|(_, u, _)| *u != url) {
+                let (t, a) = hit.song_name();
+                found.push((score - rank as i64, url, format!("{label}: {a} - {t} ({})", hit.duration)));
+            }
+        }
+    };
     for query in &queries {
         if let Ok(hits) = search_ytmusic_songs(query) {
-            for (rank, hit) in hits.iter().enumerate() {
-                let Some(score) = score_song_match(hit, title, artist, dur) else {
-                    continue;
-                };
-                let score = score - rank as i64;
-                if best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
-                    best = Some((score, hit.source_url()));
-                }
-            }
-            if best.as_ref().map(|(s, _)| *s >= 170).unwrap_or(false) {
-                break;
-            }
+            push(&mut found, &hits, "YouTube Music");
+        }
+        if found.iter().any(|(s, _, _)| *s >= 170) {
+            break;
         }
     }
-
-    // Fallback to SoundCloud audio (still NO YouTube videos) for unreleased/underground tracks.
-    if best.as_ref().map(|(s, _)| *s <= 40).unwrap_or(true) {
+    // SoundCloud only for tracks the catalog lacks (unreleased, underground): major-label
+    // uploads there are often DRM-protected or 30-second previews.
+    if found.iter().all(|(s, _, _)| *s <= 40) {
         if let Ok(hits) = search_soundcloud(&queries[0], 8) {
-            for (rank, hit) in hits.iter().enumerate() {
-                let Some(score) = score_song_match(hit, title, artist, dur) else {
-                    continue;
-                };
-                let score = score - rank as i64;
-                if best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
-                    best = Some((score, hit.source_url()));
-                }
+            push(&mut found, &hits, "SoundCloud");
+        }
+    }
+    found.retain(|(s, _, _)| *s > 40);
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found
+}
+
+/// The best audio source for `(title, artist, dur)` (see `audio_candidates`).
+pub(crate) fn pick_best_audio_source(title: &str, artist: &str, dur: u64) -> Result<String, String> {
+    audio_candidates(title, artist, dur)
+        .into_iter()
+        .next()
+        .map(|(_, url, _)| url)
+        .ok_or_else(|| format!("no official audio source matches '{artist} - {title}'"))
+}
+
+pub(crate) fn try_audio<T>(source: &str, title: &str, artist: &str, dur: u64,
+    attempt: impl FnMut(&str) -> Result<T, String>) -> Result<T, String> {
+    if source.starts_with("ytsearch") || source.starts_with("audiosearch") {
+        let hits = audio_candidates(title, artist, dur);
+        if hits.is_empty() {
+            return Err(format!("No audio source matches '{artist} - {title}'"));
+        }
+        try_ranked(hits.iter().map(|(_, url, _)| url.as_str()), attempt)
+    } else {
+        try_ranked([source], attempt)
+    }
+}
+
+fn try_ranked<'a, T>(urls: impl IntoIterator<Item = &'a str>,
+    mut attempt: impl FnMut(&str) -> Result<T, String>) -> Result<T, String> {
+    let mut last = String::from("No playable recording");
+    for url in urls.into_iter().take(3) {
+        match attempt(url) {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                crate::devstats::event(format!("Audio source failed: {error}"));
+                last = error;
             }
         }
     }
+    Err(last)
+}
 
-    best.filter(|(s, _)| *s > 40)
-        .map(|(_, url)| url)
-        .ok_or_else(|| format!("no official audio source matches '{artist} - {title}'"))
+#[test]
+fn ranked_fallback_stops_at_success_or_three_attempts() {
+    let urls = ["blocked", "ok", "third", "fourth"];
+    let mut tried = Vec::new();
+    assert_eq!(try_ranked(urls, |url| {
+        tried.push(url.to_owned());
+        if url == "ok" { Ok(1) } else { Err(url.into()) }
+    }), Ok(1));
+    assert_eq!(tried, ["blocked", "ok"]);
+    assert_eq!(try_ranked(urls, |url| Err::<(), _>(url.into())), Err("third".into()));
 }
 
 fn format_quality_badge(raw: &str) -> String {
@@ -1594,13 +1586,6 @@ pub fn download_and_cache_track(
     // Shows in the progress panel from here until this function returns.
     let job = jobs::Guard::new(jobs::Kind::Download, job_title(title, artist, yt_url_or_search));
     job.update(None, "Finding source");
-    let source = if yt_url_or_search.starts_with("ytsearch")
-        || yt_url_or_search.starts_with("audiosearch")
-    {
-        pick_best_audio_source(title, artist, duration_sec)?
-    } else {
-        yt_url_or_search.to_string()
-    };
     let slug_src = if artist.is_empty() {
         title.to_string()
     } else {
@@ -1610,34 +1595,36 @@ pub fn download_and_cache_track(
     let slug = sanitize_slug(&slug_src);
     let template = dir.join(format!("{slug}-%(id)s.%(ext)s"));
 
-    let stdout_str = run_yt_dlp(
-        &[
-            "-q",
-            "--no-warnings",
-            "--newline",
-            "--progress",
-            "--no-playlist",
-            "--playlist-end", "1",
-            "-f",
-            BEST_AUDIO_FORMAT,
-            "-S",
-            BEST_AUDIO_SORT,
-            "--print",
-            "after_move:filepath",
-            "--print",
-            "thumbnail",
-            "--print",
-            "duration",
-            "--print",
-            "ID=%(id)s",
-            "--print",
-            "QUALITY=%(acodec)s\t%(abr)s\t%(asr)s",
-            "-o",
-            template.to_str().unwrap_or("track-%(id)s.%(ext)s"),
-            source.as_str(),
-        ],
-        &job,
-    )?;
+    let stdout_str = try_audio(yt_url_or_search, title, artist, duration_sec, |source| {
+        run_yt_dlp(
+            &[
+                "-q",
+                "--no-warnings",
+                "--newline",
+                "--progress",
+                "--no-playlist",
+                "--playlist-end", "1",
+                "-f",
+                BEST_AUDIO_FORMAT,
+                "-S",
+                BEST_AUDIO_SORT,
+                "--print",
+                "after_move:filepath",
+                "--print",
+                "thumbnail",
+                "--print",
+                "duration",
+                "--print",
+                "ID=%(id)s",
+                "--print",
+                "QUALITY=%(acodec)s\t%(abr)s\t%(asr)s",
+                "-o",
+                template.to_str().unwrap_or("track-%(id)s.%(ext)s"),
+                source,
+            ],
+            &job,
+        )
+    })?;
     job.update(None, "Finishing");
 
     let lines: Vec<&str> = stdout_str
@@ -1689,7 +1676,7 @@ pub fn download_and_cache_track(
         .and_then(|u| download_cover_image(dir, stem, u))
         .or_else(|| yt_thumb.and_then(|u| download_cover_image(dir, stem, u)));
 
-    let got_lrc = fetch_synced_lrc(dir, stem, title, artist, yt_dur);
+    let got_lrc = fetch_synced_lrc_with_album(dir, stem, title, artist, album, yt_dur);
 
     let (_, (evicted, freed)) = edit_library(dir, |lib| {
         if let Some(e) = lib.entries.get_mut(&fname) {
@@ -2046,6 +2033,7 @@ mod tests {
             url: format!("https://music.youtube.com/watch?v={id}"),
             plays,
             official_audio,
+            rank: 0,
         }
     }
 
@@ -2055,7 +2043,7 @@ mod tests {
         assert_eq!(continuation(&doc), Some("A+b/c="));
         let next = json!({"continuationEndpoint":{"continuationCommand":{"token":"next"}}});
         assert_eq!(continuation(&next), Some("next"));
-        let cursor = SongCursor { youtube: None, soundcloud: Some(12) };
+        let cursor = SongCursor { youtube: None, soundcloud: Some(12), deezer: None };
         assert!(SongFilter::All.can_fetch(&cursor));
         assert!(!SongFilter::YouTube.can_fetch(&cursor));
         assert!(SongFilter::SoundCloud.can_fetch(&cursor));

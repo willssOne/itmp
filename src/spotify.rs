@@ -936,7 +936,7 @@ pub fn fetch_collection_tracks(
                     for it in items {
                         let t_obj = it.get("track").or_else(|| it.get("item"));
                         if let Some(tr) =
-                            t_obj.and_then(|t| parse_track_obj(t, &col.name, col.cover_url.as_deref()))
+                            t_obj.and_then(|t| parse_track_obj(t, "", None))
                         {
                             tracks.push(tr);
                             if tracks.len() >= MAX_TRACKS {

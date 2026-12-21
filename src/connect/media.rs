@@ -204,7 +204,8 @@ fn ext_of(name: &str) -> String {
 }
 
 fn jpeg_from(path: &Path) -> Result<Vec<u8>, image::ImageError> {
-    let img = image::open(path)?.thumbnail(1200, 1200).to_rgb8();
+    // By content: a cover saved as .jpg can hold WebP.
+    let img = image::ImageReader::open(path)?.with_guessed_format()?.decode()?.thumbnail(1200, 1200).to_rgb8();
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Jpeg)?;
     Ok(out.into_inner())

@@ -267,9 +267,14 @@ fn word_ranges(line: &crate::lyrics::LrcLine) -> (String, Vec<std::ops::Range<us
 
 /// Width of the soft edge of the karaoke fill, in characters. A wide feather fades letters
 /// in instead of switching them on one by one, which also hides small timing errors.
-const FEATHER: f32 = 3.2;
+const FEATHER: f32 = 6.5;
 /// How far (in characters) the fill runs ahead of the exact timing.
-const LEAD: f32 = 0.6;
+const LEAD: f32 = 1.2;
+/// The soft light behind the letters being sung: opacity at its brightest, and its size and
+/// blur relative to the font size.
+const GLOW_ALPHA: f32 = 0.28;
+const GLOW_W: f32 = 2.2;
+const GLOW_BLUR: f32 = 0.75;
 /// Steps of colour that highlight runs are built from.
 const LEVELS: f32 = 64.;
 /// Adlibs keep ringing for `ADLIB_HOLD` seconds after they end, then fade out over `ADLIB_FADE`.
@@ -307,6 +312,46 @@ fn sung_chars(line: &crate::lyrics::LrcLine, spans: &[(usize, usize)], pos: f64)
     let end = line.words.last().map_or(0., |w| w.end);
     let done = ((pos - end) / 0.35).clamp(0., 1.) as f32;
     p + FEATHER * done
+}
+
+/// How strong the glow behind the voice is at `pos`: it swells in as the first word starts and
+/// fades once the last one ends, so it never pops.
+fn glow_strength(line: &crate::lyrics::LrcLine, pos: f64) -> f32 {
+    let (Some(first), Some(last)) = (line.words.first(), line.words.last()) else { return 0. };
+    let rise = ((pos - (first.start - 0.25)) / 0.25).clamp(0., 1.) as f32;
+    let fall = 1. - ((pos - last.end) / 0.45).clamp(0., 1.) as f32;
+    let x = rise.min(fall);
+    x * x * (3. - 2. * x)
+}
+
+/// A soft blurred light painted behind the letters around char position `at` of a laid-out line.
+fn paint_glow(layout: &gpui::TextLayout, s: &str, at: f32, font_px: f32, strength: f32, window: &mut gpui::Window) {
+    let bytes: Vec<usize> = s.char_indices().map(|(b, _)| b).chain([s.len()]).collect();
+    let n = bytes.len() - 1;
+    if n == 0 || strength <= 0.01 {
+        return;
+    }
+    let at = at.clamp(0., n as f32);
+    let ci = (at.floor() as usize).min(n);
+    let Some(a) = layout.position_for_index(bytes[ci]) else { return };
+    // Slide between this letter and the next while they sit on the same wrapped row.
+    let x = match layout.position_for_index(bytes[(ci + 1).min(n)]) {
+        Some(b) if b.y == a.y => a.x + (b.x - a.x) * (at - ci as f32),
+        _ => a.x,
+    };
+    let lh = f32::from(layout.line_height());
+    let (w, h) = (font_px * GLOW_W, lh * 0.6);
+    let bounds = gpui::Bounds::new(gpui::point(x - px(w / 2.), a.y + px((lh - h) / 2.)), gpui::size(px(w), px(h)));
+    window.paint_shadows(
+        bounds,
+        gpui::Corners::all(px(h / 2.)),
+        &[gpui::BoxShadow {
+            color: white(GLOW_ALPHA * strength),
+            offset: gpui::point(px(0.), px(0.)),
+            blur_radius: px(font_px * GLOW_BLUR),
+            spread_radius: px(0.),
+        }],
+    );
 }
 
 /// Rounds a 0..1 level to one of the steps highlight runs are built from, so letters that look
@@ -838,9 +883,21 @@ impl Player {
                 let (s, ranges) = word_ranges(line);
                 let s = self.clean(s);
                 let hl = feathered_fill(&s, line, &ranges, pos, sung, waiting, since);
+                // A soft light follows the voice behind the letters, so the fill reads as a glow
+                // passing over several letters rather than one letter switching on.
+                let glow_at = sung_chars(line, &char_spans(&s, &ranges), pos) + LEAD - 1.0;
+                let strength = glow_strength(line, pos) * e * reveal_alpha(since, glow_at.max(0.) as usize);
+                let text = StyledText::new(SharedString::from(s.clone())).with_highlights(hl);
+                let layout = text.layout().clone();
                 div()
+                    .relative()
                     .text_color(waiting)
-                    .child(StyledText::new(SharedString::from(s)).with_highlights(hl))
+                    .child(
+                        canvas(|_, _, _| {}, move |_, _, window, _| paint_glow(&layout, &s, glow_at, font_px, strength, window))
+                            .absolute()
+                            .size_full(),
+                    )
+                    .child(text)
                     .into_any_element()
             } else if adlib_ringing(line, pos) && word_ranges(line).0 == display_text(line) {
                 // Passed, but an adlib is still audible: it keeps filling and fades out. (Lines whose
@@ -1030,7 +1087,7 @@ impl Player {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(372.))
+            .w(px(self.panel_w()))
             .h_full()
             .bg(panel_bg)
             .border_l_1()

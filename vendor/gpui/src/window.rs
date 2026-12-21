@@ -867,6 +867,8 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// App-chosen magnification on top of the display's scale factor (1.0 = none).
+    zoom: f32,
     pub(crate) bounds_observers: SubscriberSet<(), AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SubscriberSet<(), AnyObserver>,
@@ -1265,6 +1267,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            zoom: 1.0,
             bounds_observers: SubscriberSet::new(),
             appearance,
             appearance_observers: SubscriberSet::new(),
@@ -1700,8 +1703,8 @@ impl Window {
     }
 
     fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
+        self.scale_factor = self.platform_window.scale_factor() * self.zoom;
+        self.viewport_size = unzoom_size(self.platform_window.content_size(), self.zoom);
         self.display_id = self.platform_window.display().map(|display| display.id());
 
         self.refresh();
@@ -1771,7 +1774,7 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window.show_window_menu(scale_point(position, self.zoom))
     }
 
     /// Tells the compositor to take control of window movement (Wayland and X11)
@@ -1841,6 +1844,26 @@ impl Window {
     /// be rendered as two pixels on screen.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// The app's magnification (1.0 = none). See [`Self::set_zoom`].
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Magnifies everything in the window, like a browser's zoom: layout happens in a viewport
+    /// `1 / zoom` the size of the window and is drawn `zoom` times larger. Mouse positions are
+    /// converted, so element code never sees the difference.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        let zoom = if zoom.is_finite() { zoom.clamp(0.25, 4.0) } else { 1.0 };
+        if (zoom - self.zoom).abs() < f32::EPSILON {
+            return;
+        }
+        self.mouse_position = scale_point(self.mouse_position, self.zoom / zoom);
+        self.zoom = zoom;
+        self.scale_factor = self.platform_window.scale_factor() * zoom;
+        self.viewport_size = unzoom_size(self.platform_window.content_size(), zoom);
+        self.refresh();
     }
 
     /// The size of an em for the base font of the application. Adjusting this value allows the
@@ -3641,6 +3664,7 @@ impl Window {
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
 
+        let event = if self.zoom != 1.0 { unzoom_input(event, self.zoom) } else { event };
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
@@ -5156,4 +5180,53 @@ pub fn outline(
         border_color: border_color.into(),
         border_style,
     }
+}
+
+/// Converts the platform's window coordinates into the zoomed layout's coordinates.
+fn unzoom_input(event: PlatformInput, zoom: f32) -> PlatformInput {
+    use crate::ScrollDelta;
+    let k = 1.0 / zoom;
+    match event {
+        PlatformInput::MouseMove(mut e) => {
+            e.position = scale_point(e.position, k);
+            PlatformInput::MouseMove(e)
+        }
+        PlatformInput::MouseDown(mut e) => {
+            e.position = scale_point(e.position, k);
+            PlatformInput::MouseDown(e)
+        }
+        PlatformInput::MouseUp(mut e) => {
+            e.position = scale_point(e.position, k);
+            PlatformInput::MouseUp(e)
+        }
+        PlatformInput::MouseExited(mut e) => {
+            e.position = scale_point(e.position, k);
+            PlatformInput::MouseExited(e)
+        }
+        PlatformInput::ScrollWheel(mut e) => {
+            e.position = scale_point(e.position, k);
+            if let ScrollDelta::Pixels(d) = &mut e.delta {
+                *d = scale_point(*d, k);
+            }
+            PlatformInput::ScrollWheel(e)
+        }
+        PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }) => {
+            PlatformInput::FileDrop(FileDropEvent::Entered { position: scale_point(position, k), paths })
+        }
+        PlatformInput::FileDrop(FileDropEvent::Pending { position }) => {
+            PlatformInput::FileDrop(FileDropEvent::Pending { position: scale_point(position, k) })
+        }
+        PlatformInput::FileDrop(FileDropEvent::Submit { position }) => {
+            PlatformInput::FileDrop(FileDropEvent::Submit { position: scale_point(position, k) })
+        }
+        other => other,
+    }
+}
+
+fn scale_point(p: Point<Pixels>, k: f32) -> Point<Pixels> {
+    point(px(f32::from(p.x) * k), px(f32::from(p.y) * k))
+}
+
+fn unzoom_size(s: Size<Pixels>, zoom: f32) -> Size<Pixels> {
+    size(px(f32::from(s.width) / zoom), px(f32::from(s.height) / zoom))
 }

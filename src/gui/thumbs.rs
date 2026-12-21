@@ -178,7 +178,7 @@ fn backdrop_name(cover: &str) -> String {
 }
 
 fn compute_tint(thumb: &Path) -> Option<gpui::Hsla> {
-    let img = image::open(thumb).ok()?.to_rgb8();
+    let img = crate::art::open_image(thumb)?.to_rgb8();
     let (mut r, mut g, mut b, mut w) = (0f32, 0f32, 0f32, 0f32);
     for p in img.pixels().step_by(3) {
         let [pr, pg, pb] = p.0.map(|v| v as f32 / 255.);
@@ -214,7 +214,7 @@ fn make_cinema(src: &Path, dst: &Path) -> Option<PathBuf> {
     if is_fresh(src, dst) {
         return Some(dst.to_path_buf());
     }
-    let mut art = image::open(src).ok()?.resize(640, 640, image::imageops::FilterType::Triangle)
+    let mut art = crate::art::open_image(src)?.resize(640, 640, image::imageops::FilterType::Triangle)
         .blur(1.15).to_rgba8();
     let (w, h) = art.dimensions();
     for (x, y, pixel) in art.enumerate_pixels_mut() {
@@ -237,7 +237,7 @@ fn make_backdrop(src: &Path, dst: &Path) -> Option<PathBuf> {
     if is_fresh(src, dst) {
         return Some(dst.to_path_buf());
     }
-    let img = image::open(src).ok()?.to_rgb8();
+    let img = crate::art::open_image(src)?.to_rgb8();
     let small = imageops::resize(&img, 48, 48, imageops::FilterType::Triangle);
     let small = imageops::blur(&small, 2.2);
     let big = imageops::resize(&small, 256, 256, imageops::FilterType::CatmullRom);
@@ -274,7 +274,7 @@ fn make_thumb(src: &Path, dst: &Path, px: u32) -> Option<PathBuf> {
             return Some(dst.to_path_buf());
         }
     }
-    let img = image::open(src).ok()?;
+    let img = crate::art::open_image(src)?;
     // Center-crop to a square, then shrink.
     let (w, h) = (img.width(), img.height());
     let side = w.min(h);
