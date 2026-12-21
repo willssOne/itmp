@@ -1275,7 +1275,10 @@ impl Player {
             let result = bg.spawn(async move { crate::artist::artist_releases(&query) }).await;
             let _ = this.update(cx, |p, cx| {
                 let releases = result.or_else(|| p.eng.meta_cache.get_artist(&artist, None).map(|p| p.albums.clone())).unwrap_or_default();
-                let covers = releases.iter().filter(|a| a.record_type != "single")
+                // Singles can run into the hundreds: only the row on the artist's page.
+                let mut singles = 0;
+                let covers = releases.iter()
+                    .filter(|a| a.record_type != "single" || { singles += 1; singles <= 12 })
                     .filter_map(|a| a.cover_url.as_ref().map(|u| (format!("url:{u}"), u.clone()))).collect();
                 p.eng.prime_thumbs(covers);
                 p.catalogs.insert(artist, Some(releases));
