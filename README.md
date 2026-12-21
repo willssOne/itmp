@@ -14,15 +14,14 @@ What sets it apart: Cinema lyric videos, an EQ and effects, crossfade, listening
 
 ### Windows 10/11
 
-1. Download `pear-music-windows-x86_64.exe` from the [latest release](https://github.com/willssOne/itmp/releases/latest).
-2. Install the helpers with one command: `winget install shinchiro.mpv yt-dlp.yt-dlp Gyan.FFmpeg`
-3. Double-click the exe.
+1. Download `pear-music-windows-x86_64.msi` from the [latest release](https://github.com/willssOne/itmp/releases/latest).
+2. Double-click it. Pear Music installs for every user and shows up in the Start menu. Installing a newer MSI replaces the old version.
+3. Start Pear Music. On first launch it downloads the helpers it needs (yt-dlp, ffmpeg, mpv) by itself.
 
 ### Linux
 
-1. Download `pear-music-linux-x86_64` from the [latest release](https://github.com/willssOne/itmp/releases/latest).
-2. Install `yt-dlp ffmpeg curl mpv` from your package manager.
-3. Run `chmod +x pear-music-linux-x86_64`, then start it. Needs glibc 2.35+ (Ubuntu 22.04 or newer).
+1. Run the installer: `curl -fsSL https://raw.githubusercontent.com/willssOne/itmp/main/scripts/install-linux.sh | sh`. It installs Pear Music to `/usr/local/bin` with a menu entry, installs `mpv` and `curl` from your package manager if they're missing (asks for your password), and removes older copies.
+2. Start Pear Music. On first launch it downloads yt-dlp and ffmpeg if you don't have them. Needs glibc 2.35+ (Ubuntu 22.04 or newer).
 
 ### iPhone
 
@@ -92,7 +91,7 @@ Windows and Linux check for updates automatically.
 <summary>Requirements</summary>
 
 - Rust toolchain (`cargo`) to build, or grab a prebuilt Linux or Windows binary from [Releases](https://github.com/willssOne/itmp/releases)
-- Runtime tools:
+- Runtime tools (Pear Music downloads yt-dlp and ffmpeg, plus mpv on Windows, into `itmp-tools` next to its library on first launch if they are missing; `pear-music setup-tools` does it from the terminal):
   - [`mpv`](https://mpv.io/) 0.40+ (playback on macOS and Windows; on Linux for streaming, previews, unlinked speed / pitch and formats the built-in engine can't play)
   - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (song search & download)
   - [`ffmpeg`](https://ffmpeg.org/) (lyric envelope extraction & visualizer)
@@ -105,20 +104,17 @@ Windows and Linux check for updates automatically.
 
 ### Linux (prebuilt)
 
-Download `pear-music-linux-x86_64` from the [latest release](https://github.com/willssOne/itmp/releases/latest), then:
+System-wide, removing older copies (uses sudo; with no argument it downloads the latest release):
 
 ```bash
-install -Dm755 pear-music-linux-x86_64 ~/.local/bin/pear-music
+sh scripts/install-linux.sh [pear-music-linux-x86_64]
 ```
+
+Or just for you: `install -Dm755 pear-music-linux-x86_64 ~/.local/bin/pear-music`.
 
 ### Windows
 
-Download `pear-music-windows-x86_64.exe` from the [latest release](https://github.com/willssOne/itmp/releases/latest) and double-click it, or build from source (below). Install the runtime tools with Chocolatey or WinGet:
-
-```powershell
-choco install mpv yt-dlp ffmpeg -y
-# or: winget install shinchiro.mpv yt-dlp.yt-dlp Gyan.FFmpeg
-```
+Install `pear-music-windows-x86_64.msi` from the [latest release](https://github.com/willssOne/itmp/releases/latest) (Program Files, Start menu, PATH), or run the standalone `pear-music-windows-x86_64.exe`. Either way the runtime tools are downloaded on first launch. An MSI install updates itself by downloading the next MSI and running it when you close the app.
 
 ### From source (Linux / macOS / Windows)
 
@@ -192,6 +188,7 @@ pear-music prune                           # Prune cache to <= ITMP_CACHE_MB
 Maintenance and optional extras:
 
 ```bash
+pear-music setup-tools      # download any missing yt-dlp / ffmpeg (and mpv on Windows) now
 pear-music setup-sync       # install word-level lyric sync (venv in ~/.local/share/itmp-align)
 pear-music sync             # sync every downloaded song now
 pear-music setup-surround   # install the AI 5.1 surround upmixer
