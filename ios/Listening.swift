@@ -139,7 +139,15 @@ struct Listening: View {
             }
         }.labelStyle(.iconOnly).glassButtons().controlSize(.large).frame(height: 44)
         .overlay {
-            Text(["NOW PLAYING", "LYRICS", "PLAYING NEXT", "CINEMA"][mode]).font(.caption.bold()).tracking(1.6)
+            if let style = player.djActive {
+                Label(style.rawValue, systemImage: "waveform")
+                    .labelStyle(.titleAndIcon).font(.caption.bold())
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .accessibilityLabel("Mixing · " + style.rawValue)
+            } else {
+                Text(["NOW PLAYING", "LYRICS", "PLAYING NEXT", "CINEMA"][mode]).font(.caption.bold()).tracking(1.6)
+            }
         }.buttonBorderShape(.circle)
     }
 
@@ -202,6 +210,9 @@ struct Listening: View {
                 Menu("Queue", systemImage: "ellipsis.circle") {
                     Button("Recently played", systemImage: "clock") { history = true }
                     Button("Save playlist", systemImage: "plus") { saving = true }
+                    Picker("DJ transitions", selection: $player.djStyle) {
+                        ForEach(DJStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
                     Button("Crossfade settings", systemImage: "slider.horizontal.3") { tuning = true }
                     Button("Clear upcoming songs", role: .destructive) { clearing = true }
                 }
@@ -210,6 +221,8 @@ struct Listening: View {
                            systemImage: "waveform") { pair = MixPair(from: from, to: to) }
                 }
                 Spacer()
+                Button("Mix now", systemImage: "forward.end.fill") { player.mixNow() }
+                    .labelStyle(.iconOnly).disabled(!player.canMix)
                 EditButton()
             }
             List {

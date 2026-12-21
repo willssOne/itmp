@@ -69,3 +69,17 @@ precondition(mixHistory.mixes?.isEmpty == true)
 for curve in SongMix.Curve.allCases {
     precondition(curve.gain(0) == 0 && abs(curve.gain(1) - 1) < 0.001)
 }
+
+func pulseWindow(_ interval: Int) -> DJWindow {
+    DJWindow((0..<1200).map { $0 % interval == 10 ? 0.6 : 0 }, tail: false)
+}
+let pulse = pulseWindow(50)
+precondition(pulse.beat == 0.5 && pulse.phase == 0.1)
+let matched = DJPlan(.auto, from: pulse, to: pulse, seconds: 5.9)
+precondition(matched.style == .bass && matched.mix.length == 6)
+precondition(DJPlan(.auto, from: pulse, to: pulseWindow(70), seconds: 6).style == .echo)
+let quietDJ = DJWindow(Array(repeating: 0.01, count: 500), tail: true)
+let loudDJ = DJWindow(Array(repeating: 0.3, count: 500), tail: false)
+precondition(DJPlan(.auto, from: quietDJ, to: loudDJ, seconds: 6).style == .rise)
+precondition(DJPlan(.auto, from: loudDJ, to: loudDJ, seconds: 6).style == .cut)
+precondition(DJPlan(.auto, from: quietDJ, to: quietDJ, seconds: 6).style == .sweep)

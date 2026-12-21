@@ -40,11 +40,14 @@ final class Ramp {
         let ticks = max(1, Int((seconds / 0.02).rounded()))
         let pause = UInt64(max(0, seconds) / Double(ticks) * 1_000_000_000)
         task = Task { @MainActor in
-            for tick in 1...ticks {
+            let startTime = ProcessInfo.processInfo.systemUptime
+            while true {
                 try? await Task.sleep(nanoseconds: pause)
                 if Task.isCancelled { return }
-                let t = Float(tick) / Float(ticks)
+                let elapsed = ProcessInfo.processInfo.systemUptime - startTime
+                let t = Float(min(1, elapsed / max(0.001, seconds)))
                 apply(zip(start, target).map { pair in pair.0 + (pair.1 - pair.0) * t })
+                if t >= 1 { break }
             }
             self.task = nil
             done?()
@@ -483,6 +486,16 @@ struct CrossfadeRow: View {
             Slider(value: $player.crossfade, in: 0...12, step: 0.5)
                 .accessibilityLabel(Text("Crossfade"))
                 .accessibilityValue(Text(value))
+            Picker("DJ transitions", selection: $player.djStyle) {
+                ForEach(DJStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            if player.djStyle != .off {
+                Text("Automatic listens for tempo and energy changes. DJ mode uses a six-second mix when crossfade is off. Saved mixes take priority.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let style = player.djReady { Label("Up next · " + style.rawValue, systemImage: "waveform") }
+            }
+            Button("Mix now", systemImage: "forward.end.fill") { player.mixNow() }
+                .disabled(!player.canMix)
             Text("Overlaps the end of each song with the start of the next.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
