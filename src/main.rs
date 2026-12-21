@@ -34,6 +34,7 @@ mod spotify;
 mod stats;
 mod surround;
 mod search;
+mod songart;
 mod sync;
 mod tempo;
 mod transitions;
@@ -274,7 +275,8 @@ enum InputMode {
 
 enum WorkerMsg {
     StreamReady(u64, String, bool, bool, Result<stream::Stream, String>),
-    StreamCover(String, String),
+    /// Artwork found for songs saved without any.
+    Artwork(Vec<songart::Found>),
     PreviewSource(u64, Result<String, String>),
     Progress(String),
     SearchDone(u64, String, Result<search::SearchPage, String>),
@@ -330,6 +332,8 @@ struct Job {
     artist: String,
     album: String,
     cover: Option<String>,
+    /// Picture shown with the search result: only used when there's no better art.
+    thumb: Option<String>,
     duration_sec: u64,
     playlist: Option<String>,
     liked: bool,
@@ -393,6 +397,7 @@ impl Job {
             // Use catalog square cover art when available; otherwise let the download supply full-res art.
             cover: (!item.thumbnail.is_empty() && item.official_audio)
                 .then(|| item.thumbnail.clone()),
+            thumb: Some(item.thumbnail.clone()).filter(|t| !t.is_empty()),
             duration_sec: item.seconds(),
             ..Job::default()
         }
@@ -2493,7 +2498,11 @@ impl App {
 
     // Playlist edits store references only. Audio is resolved on playback.
     fn save_playlist_tracks(&mut self, name: &str, jobs: Vec<Job>, files: Vec<String>) {
+        let mut art: Vec<_> = jobs.iter().map(|job| songart::Want::new(stream::entry_for(job).filename, job)).collect();
         self.edit(|lib| insert_playlist_tracks(lib, name, jobs, files));
+        // Songs that were saved before have theirs.
+        art.retain(|w| self.lib.entries.get(&w.file).is_some_and(|e| e.cover.is_none()));
+        songart::fetch(&self.dir, art, self.tx.clone());
         self.rebuild_track_list();
         self.set_notice(format!("Added to playlist '{name}'"));
     }
@@ -3857,13 +3866,18 @@ impl App {
                         Err(e) => self.set_notice(format!("Streaming failed: {e}")),
                     }
                 }
-                WorkerMsg::StreamCover(file, cover) => {
-                    if !self.lib.entries.contains_key(&file) { continue; }
+                WorkerMsg::Artwork(found) => {
+                    let current = self.player.current_file.clone()
+                        .filter(|c| found.iter().any(|f| &f.file == c));
                     self.edit(|lib| {
-                        if let Some(e) = lib.entries.get_mut(&file) { e.cover = Some(cover); }
+                        for f in found {
+                            let Some(e) = lib.entries.get_mut(&f.file) else { continue };
+                            e.cover = Some(f.cover);
+                            if let Some(album) = f.album.filter(|_| e.album.is_empty()) { e.album = album; }
+                        }
                     });
-                    if self.player.current_file.as_ref() == Some(&file) {
-                        self.refresh_cover_accent(Some(&file));
+                    if current.is_some() {
+                        self.refresh_cover_accent(current.as_deref());
                     }
                 }
                 WorkerMsg::PreviewSource(token, source) => self.start_sample(token, source.map(Into::into)),
@@ -4613,7 +4627,7 @@ impl App {
     fn save_spotify_playlist(&mut self) {
         let Some(col) = self.spotify_open_col.as_ref() else { return };
         let name = col.name.clone();
-        let jobs = collection_jobs(&self.spotify_tracks, col.cover_url.as_deref(), None, false);
+        let jobs = collection_jobs(&self.spotify_tracks, None, None, false);
         self.save_playlist_tracks(&name, jobs, Vec::new());
     }
 
@@ -4698,7 +4712,7 @@ impl App {
             return;
         };
         let col = self.spotify_open_col.clone();
-        let mut job = Job::from_spec(&tr, col.as_ref().and_then(|c| c.cover_url.as_deref()));
+        let mut job = Job::from_spec(&tr, None);
         job.play = auto_play;
         if let Some(c) = col {
             match c.kind {
@@ -4800,7 +4814,7 @@ impl App {
         };
         let liked = matches!(col.kind, SpotifyCollectionKind::LikedSongs);
         let playlist = (!liked).then(|| col.name.clone());
-        self.queue_collection(self.spotify_tracks.clone(), col.cover_url, playlist, liked, col.name);
+        self.queue_collection(self.spotify_tracks.clone(), None, playlist, liked, col.name);
     }
 
     fn start_artist_import_all(&mut self) {
@@ -4808,7 +4822,7 @@ impl App {
             return;
         };
         let label = format!("{} Top Tracks", prof.name);
-        self.queue_collection(prof.top_tracks, prof.image_url, Some(label.clone()), false, label);
+        self.queue_collection(prof.top_tracks, None, Some(label.clone()), false, label);
     }
 
     fn queue_collection(
@@ -5176,7 +5190,7 @@ impl App {
                 let msg = match fetched {
                     Ok(b) => {
                         let playlist = (b.kind != "track").then_some(b.collection_name.as_str());
-                        let jobs = collection_jobs(&b.tracks, b.cover_url.as_deref(), playlist, false);
+                        let jobs = collection_jobs(&b.tracks, None, playlist, false);
                         WorkerMsg::Jobs(b.collection_name.clone(), jobs)
                     }
                     Err(e) => WorkerMsg::ImportDone(Err(e)),

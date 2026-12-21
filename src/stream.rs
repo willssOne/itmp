@@ -1057,11 +1057,32 @@ fn promote(lib: &mut cache::Library, old: &str, file: &str) {
 
 impl crate::App {
     pub(super) fn stream_downloaded(&mut self, job: &crate::Job, file: &str) {
+        // The album isn't always the one it was saved with: it can be filled in later.
         let old = format!("{}.stream", stem(job));
-        if !self.lib.entries.contains_key(&old) {
-            return;
-        }
-        self.edit(|lib| promote(lib, &old, file));
+        let old = if self.lib.entries.contains_key(&old) {
+            old
+        } else {
+            let same = self.lib.entries.values().find(|e| {
+                e.stream.as_ref() == Some(&job.source)
+                    && e.title == job.title
+                    && e.artist == job.artist
+                    && e.duration_sec == job.duration_sec
+            });
+            let Some(e) = same else { return };
+            e.filename.clone()
+        };
+        // The album art found for the stream beats the frame of the video it was downloaded from.
+        let art = self.lib.entries.get(&old).and_then(|e| e.cover.clone());
+        let art = art.and_then(|art| {
+            let name = Path::new(file).with_extension("jpg").to_string_lossy().into_owned();
+            fs::rename(self.dir.join(art), self.dir.join(&name)).is_ok().then_some(name)
+        });
+        self.edit(|lib| {
+            promote(lib, &old, file);
+            if let (Some(e), Some(art)) = (lib.entries.get_mut(file), art) {
+                e.cover = Some(art);
+            }
+        });
         for track in self
             .queue
             .iter_mut()
@@ -1077,8 +1098,8 @@ impl crate::App {
     }
 
     pub(super) fn request_stream(&mut self, job: crate::Job) {
-        let stem = stem(&job);
-        let file = format!("{stem}.stream");
+        let file = format!("{}.stream", stem(&job));
+        let art = crate::songart::Want::new(file.clone(), &job);
         self.edit(|lib| {
             let entry = lib
                 .entries
@@ -1104,18 +1125,8 @@ impl crate::App {
                 cache::add_track_to_playlist(lib, &name, &file);
             }
         });
-        if let Some(url) = job.cover.filter(|_| {
-            self.lib
-                .entries
-                .get(&file)
-                .is_some_and(|e| e.cover.is_none())
-        }) {
-            let (tx, dir, name) = (self.tx.clone(), self.dir.clone(), file.clone());
-            thread::spawn(move || {
-                if let Some(cover) = crate::downloader::download_cover_image(&dir, &stem, &url) {
-                    let _ = tx.send(crate::WorkerMsg::StreamCover(name, cover));
-                }
-            });
+        if self.lib.entries.get(&file).is_some_and(|e| e.cover.is_none()) {
+            crate::songart::fetch(&self.dir, vec![art], self.tx.clone());
         }
         self.rebuild_track_list();
         if let Some(next) = job.enqueue {

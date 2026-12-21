@@ -1038,7 +1038,8 @@ pub fn fetch_spotify_metadata(input: &str) -> Result<SpotifyImportBundle, String
                     String::new()
                 },
                 duration_sec: dur_ms / 1000,
-                cover_url: cover_url.clone(),
+                // A playlist's picture isn't the song's.
+                cover_url: cover_url.clone().filter(|_| kind == "album"),
             });
         }
     }
@@ -1055,7 +1056,7 @@ pub fn fetch_spotify_metadata(input: &str) -> Result<SpotifyImportBundle, String
     })
 }
 
-pub(crate) fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
+fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
     let fname = format!("{stem}.jpg");
     let dest = dir.join(&fname);
     if dest.is_file() {

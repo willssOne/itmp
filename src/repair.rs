@@ -108,7 +108,7 @@ pub fn repair_library(dir: &Path) -> usize {
     names_fixed + covers_fixed
 }
 
-fn width_of(path: &Path) -> u32 {
+pub(crate) fn width_of(path: &Path) -> u32 {
     image::ImageReader::open(path)
         .ok()
         .and_then(|r| r.with_guessed_format().ok())
