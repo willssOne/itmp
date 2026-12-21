@@ -729,7 +729,9 @@ impl Player {
             .child(div().px(px(10.)).truncate().text_size(px(13.)).child(SharedString::from(job.title.clone())))
             .child(div().px(px(10.)).truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(job.artist.clone())))
             .child(Self::menu_sep());
+        let preview_label = if self.eng.previewing(job) { "Stop preview" } else { "Preview first 10 seconds" };
         for (id, glyph, label) in [
+            ("preview", "headphones", preview_label),
             ("play", "play", "Play"), ("next", "play-next", "Play Next"),
             ("queue", "queue", "Add to Queue"), ("save", "download", "Download to Songs"),
             ("playlist", "playlist", "Add to Playlist…"), ("love", "heart", "Love"),
@@ -742,6 +744,7 @@ impl Player {
                 this.popover = None;
                 let mut job = job.clone();
                 match id {
+                    "preview" => this.eng.toggle_preview(job),
                     "artist" => this.goto_artist(&job.artist, cx),
                     "album" => this.goto_album(&job.artist, &job.album, cx),
                     "copy" => cx.write_to_clipboard(gpui::ClipboardItem::new_string(job.label())),
@@ -780,6 +783,14 @@ impl Player {
                 }))
             }};
         }
+        let preview = crate::Job {
+            source: format!("local:{file}"),
+            source_id: e.source_id.clone(),
+            title: e.title.clone(),
+            artist: e.artist.clone(),
+            ..Default::default()
+        };
+        let preview_label = if self.eng.previewing(&preview) { "Stop preview" } else { "Preview first 10 seconds" };
         let mut m = Self::menu_shell()
             .child(
                 div()
@@ -790,6 +801,9 @@ impl Player {
                     .child(div().truncate().text_size(px(11.5)).text_color(text2()).child(SharedString::from(e.artist.clone()))),
             )
             .child(Self::menu_sep())
+            .child(item!("m-preview", "headphones", preview_label, false, |this, _f, cx| {
+                this.eng.toggle_preview(preview.clone());
+            }))
             .child(item!("m-play", "play", "Play", false, |this, f, cx| {
                 this.eng.play_filename(&f, true);
             }))

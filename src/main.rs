@@ -13,6 +13,7 @@ mod eq;
 mod connect;
 mod genius;
 mod proc;
+mod preview;
 mod jobs;
 mod gui;
 mod lyrics;
@@ -267,6 +268,7 @@ enum InputMode {
 }
 
 enum WorkerMsg {
+    PreviewSource(u64, Result<String, String>),
     Progress(String),
     SearchDone(u64, String, Result<downloader::SongPage, String>),
     MoreSongs(u64, Result<downloader::SongPage, String>),
@@ -588,6 +590,7 @@ struct App {
 
     jobs: VecDeque<Job>,
     active_job: Option<Job>,
+    preview: Option<preview::Preview>,
     import_groups: Vec<ImportGroup>,
     next_job_id: u64,
     /// The download that should start playing when it lands (the latest click wins).
@@ -816,6 +819,7 @@ impl App {
             cover_accent_file: None,
             jobs: VecDeque::new(),
             active_job: None,
+            preview: None,
             import_groups: Vec::new(),
             next_job_id: 0,
             play_when_ready: None,
@@ -988,6 +992,7 @@ impl App {
 
     /// Plays a song if we have it, otherwise queues its download.
     fn request_track(&mut self, mut job: Job) {
+        if job.play || self.previewing(&job) { self.stop_preview(true); }
         job.keep |= !job.play;
         if let Some(file) = self.find_saved(&job) {
             if job.playlist.is_some() || job.liked || job.keep {
@@ -1999,6 +2004,7 @@ impl App {
     }
 
     fn play_filename_internal(&mut self, fname: &str, record_history: bool, rebuild_up: bool) {
+        self.stop_preview(false);
         let fade = self.xf.pending.take();
         // A previewed transition has played its pass once its incoming song starts.
         if self.preview_override.as_ref().is_some_and(|p| p.to == fname) {
@@ -2107,6 +2113,7 @@ impl App {
     }
 
     fn toggle_play_or_start(&mut self) {
+        if self.preview.is_some() { self.stop_preview(true); return; }
         if self.pb.active {
             self.player.toggle_pause();
         } else if let Some(cur) = self.player.current_file.clone() {
@@ -3481,6 +3488,7 @@ impl App {
 
     /// `ended` is true when the song finished by itself.
     fn play_next(&mut self, ended: bool) {
+        self.stop_preview(true);
         if let Some(q) = self.queue.pop_front() {
             self.play_filename_internal(&q, true, false);
             if matches!(self.view, View::Queue) {
@@ -3512,6 +3520,7 @@ impl App {
     }
 
     fn play_prev(&mut self) {
+        self.stop_preview(true);
         if self.pb.pos > 4.0 {
             self.player.seek_rel(-self.pb.pos);
             self.smooth_pos = 0.0;
@@ -3639,6 +3648,7 @@ impl App {
                 self.player.set_volume(v);
             }
             qol::SleepAction::PauseAndRestore(restore) => {
+                self.stop_preview(false);
                 self.player.set_pause(true);
                 if let Some(v) = restore {
                     self.player.set_volume(v);
@@ -3711,10 +3721,11 @@ impl App {
 
     /// Applies finished background work; true if anything arrived.
     fn poll_worker(&mut self) -> bool {
-        let mut any = false;
+        let mut any = self.poll_preview();
         while let Ok(msg) = self.rx.try_recv() {
             any = true;
             match msg {
+                WorkerMsg::PreviewSource(token, source) => self.start_sample(token, source.map(Into::into)),
                 WorkerMsg::Progress(p) => self.set_notice(p),
                 WorkerMsg::Remote(cmd) => self.remote_control(cmd),
                 WorkerMsg::ThumbReady(key, path) => {

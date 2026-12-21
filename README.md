@@ -34,6 +34,8 @@ Windows and Linux check for updates automatically.
 
 ## What you can do
 
+- **Preview a song on desktop** — Right-click a song and choose **Preview first 10 seconds**. Use the download icon in the player to save the full song, or press × to stop. Previews stream through mpv without adding a file to your library. Playing another song ends the preview.
+
 - **Search & download**: find and download songs from YouTube Music and SoundCloud, open Spotify artist pages, and import Spotify playlists, CSV/JSON exports or local folders.
 - **Synced lyrics**: big, bold lines that fill in as the song plays, and a click on any line jumps there. Lyrics a little early or late? Nudge them with `[` and `]`. Wrong match? Search for lyrics and pick the right one.
 - **Cinema**: a lyric video for whatever's playing, with the cover art as moving footage and words that pop in on time.
