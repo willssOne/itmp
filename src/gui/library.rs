@@ -207,7 +207,18 @@ impl Player {
             );
 
         let n_pl = self.eng.lib.playlists.len();
-        list = list.child(
+        // Right-clicking anywhere in the section (header, gaps, the space below) offers to make one.
+        let mut section = div()
+            .id("pl-section")
+            .flex()
+            .flex_col()
+            .flex_grow()
+            .min_h(px(64.))
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_popover(PopKind::Playlists, ev.position, cx);
+            }));
+        section = section.child(
             div()
                 .flex()
                 .items_center()
@@ -224,12 +235,12 @@ impl Player {
             let active = eng_view(View::Playlist(i));
             let key = PL_KEYS.get(i).copied().unwrap_or("pl-x");
             let first = pl.tracks.iter().find(|f| self.eng.lib.entries.get(*f).is_some_and(|e| e.cover.is_some()));
-            let cover = first.and_then(|f| self.thumbs.get(&self.eng, f));
+            let cover = self.playlist_poster(i).or_else(|| first.and_then(|f| self.thumbs.get(&self.eng, f)));
             // Older album imports were stored as playlists named after the release.
             let album = pl.tracks.iter().filter_map(|f| self.eng.lib.entries.get(f))
                 .find(|e| !e.album.is_empty() && e.album == pl.name)
                 .map(|e| (super::browse::first_artist(&e.artist), e.album.clone()));
-            list = list.child(
+            section = section.child(
                 self.side_item_with_cover(("nav-pl", i), key, if album.is_some() { "album" } else { "playlist" }, pl.name.clone(), active, cover)
                     .when(album.is_some(), |d| self.linked(d, format!("sidebar-{i}").into(), cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -246,13 +257,13 @@ impl Player {
             );
         }
         if n_pl == 0 {
-            list = list.child(
+            section = section.child(
                 self.side_item("pl-new-row", "pl-new", "plus", "New Playlist".into(), false)
                     .text_color(text2())
                     .on_click(cx.listener(|this, _, _, cx| this.new_playlist(None, cx))),
             );
         }
-        list = list.child(div().h(px(12.)));
+        list = list.child(section.child(div().h(px(12.))));
 
         let footer = div()
             .flex()
@@ -333,7 +344,7 @@ impl Player {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(232.))
+            .w(px(self.sidebar_w()))
             .h_full()
             .bg(sidebar())
             .border_r_1()
@@ -347,6 +358,8 @@ impl Player {
     // ----- main area --------------------------------------------------------
 
     pub(super) fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A playlist page showing a moving cover records it again while laying out.
+        *self.cover_slot.borrow_mut() = None;
         let body: AnyElement = if self.page != super::browse::Page::Engine {
             self.render_page(cx)
         } else {
@@ -414,8 +427,8 @@ impl Player {
     }
 
     fn render_songs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let available = f32::from(window.viewport_size().width) - 232.
-            - if self.panel() == super::Panel::None || self.eng.view == View::Queue { 0. } else { 372. };
+        let available = f32::from(window.viewport_size().width) - self.sidebar_w()
+            - if self.panel_shown() { self.panel_w() } else { 0. };
         let compact = available < 590.;
         let narrow = available < 460.;
         let n = self.eng.track_list.len();
@@ -462,6 +475,18 @@ impl Player {
             })
             .child(icon("filter").size(px(12.)).text_color(text2()))
             .child(div().flex_1().min_w_0().text_size(px(12.5)).child(self.filter_q.clone()));
+        // Playlists show their cover beside the title (a custom one, else the first song's art).
+        let pl_cover = match self.eng.view {
+            View::Playlist(i) if !compact && self.page == super::browse::Page::Engine => {
+                let auto = self.eng.lib.playlists.get(i).and_then(|p| {
+                    let first = p.tracks.iter().find(|f| self.eng.lib.entries.get(*f).is_some_and(|e| e.cover.is_some()))?.clone();
+                    self.thumbs.get_large(&self.eng, &first)
+                });
+                Some(self.playlist_cover_tile(i, HEADER_H - 46., auto, cx))
+            }
+            _ => None,
+        };
+        let has_cover = pl_cover.is_some();
         let header = div()
             .absolute()
             .left_0()
@@ -470,9 +495,11 @@ impl Player {
             .h(px(HEADER_H))
             .px(px(32.))
             .pt(px(if compact { 10. } else { 34. }))
+            .when(has_cover, |d| d.pl(px(32. + HEADER_H - 46. + 22.)))
             .flex()
             .flex_col()
             .gap(px(4.))
+            .when_some(pl_cover, |d, c| d.child(div().absolute().left(px(32.)).top(px(36.)).child(c)))
             .child(div().when(compact, |d| d.pl(px(56.))).truncate().font_family(font_display()).text_size(px(30.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(self.list_title())))
             .child(div().text_size(px(13.)).text_color(text2()).child(subtitle))
             .child(

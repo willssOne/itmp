@@ -15,6 +15,7 @@ mod connect;
 mod genius;
 mod proc;
 mod preview;
+mod plcover;
 mod stream;
 mod jobs;
 mod gui;
@@ -660,6 +661,8 @@ struct App {
     spotify_cols: Vec<SpotifyCollection>,
     spotify_col_state: ListState,
     spotify_open_col: Option<SpotifyCollection>,
+    /// A Spotify collection picked in the New Playlist sheet: imported as soon as its tracks load.
+    spotify_import_pending: Option<String>,
     spotify_tracks: Vec<SpotifyTrackSpec>,
     spotify_track_state: ListState,
 
@@ -890,6 +893,7 @@ impl App {
             spotify_cols: initial_sp_cols,
             spotify_col_state: initial_sp_state,
             spotify_open_col: None,
+            spotify_import_pending: None,
             spotify_tracks: Vec::new(),
             spotify_track_state: ListState::default(),
             artist_profile: None,
@@ -2011,7 +2015,7 @@ impl App {
         }
         let n = tracks.len();
         let name = name.to_string();
-        self.edit(|lib| lib.playlists.push(Playlist { name, tracks }));
+        self.edit(|lib| lib.playlists.push(Playlist { name, tracks, cover: None }));
         n
     }
 
@@ -2441,7 +2445,7 @@ impl App {
         if name.is_empty() {
             return false;
         }
-        self.edit(|lib| lib.playlists.push(Playlist { name: name.clone(), tracks: Vec::new() }));
+        self.edit(|lib| lib.playlists.push(Playlist { name: name.clone(), tracks: Vec::new(), cover: None }));
         self.set_notice(format!("Created playlist '{name}'"));
         true
     }
@@ -4116,9 +4120,13 @@ impl App {
                     self.spotify_tracks = tracks;
                     self.spotify_track_state.select(if n > 0 { Some(0) } else { None });
                     self.status = format!("Spotify: {name} ({n} tracks)");
+                    if self.spotify_import_pending.take().is_some_and(|p| p == name) {
+                        self.start_spotify_import_all();
+                    }
                 }
                 WorkerMsg::SpotifyTracksDone(Err(e)) => {
                     self.busy = false;
+                    self.spotify_import_pending = None;
                     self.status = format!("Spotify tracks error: {e}");
                 }
                 WorkerMsg::SpotifyPublicUrlAdded(Ok((link, tracks))) => {
@@ -4556,6 +4564,29 @@ impl App {
             let res = fetch_collection_tracks(&mut sess, &col).map(|tracks| (col, tracks));
             let _ = tx.send(WorkerMsg::SpotifyTracksDone(res));
         });
+    }
+
+    /// Imports Spotify collection `idx` as a playlist (New Playlist → From Spotify), loading
+    /// its tracks first when they aren't cached.
+    fn start_spotify_import_collection(&mut self, idx: usize) {
+        let Some(col) = self.spotify_cols.get(idx).cloned() else { return };
+        if self.busy {
+            self.set_notice("Busy — try again in a moment");
+            return;
+        }
+        if !matches!(col.kind, SpotifyCollectionKind::PublicUrl { .. }) && !self.spotify.is_logged_in() {
+            self.set_notice("Log in to Spotify in Settings to import this");
+            return;
+        }
+        self.spotify_import_pending = Some(col.name.clone());
+        self.start_spotify_open_collection(idx);
+        if !self.busy {
+            // The tracks were cached: nothing to wait for.
+            self.spotify_import_pending = None;
+            self.start_spotify_import_all();
+        } else {
+            self.set_notice(format!("Loading '{}' from Spotify…", col.name));
+        }
     }
 
     fn start_spotify_add_public_url(&mut self, raw: String) {

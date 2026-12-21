@@ -1087,7 +1087,7 @@ impl Player {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(372.))
+            .w(px(self.panel_w()))
             .h_full()
             .bg(panel_bg)
             .border_l_1()

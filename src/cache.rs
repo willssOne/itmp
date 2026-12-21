@@ -45,6 +45,9 @@ pub struct TrackEntry {
 pub struct Playlist {
     pub name: String,
     pub tracks: Vec<String>,
+    /// A picture, GIF or video loop chosen for it (see `plcover.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<crate::plcover::PlaylistCover>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +139,11 @@ pub struct UiPrefs {
     /// Replace slides, glides and pops with simple fades / instant changes.
     #[serde(default)]
     pub reduced_motion: bool,
+    /// Widths the sidebar and the right panel (lyrics / queue) were dragged to. 0 = default.
+    #[serde(default)]
+    pub sidebar_w: f32,
+    #[serde(default)]
+    pub panel_w: f32,
     /// Moves every song's lyrics earlier (-) or later (+), on top of per-song nudges.
     #[serde(default)]
     pub lyrics_offset_ms: i32,
@@ -515,6 +523,7 @@ pub fn add_track_to_playlist(lib: &mut Library, playlist_name: &str, filename: &
         lib.playlists.push(Playlist {
             name: playlist_name.to_string(),
             tracks: vec![filename.to_string()],
+            cover: None,
         });
     }
 }

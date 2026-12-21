@@ -8,6 +8,7 @@
 mod activity;
 mod bar;
 mod browse;
+mod cover;
 mod edit;
 mod listens;
 mod cinema;
@@ -21,6 +22,7 @@ mod overlays;
 mod pages;
 mod panes;
 mod queue;
+mod resize;
 mod settings;
 mod stats;
 mod studio;
@@ -251,6 +253,15 @@ pub struct Player {
     mix_cache: transitions::MixCache,
     /// Song to add to the playlist being created from a song's menu.
     popover_pending_file: Option<String>,
+    /// The New Playlist sheet is on its "From Spotify" tab.
+    new_pl_spotify: bool,
+    /// A pane divider being dragged (see `resize.rs`).
+    pane_drag: Option<resize::PaneDrag>,
+    /// The playlist cover editor, while open (see `cover.rs`).
+    cover_ed: Option<cover::CoverEditor>,
+    /// Where the playlist page wants its moving cover painted, and the next wake for its frames.
+    cover_slot: cover::CoverSlot,
+    cover_wake: Cell<Option<Instant>>,
     edit: edit::EditFx,
     /// Lyric lines with a Genius annotation: (lyrics file, annotations loaded, per line).
     genius_marks: Option<(String, bool, Vec<bool>)>,
@@ -481,6 +492,11 @@ impl Player {
             mix: None,
             mix_cache: Default::default(),
             popover_pending_file: None,
+            new_pl_spotify: false,
+            pane_drag: None,
+            cover_ed: None,
+            cover_slot: Default::default(),
+            cover_wake: Cell::new(None),
             edit: edit::EditFx::new(),
             genius_marks: None,
             genius_requested: Default::default(),
@@ -634,6 +650,7 @@ impl Player {
                 InputMode::SpotifyAddUrl => self.eng.start_spotify_add_public_url(raw),
                 InputMode::LastFmCreds => self.eng.start_lastfm_login(raw),
                 InputMode::ListenBrainzToken => self.eng.start_listenbrainz_login(raw),
+                InputMode::NewPlaylist if self.new_pl_spotify => self.import_spotify_playlist(raw),
                 InputMode::NewPlaylist => {
                     if self.eng.create_playlist(&raw) {
                         // "New Playlist…" from a song's menu also adds that song.
@@ -802,7 +819,7 @@ impl Player {
         }
     }
 
-    fn run_test_step(&mut self, cx: &mut Context<Self>) {
+    fn run_test_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use browse::Page;
         let Some(step) = self.test_steps.pop_front() else { return };
         // Timestamps let scripts line measurements up with the steps.
@@ -820,6 +837,24 @@ impl Player {
                 if let Some(f) = f {
                     self.eng.play_filename(&f, true);
                 }
+            }
+            "plmenu" => self.open_popover(overlays::PopKind::Playlists, gpui::point(px(120.), px(420.)), cx),
+            "newpl" if arg == "spotify" => self.new_playlist_from_spotify(cx),
+            "newpl" => self.new_playlist(None, cx),
+            // `cover:<playlist>,<file>`: the cover editor with that file picked.
+            "cover" => {
+                let (i, file) = arg.split_once(',').unwrap_or((arg, ""));
+                self.open_cover_editor(i.parse().unwrap_or(0), cx);
+                if !file.is_empty() {
+                    self.cover_set_source(file.into(), cx);
+                }
+            }
+            "coversave" => self.cover_save(cx),
+            // `resize:side,-60` / `resize:panel,100`: drags a pane divider.
+            "resize" => {
+                let (which, dx) = arg.split_once(',').unwrap_or((arg, "0"));
+                let edge = if which == "panel" { resize::Edge::Panel } else { resize::Edge::Sidebar };
+                self.test_drag(edge, dx.parse().unwrap_or(0.), window, cx);
             }
             "seek" => self.seek_to(arg.parse().unwrap_or(30.)),
             // `end:20` seeks to 20 s before the end; `next:` queues a file name.
@@ -987,7 +1022,7 @@ impl Player {
             }
         }
         if !self.test_steps.is_empty() && now >= self.test_next {
-            self.run_test_step(cx);
+            self.run_test_step(window, cx);
             changed = true;
         }
         let sig = self.ui_sig();
@@ -1686,7 +1721,8 @@ impl Render for Player {
             // Keeps the frames coming until the slide settles.
             self.elapsed();
         }
-        let show_panel = !cinema && self.panel() != Panel::None && !matches!(self.eng.view, View::Queue);
+        let show_panel = self.panel_shown();
+        let (side_w, panel_w) = (self.sidebar_w(), self.panel_w());
         // Forget icons of panes that aren't shown this frame (and the root's own, redone below).
         self.np_slots
             .borrow_mut()
@@ -1893,7 +1929,11 @@ impl Render for Player {
             })
             .when(self.full_player, |d| d.child(self.render_full_player(cx)));
 
-        let root = root.child(self.render_overlays(window, cx)).child(self.render_toast()).child(ticker.clone());
+        let root = root
+            .child(self.cover_painter(covered || cinema, window, cx))
+            .child(self.render_overlays(window, cx))
+            .child(self.render_toast())
+            .child(ticker.clone());
         if self.live.root || self.anim_used.get() {
             // Next frame redraws the root only; cached panes stay as they are.
             let id = ticker.entity_id();
@@ -1916,6 +1956,7 @@ impl Player {
     fn new_playlist(&mut self, add_file: Option<String>, cx: &mut Context<Self>) {
         self.ctx_menu = None;
         self.popover_pending_file = add_file;
+        self.new_pl_spotify = false;
         self.eng.input_buf.clear();
         self.eng.input_mode = InputMode::NewPlaylist;
         cx.notify();
