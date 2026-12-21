@@ -46,3 +46,13 @@ precondition(Recording.match(wrong, for: recording, seconds: 129) == nil)
 precondition(Recording.match(wrong + [candidate("Yeat", "Other", 129, "[00:01] Mix"), correct], for: recording, seconds: 129) == correct.syncedLyrics)
 precondition(Recording.match([correct, candidate("Yeat", "Up 2 Me", 130, "[00:01] Other")], for: recording, seconds: 129) == nil)
 print("Pear Music catalog checks passed")
+
+var playlists = ["Road": ["a", "missing"], "Other": ["b"]]
+var draft = PlaylistDraft(original: "Road", name: " Other ", keys: playlists["Road"]!)
+draft.add(["a", "c", "c", "b"])
+precondition(!draft.commit(to: &playlists) && playlists["Other"] == ["b"])
+draft.name = "  "
+precondition(!draft.commit(to: &playlists))
+draft.name = " Drive "
+precondition(draft.commit(to: &playlists))
+precondition(playlists == ["Drive": ["a", "missing", "c", "b"], "Other": ["b"]])

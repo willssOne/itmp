@@ -581,3 +581,29 @@ struct Recording: Decodable {
         return tied ? nil : best?.text
     }
 }
+
+struct PlaylistDraft: Identifiable {
+    let id = UUID()
+    var original: String? = nil
+    var name = ""
+    var keys: [String] = []
+
+    var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func valid(in lists: [String: [String]]) -> Bool {
+        !trimmed.isEmpty && (trimmed == original || lists[trimmed] == nil)
+    }
+
+    mutating func add(_ songs: [String]) {
+        var seen = Set(keys)
+        keys.append(contentsOf: songs.filter { seen.insert($0).inserted })
+    }
+
+    @discardableResult
+    func commit(to lists: inout [String: [String]]) -> Bool {
+        guard valid(in: lists) else { return false }
+        if let original { lists[original] = nil }
+        lists[trimmed] = keys
+        return true
+    }
+}
