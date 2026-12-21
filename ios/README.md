@@ -163,3 +163,9 @@ match. Edits are saved in the phone's metadata file alongside the audio.
 Unknown artists are skipped during online lyric lookup. A matching title
 and artist are required, with album and playback length used to distinguish
 recordings. Tied results with different lyrics are skipped.
+
+## Mixing songs and managing the queue
+
+Open Now Playing and tap the queue. With a different song coming up, tap **Mix** to set the overlap, skip part of the outro or intro, and choose a fade curve for each song. **Preview mix** pauses the player and auditions the overlap at normal speed without changing play counts. Resume playback manually afterward. Save to apply the mix whenever those two files play in that order. **Edit mix → Remove mix** restores the general crossfade setting. A-B loops, repeat-one, remote playback and end-of-song sleep timers take precedence.
+
+Choose **Play next** or **Play last** from a song, album, artist or filtered song list. An existing queue entry moves to the requested position. The queue menu also lets you clear upcoming songs or open **Recently played**. Each track appears once, ordered by most recent play. Clearing this history leaves Replay totals alone.

@@ -52,6 +52,7 @@ struct Listening: View {
     @State private var saving = false
     @State private var pair: MixPair?
     @State private var clearing = false
+    @State private var history = false
     @State private var playlist = ""
     @State private var browse: BrowseTarget?
     var body: some View {
@@ -73,6 +74,7 @@ struct Listening: View {
             }
         }.preferredColorScheme(.dark).tint(.white)
             .environment(\.openBrowse, { browse = $0 })
+            .sheet(isPresented: $history) { PlaybackHistory(player: player) }
             .sheet(item: $pair) { MixEditor(player: player, pair: $0) }
             .sheet(isPresented: $tuning) { Sound(player: player) }
             .sheet(item: $browse) { BrowseSheet(player: player, target: $0) }
@@ -198,6 +200,7 @@ struct Listening: View {
         VStack {
             HStack {
                 Menu("Queue", systemImage: "ellipsis.circle") {
+                    Button("Recently played", systemImage: "clock") { history = true }
                     Button("Save playlist", systemImage: "plus") { saving = true }
                     Button("Crossfade settings", systemImage: "slider.horizontal.3") { tuning = true }
                     Button("Clear upcoming songs", role: .destructive) { clearing = true }
@@ -620,5 +623,41 @@ extension Player {
             details[url] = updated
             return ""
         } catch { return error.localizedDescription }
+    }
+}
+
+private struct PlaybackHistory: View {
+    @ObservedObject var player: Player
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirming = false
+
+    var body: some View {
+        let keys = player.state.dates.sorted { $0.value > $1.value }.map(\.key)
+        let songs = player.resolve(keys)
+        NavigationStack {
+            List {
+                TrackRows(player: player, urls: songs)
+            }
+            .overlay {
+                if songs.isEmpty { ContentUnavailableView("No recent songs", systemImage: "clock") }
+            }
+            .navigationTitle("Recently played")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Clear", role: .destructive) { confirming = true }.disabled(keys.isEmpty)
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .alert("Clear recently played?", isPresented: $confirming) {
+                Button("Clear", role: .destructive) {
+                    player.state.dates.removeAll()
+                    player.save()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This also clears Recently Played on Home. Replay statistics and your queue will stay intact.")
+            }
+        }
     }
 }
