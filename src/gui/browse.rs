@@ -1,4 +1,4 @@
-//! Library browsing in the Apple Music style: Home, Recently Added, Albums, Artists and the
+//! Library browsing in the Apple Music style (Home is in `home.rs`): Recently Added, Albums, Artists and the
 //! local album / artist pages, plus back / forward navigation and the clickable artist and
 //! album names used everywhere a song is shown.
 
@@ -113,6 +113,11 @@ pub fn album_key(artist: &str, album: &str) -> String {
 }
 
 impl LibIndex {
+    /// Changes whenever the index was rebuilt for a different library.
+    pub fn sig(&self) -> (usize, u64) {
+        self.sig
+    }
+
     /// Rebuilds when the library changed (checked cheaply every frame, fully every 20 s).
     pub fn refresh(&mut self, eng: &crate::App) {
         let sig = (
@@ -282,6 +287,7 @@ impl Player {
         self.view_epoch_at = Instant::now();
         self.row_picked = false;
         self.list.reset();
+        self.home.reset_shelves();
     }
 
     pub(super) fn nav_back(&mut self, cx: &mut Context<Self>) {
@@ -430,12 +436,12 @@ impl Player {
 
     // ----- shared building blocks -------------------------------------------
 
-    fn play_ctx(&mut self, fname: &str, ctx: &[String], src: PlayContextSource, cx: &mut Context<Self>) {
+    pub(super) fn play_ctx(&mut self, fname: &str, ctx: &[String], src: PlayContextSource, cx: &mut Context<Self>) {
         self.eng.play_with_context(fname, ctx.to_vec(), src);
         cx.notify();
     }
 
-    fn play_list(&mut self, ctx: Vec<String>, shuffle: bool, src: PlayContextSource, cx: &mut Context<Self>) {
+    pub(super) fn play_list(&mut self, ctx: Vec<String>, shuffle: bool, src: PlayContextSource, cx: &mut Context<Self>) {
         if ctx.is_empty() {
             return;
         }
@@ -477,8 +483,8 @@ impl Player {
         Some(if known < n { format!("{total}+ streams · counted {known} of {n} songs") } else { format!("{total} streams") })
     }
 
-    /// Square album card: lifts, glows in the cover's colour and zooms its art on hover.
-    fn album_tile(&mut self, ix: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// Square album card: lifts and glows in the cover's colour on hover.
+    pub(super) fn album_tile(&mut self, ix: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
         let (key, title, artist, first, files) = {
             let a = &self.index.albums[ix];
             (a.key.clone(), a.title.clone(), a.artist.clone(), a.files.first().cloned(), a.files.clone())
@@ -490,7 +496,6 @@ impl Player {
         let group = SharedString::from(format!("alb{}{ix}", self.view_epoch));
         let src = PlayContextSource::Album { id: None, title: title.clone(), artist: artist.clone() };
         let (album_artist, album_title) = (artist.clone(), title.clone());
-        let zoom = size * 0.045 * h;
         div()
             .id(SharedString::from(format!("albt-{key}")))
             .group(group.clone())
@@ -518,8 +523,9 @@ impl Player {
                         gpui::BoxShadow { color: tint.opacity(0.45 * h), offset: gpui::point(px(0.), px(8.)), blur_radius: px(34.), spread_radius: px(-4.) },
                     ])
                     .child(
-                        div().absolute().top(px(-zoom)).left(px(-zoom)).right(px(-zoom)).bottom(px(-zoom)).child(match art {
-                            Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+                        // Rounded by itself: a parent only clips to its rectangle.
+                        div().size_full().child(match art {
+                            Some(p) => img(p).size_full().rounded(px(9.)).object_fit(ObjectFit::Cover).into_any_element(),
                             None => art_placeholder_icon(size, 9., "album").into_any_element(),
                         }),
                     )
@@ -529,6 +535,7 @@ impl Player {
                             .top_0()
                             .left_0()
                             .size_full()
+                            .rounded(px(9.))
                             .bg(gpui::linear_gradient(
                                 180.,
                                 gpui::linear_color_stop(hsla(0., 0., 0., 0.), 0.5),
@@ -570,7 +577,7 @@ impl Player {
             .into_any_element()
     }
 
-    fn artist_tile(&mut self, ix: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn artist_tile(&mut self, ix: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
         let (name, cover_file, n) = {
             let a = &self.index.artists[ix];
             (a.name.clone(), a.files.first().cloned(), a.files.len())
@@ -784,226 +791,6 @@ impl Player {
 
     fn grid(&self) -> Div {
         div().flex().flex_wrap().gap(px(22.))
-    }
-
-    fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let hour = {
-            let secs = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let off = chrono_local_offset();
-            (((secs as i64 + off) / 3600).rem_euclid(24)) as u32
-        };
-        let greet = match hour {
-            5..=11 => "Good morning",
-            12..=17 => "Good afternoon",
-            _ => "Good evening",
-        };
-        let epoch = self.view_epoch;
-        let glow = self.eng.player.current_file.clone().and_then(|f| self.thumbs.tint(&self.eng, &f)).unwrap_or(accent_h());
-        let mut page = div().relative().flex().flex_col().gap(px(14.)).px(px(32.)).pt(px(34.)).pb(px(40.));
-        page = page
-            // Breathing glow in the song's colour (painted by the root, see `glow_slot`).
-            .child(self.glow_slot(glow).absolute().top(px(-60.)).left(px(-80.)).w(px(520.)).h(px(200.)))
-            .child(fade_up_delayed(Self::page_header(greet, "Listen Now".into()), ("home-h", epoch), 420, 0, 16.));
-
-        // Pick up where you left off (only before anything plays this session).
-        if self.eng.player.current_file.is_none() {
-            let found = self.eng.lib.ui.session.clone().and_then(|s| self.eng.lib.entries.get(&s.file).cloned().map(|e| (s, e)));
-            if let Some((sess, e)) = found {
-                let art = self.thumbs.get(&self.eng, &sess.file);
-                let n_q = sess.queue.len();
-                let at = sess.pos;
-                let card = div()
-                    .id("resume")
-                    .flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .p(px(12.))
-                    .pr(px(18.))
-                    .max_w(px(620.))
-                    .rounded(px(14.))
-                    .bg(hsla(0., 0., 1., 0.06))
-                    .border_1()
-                    .border_color(separator())
-                    .cursor_pointer()
-                    .hover(|s| s.bg(hsla(0., 0., 1., 0.09)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.eng.resume_session(&sess);
-                        this.pending_seek = Some((sess.file.clone(), sess.pos));
-                        cx.notify();
-                    }))
-                    .child(match art {
-                        Some(p) => img(p).size(px(56.)).rounded(px(8.)).object_fit(ObjectFit::Cover).into_any_element(),
-                        None => art_placeholder(56., 8.).into_any_element(),
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(accent_h()).child("PICK UP WHERE YOU LEFT OFF"))
-                            .child(div().truncate().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(e.title.clone())))
-                            .child(div().truncate().text_size(px(12.)).text_color(text2()).child(format!(
-                                "{} · at {}{}",
-                                e.artist,
-                                fmt_time(at),
-                                if n_q > 0 { format!(" · {n_q} queued") } else { String::new() }
-                            ))),
-                    )
-                    .child(div().size(px(38.)).rounded_full().bg(accent_h()).flex().items_center().justify_center().child(icon("play").size(px(16.)).text_color(hsla(0., 0., 1., 1.))));
-                page = page.child(fade_up_delayed(card, ("resume-in", epoch), 420, 0, 14.));
-            }
-        }
-
-        // Quick mixes
-        let all: Vec<String> = self.eng.lib.entries.keys().cloned().collect();
-        let mut by_plays: Vec<(u32, String)> = self.eng.lib.entries.values().map(|e| (e.play_count, e.filename.clone())).collect();
-        by_plays.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let top: Vec<String> = by_plays.iter().filter(|(n, _)| *n > 0).take(50).map(|(_, f)| f.clone()).collect();
-        let loved: Vec<String> = self.eng.lib.entries.values().filter(|e| e.liked).map(|e| e.filename.clone()).collect();
-        let mut rediscover: Vec<(u64, String)> = self.eng.lib.entries.values().filter(|e| e.play_count > 0).map(|e| (e.last_used, e.filename.clone())).collect();
-        rediscover.sort();
-        let rediscover: Vec<String> = rediscover.into_iter().take(40).map(|(_, f)| f).collect();
-        let mut fresh: Vec<(u64, String)> = self.index.added.iter().map(|(f, t)| (*t, f.clone())).collect();
-        fresh.sort_by(|a, b| b.0.cmp(&a.0));
-        let fresh: Vec<String> = fresh.into_iter().take(40).map(|(_, f)| f).collect();
-        let mixes: Vec<(&str, &str, &str, Vec<String>, u32)> = vec![
-            ("Shuffle All", "Everything in your library", "shuffle", all, 0xfa2d48),
-            ("Heavy Rotation", "Your most played", "chart", top, 0xff9f0a),
-            ("Loved Mix", "Songs you've loved", "heart-fill", loved, 0xff375f),
-            ("Fresh Adds", "Newest in your library", "clock-plus", fresh, 0x30d158),
-            ("Rediscover", "Played before, not lately", "refresh", rediscover, 0x64d2ff),
-        ];
-        let mut row = div().flex().flex_wrap().gap(px(14.));
-        for (i, (name, sub, glyph, list, col)) in mixes.into_iter().enumerate() {
-            if list.is_empty() {
-                continue;
-            }
-            let c = hex(col);
-            let n = list.len();
-            let src = PlayContextSource::SpotifyCollection(name.to_string());
-            let hk = SharedString::from(format!("mix:{i}"));
-            let h = self.hover_t(&hk);
-            let tile = div()
-                .id(("mix", i))
-                .relative()
-                .top(px(-4. * h))
-            .rounded(px(9.)).bg(hsla(0., 0., 1., 0.12 * h))
-                .shadow(vec![gpui::BoxShadow { color: c.opacity(0.18 + 0.4 * h), offset: gpui::point(px(0.), px(6. + 6. * h)), blur_radius: px(18. + 18. * h), spread_radius: px(-4.) }])
-                .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                    this.set_hover(hk.clone(), *on);
-                    cx.notify();
-                }))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .w(px(196.))
-                .h(px(112.))
-                .p(px(14.))
-                .rounded(px(12.))
-                .cursor_pointer()
-                .bg(gpui::linear_gradient(135., gpui::linear_color_stop(c.opacity(0.85), 0.), gpui::linear_color_stop(c.opacity(0.28), 1.)))
-                .active(|s| s.opacity(0.85))
-                .on_click(cx.listener(move |this, _, _, cx| this.play_list(list.clone(), true, src.clone(), cx)))
-                .child(icon(glyph).size(px(20.)).text_color(hsla(0., 0., 1., 0.95)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::BOLD).text_color(hsla(0., 0., 1., 1.)).child(name))
-                        .child(div().text_size(px(11.5)).text_color(hsla(0., 0., 1., 0.75)).child(format!("{sub} · {n}"))),
-                );
-            row = row.child(fade_up_delayed(tile, ("mix-in", epoch * 16 + i), 380, i as u64 * 45, 14.));
-        }
-        page = page.child(row);
-
-        // Recently played albums (from the history, newest first)
-        let mut seen = std::collections::HashSet::new();
-        let mut recent_albums: Vec<usize> = Vec::new();
-        let mut recent_files: Vec<String> = self.eng.history.iter().rev().cloned().collect();
-        if let Some(c) = self.eng.player.current_file.clone() {
-            recent_files.insert(0, c);
-        }
-        let mut by_used: Vec<(u64, String)> = self.eng.lib.entries.values().filter(|e| e.play_count > 0).map(|e| (e.last_used, e.filename.clone())).collect();
-        by_used.sort_by(|a, b| b.0.cmp(&a.0));
-        recent_files.extend(by_used.into_iter().map(|(_, f)| f));
-        for f in &recent_files {
-            if let Some(e) = self.eng.lib.entries.get(f) {
-                if let Some(&ix) = self.index.album_by_key.get(&album_key(&e.artist, &e.album)) {
-                    if seen.insert(ix) {
-                        recent_albums.push(ix);
-                    }
-                }
-            }
-            if recent_albums.len() >= 12 {
-                break;
-            }
-        }
-        if !recent_albums.is_empty() {
-            page = page.child(Self::section("Recently Played"));
-            let mut r = div().flex().gap(px(20.)).overflow_hidden();
-            for (k, ix) in recent_albums.into_iter().enumerate() {
-                let tile = self.album_tile(ix, 150., cx);
-                r = r.child(fade_up_delayed(div().child(tile), ("rp-in", epoch * 64 + k), 380, 60 + k as u64 * 30, 12.));
-            }
-            page = page.child(r);
-        }
-
-        // Top songs
-        let top_songs: Vec<String> = by_plays.iter().filter(|(n, _)| *n > 0).take(8).map(|(_, f)| f.clone()).collect();
-        if !top_songs.is_empty() {
-            page = page.child(Self::section("Your Top Songs"));
-            let ctx = Rc::new(top_songs.clone());
-            let mut list = div().flex().flex_col().mx(px(-12.));
-            for (i, f) in top_songs.iter().enumerate() {
-                list = list.child(self.song_row("home-top", i, f, ctx.clone(), PlayContextSource::SpotifyCollection("Your Top Songs".into()), true, true, cx));
-            }
-            page = page.child(list);
-        }
-
-        // Artists you play most
-        let mut artists: Vec<usize> = (0..self.index.artists.len()).collect();
-        artists.sort_by(|&a, &b| self.index.artists[b].plays.cmp(&self.index.artists[a].plays).then(self.index.artists[b].files.len().cmp(&self.index.artists[a].files.len())));
-        if !artists.is_empty() {
-            page = page.child(Self::section("Your Artists"));
-            let mut r = div().flex().gap(px(22.)).overflow_hidden();
-            for ix in artists.into_iter().take(9) {
-                r = r.child(self.artist_tile(ix, 120., cx));
-            }
-            page = page.child(r);
-        }
-
-        // Replay card
-        let plays: u64 = self.eng.lib.entries.values().map(|e| e.play_count as u64).sum();
-        let mins: u64 = self.eng.lib.entries.values().map(|e| e.play_count as u64 * e.duration_sec).sum::<u64>() / 60;
-        let replay = div()
-            .id("replay")
-            .mt(px(14.))
-            .flex()
-            .items_center()
-            .gap(px(18.))
-            .p(px(18.))
-            .rounded(px(14.))
-            .cursor_pointer()
-            .bg(gpui::linear_gradient(120., gpui::linear_color_stop(accent_h().opacity(0.55), 0.), gpui::linear_color_stop(hex(0x5e5ce6).opacity(0.45), 1.)))
-            .hover(|s| s.shadow_lg())
-            .on_click(cx.listener(|this, _, _, cx| this.act(crate::ButtonAction::OpenStats, cx)))
-            .child(icon("chart").size(px(30.)).text_color(hsla(0., 0., 1., 0.95)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .child(div().text_size(px(17.)).font_weight(gpui::FontWeight::BOLD).child("Replay"))
-                    .child(div().text_size(px(12.5)).text_color(hsla(0., 0., 1., 0.8)).child(format!(
-                        "{} plays · about {} hours of music · streaks, top artists and more",
-                        crate::stats::fmt_commas(plays),
-                        mins / 60
-                    ))),
-            )
-            .child(icon("chevron-right").size(px(16.)).text_color(hsla(0., 0., 1., 0.8)));
-        page = page.child(replay);
-        self.scroll_page("home", page, cx).into_any_element()
     }
 
     fn render_recent(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1955,27 +1742,6 @@ pub(super) fn listen_cell(stat: Option<super::listens::Stat>, waiting: bool) -> 
         }
         _ => cell,
     }
-}
-
-/// Local UTC offset in seconds (from `date`, cached), for the greeting.
-fn chrono_local_offset() -> i64 {
-    use std::sync::OnceLock;
-    static OFF: OnceLock<i64> = OnceLock::new();
-    *OFF.get_or_init(|| {
-        crate::proc::cmd("date")
-            .arg("+%z")
-            .output()
-            .ok()
-            .and_then(|o| {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                let sign = if s.starts_with('-') { -1 } else { 1 };
-                let d = s.trim_start_matches(['+', '-']);
-                let h: i64 = d.get(0..2)?.parse().ok()?;
-                let m: i64 = d.get(2..4)?.parse().ok()?;
-                Some(sign * (h * 3600 + m * 60))
-            })
-            .unwrap_or(0)
-    })
 }
 
 #[cfg(test)]

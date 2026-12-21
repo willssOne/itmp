@@ -14,6 +14,7 @@ mod listens;
 mod cinema;
 mod devices;
 mod glyphs;
+mod home;
 mod imgcache;
 mod input;
 mod library;
@@ -312,6 +313,10 @@ pub struct Player {
     back: Vec<browse::NavState>,
     fwd: Vec<browse::NavState>,
     index: browse::LibIndex,
+    home: home::HomeState,
+    /// The lyrics panel has had a reason to open: a song was loaded, or its button was pressed.
+    /// Until then it would only be an empty column next to Home.
+    panel_woken: bool,
     listens: listens::Listens,
     /// Albums page sort: 0 recently added, 1 title, 2 artist.
     album_sort: u8,
@@ -596,6 +601,8 @@ impl Player {
             back: Vec::new(),
             fwd: Vec::new(),
             index: browse::LibIndex::default(),
+            home: home::HomeState::default(),
+            panel_woken: false,
             listens: listens::Listens::new(&eng_dir),
             album_sort: 0,
             pill: (-1., 0.),
@@ -697,7 +704,7 @@ impl Player {
     fn panel(&self) -> Panel {
         if self.eng.show_queue_pane {
             Panel::Queue
-        } else if self.eng.show_lyrics_pane {
+        } else if self.eng.show_lyrics_pane && self.panel_woken {
             Panel::Lyrics
         } else {
             Panel::None
@@ -870,6 +877,7 @@ impl Player {
 
     fn set_panel(&mut self, p: Panel, cx: &mut Context<Self>) {
         let next = if self.panel() == p { Panel::None } else { p };
+        self.panel_woken = true;
         self.eng.show_lyrics_pane = next == Panel::Lyrics;
         self.eng.show_queue_pane = next == Panel::Queue;
         cx.notify();
@@ -1327,6 +1335,7 @@ impl Player {
         self.poll_while_buffering(cx);
         self.eng.tick_playback();
         self.thumbs.pump(&self.eng, cx);
+        self.panel_woken |= self.eng.player.current_file.is_some();
         changed |= self.show_stats;
         changed |= self.listens.pump();
         self.listens.enabled = !self.eng.lib.ui.hide_listen_counts;
@@ -2457,11 +2466,14 @@ pub fn run(env_max_mb: Option<u64>) {
     let fps = std::env::var("PEAR_MAX_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     gpui::anim::set_fps_cap(fps);
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
-        // Cinema "Edit" typefaces (bundled, OFL).
-        let _ = cx.text_system().add_fonts(vec![
+        // Cinema "Edit" typefaces and the headline face (bundled, OFL).
+        let faces = [
             std::borrow::Cow::Borrowed(glyphs::POPPINS_XB),
             std::borrow::Cow::Borrowed(glyphs::SERIF_ITALIC),
-        ]);
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            std::borrow::Cow::Borrowed(glyphs::INTER_DISPLAY_BOLD),
+        ];
+        let _ = cx.text_system().add_fonts(faces.into());
         style::init_fonts(cx);
         input::bind_keys(cx);
         let keys = Some("Player && !TextInput");

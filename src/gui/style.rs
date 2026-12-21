@@ -147,6 +147,14 @@ pub fn font_display() -> SharedString {
     fonts()[1].clone()
 }
 
+/// Family of Home's big titles: a true bold everywhere (bundled on Linux, see `glyphs.rs`).
+pub fn font_title() -> SharedString {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    return font_display();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    return SharedString::new_static("Inter Display");
+}
+
 /// Monospace family.
 pub fn font_mono() -> SharedString {
     fonts()[2].clone()
@@ -192,6 +200,7 @@ impl gpui::AssetSource for Assets {
             ($($name:literal),* $(,)?) => {
                 match path {
                     $(concat!("icons/", $name, ".svg") => Some(include_bytes!(concat!("../../assets/icons/", $name, ".svg")).as_slice()),)*
+                    "pear-music.svg" => Some(include_bytes!("../../assets/pear-music.svg").as_slice()),
                     // Unknown names fall back to the note glyph instead of drawing nothing.
                     _ if path.starts_with("icons/") => Some(include_bytes!("../../assets/icons/note.svg").as_slice()),
                     _ => None,
