@@ -1741,9 +1741,13 @@ impl Render for Player {
                 .flex()
                 .flex_1()
                 .min_h_0()
-                .child(gpui::AnyView::from(sidebar).cached(cached(Some(232.))))
+                .relative()
+                .child(gpui::AnyView::from(sidebar).cached(cached(Some(side_w))))
                 .child(gpui::AnyView::from(main).cached(cached(None)))
-                .when(show_panel, |d| d.child(gpui::AnyView::from(panel).cached(cached(Some(372.)))))
+                .when(show_panel, |d| d.child(gpui::AnyView::from(panel).cached(cached(Some(panel_w)))))
+                .child(self.resize_handle(resize::Edge::Sidebar, side_w, cx))
+                .when(show_panel, |d| d.child(self.resize_handle(resize::Edge::Panel, panel_w, cx)))
+                .child(self.resize_tracker(cx))
         };
 
         let root = div()
