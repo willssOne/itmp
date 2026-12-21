@@ -162,6 +162,8 @@ impl Player {
     pub(super) fn open_ctx_menu(&mut self, file: String, pos: Point<Pixels>, cx: &mut Context<Self>) {
         self.popover = None;
         clear_sole_hover();
+        // A menu on a song is often followed by Play: get an online one ready meanwhile.
+        self.eng.warm_file(&file);
         self.ctx_menu = Some(CtxMenu { pos, file, epoch: self.modal_epoch + self.view_epoch * 7 + 1 });
         self.modal_epoch += 1;
         cx.notify();
@@ -170,6 +172,9 @@ impl Player {
     pub(super) fn open_popover(&mut self, kind: PopKind, pos: Point<Pixels>, cx: &mut Context<Self>) {
         self.ctx_menu = None;
         clear_sole_hover();
+        if let PopKind::Remote(job) = &kind {
+            self.eng.warm_job(job);
+        }
         self.modal_epoch += 1;
         self.popover = Some(Popover { pos, kind, epoch: self.modal_epoch });
         cx.notify();
@@ -708,9 +713,67 @@ impl Player {
             .child(self.centered(pop_in(sheet, ("imp-in", self.modal_epoch), 260), "imp-sheet"))
     }
 
+    pub(super) fn stats_panel(&self, cx: &mut Context<Self>) -> Div {
+        use crate::devstats::*;
+        let snap = snapshot();
+        let mut panel = Self::sheet(360.).absolute().right(px(16.)).top(px(56.))
+            .p(px(14.)).flex().flex_col().gap(px(6.)).text_size(px(12.)).text_color(text2())
+            .child(div().flex().justify_between().text_color(text())
+                .child(format!("Developer stats · {}s", snap.uptime.as_secs()))
+                .child(icon_button("stats-close", "x", 16., text2()).on_click(cx.listener(|this, _, _, cx| {
+                    this.show_stats = false;
+                    cx.notify();
+                }))));
+        if let Some(st) = snap.stream {
+            let ready = st.ready.iter().filter(|v| **v).count();
+            panel = panel.child(div().truncate().text_color(accent_h()).child(st.title))
+                .child(format!("{} · {} blocks ready of {}", st.format, ready, st.ready.len()))
+                .child(div().h(px(4.)).bg(hover()).child(div().h_full().bg(accent_h())
+                    .w(gpui::relative(ready as f32 / st.ready.len().max(1) as f32))))
+                .child(format!("{:.1} MiB · {:.0} kbps", st.length as f64 / 1048576., st.bytes_per_sec as f64 / 125.))
+                .child(format!("Resolve {} ms · First audio {} ms", st.resolve_ms, st.start_ms))
+                .child(st.complete_ms.map_or("Buffering…".into(), |ms| format!("Fully buffered in {ms} ms")));
+        }
+        panel = panel.child(format!("Network {:.1} MiB · Cache {:.1} MiB",
+            get(&NET_BYTES) as f64 / 1048576., get(&CACHE_BYTES) as f64 / 1048576.))
+            .child(format!("yt-dlp {} calls · {} URL cache hits", get(&YTDLP_CALLS), get(&RESOLVE_HITS)));
+        for job in crate::jobs::snapshot().into_iter().filter(|j| j.kind == crate::jobs::Kind::Download).take(2) {
+            let progress = job.frac.map_or(job.stage, |f| format!("{:.0}%", f * 100.));
+            panel = panel.child(div().truncate().child(format!("Download {progress} · {}", job.title)));
+        }
+        for (age, msg) in snap.events.into_iter().take(4) {
+            panel = panel.child(div().truncate().text_color(text3()).child(format!("{}s ago  {msg}", age.as_secs())));
+        }
+        panel
+    }
+
+    pub(super) fn pick_tracks(&mut self, jobs: Vec<crate::Job>, files: Vec<String>, cx: &mut Context<Self>) {
+        self.pending_jobs = jobs;
+        self.pending_files = files;
+        if self.eng.lib.playlists.is_empty() {
+            self.new_playlist(Some(String::new()), cx);
+        } else {
+            self.eng.input_mode = InputMode::AddToPlaylist(String::new());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn finish_playlist(&mut self, ix: usize, file: &str) {
+        if !file.is_empty() {
+            self.eng.add_file_to_playlist(ix, file);
+        } else if let Some(pl) = self.eng.lib.playlists.get(ix) {
+            let name = pl.name.clone();
+            self.eng.save_playlist_tracks(&name, std::mem::take(&mut self.pending_jobs),
+                std::mem::take(&mut self.pending_files));
+            self.download_selection.clear();
+            self.selection_anchor = None;
+        }
+    }
+
     fn render_playlist_picker(&mut self, file: String, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.eng.lib.entries.get(&file).map(|e| e.title.clone()).unwrap_or_default();
-        let mut list = div().flex().flex_col().p(px(6.));
+        let title = self.eng.lib.entries.get(&file).map(|e| e.title.clone()).unwrap_or_else(||
+            format!("{} selected", self.pending_files.len() + self.pending_jobs.len()));
+        let mut list = div().id("playlist-options").max_h(px(350.)).overflow_y_scroll().flex().flex_col().p(px(6.));
         for (i, pl) in self.eng.lib.playlists.iter().enumerate() {
             let f = file.clone();
             let has = pl.tracks.iter().any(|t| t == &file);
@@ -725,7 +788,7 @@ impl Player {
                     .rounded(px(8.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.eng.add_file_to_playlist(i, &f);
+                        this.finish_playlist(i, &f);
                         this.eng.input_mode = InputMode::Normal;
                         cx.notify();
                     }))
@@ -865,6 +928,7 @@ impl Player {
                 this.popover = None;
                 let mut job = job.clone();
                 match id {
+                    "playlist" => this.pick_tracks(vec![job], vec![], cx),
                     "preview" => this.eng.toggle_preview(job),
                     "artist" => this.goto_artist(&job.artist, cx),
                     "album" => this.goto_album(&job.artist, &job.album, cx),
@@ -872,7 +936,7 @@ impl Player {
                     _ => {
                         job.play = id == "play";
                         job.liked = id == "love";
-                        job.pick_playlist = id == "playlist";
+
                         job.enqueue = match id { "next" => Some(true), "queue" => Some(false), _ => None };
                         this.eng.request_track(job);
                     }

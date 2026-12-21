@@ -12,7 +12,10 @@ use std::{
     io::Read,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::mpsc::{channel, Receiver, Sender},
+    sync::{
+        mpsc::{channel, Receiver, Sender},
+        Arc, Condvar, Mutex,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -69,13 +72,61 @@ enum Req {
     Album { key: String, artist: String, album: String },
 }
 
+impl Req {
+    fn key(&self) -> &str {
+        match self {
+            Req::Track { key, .. } | Req::Album { key, .. } => key,
+        }
+    }
+}
+
+/// Lookups waiting for the worker, tagged with the frame that last asked for them. The newest
+/// frame's requests go first, top to bottom, so the page on screen fills in before the long
+/// tail left behind by pages visited earlier.
+#[derive(Default)]
+struct Stack {
+    reqs: Mutex<Vec<(u64, Req)>>,
+    ready: Condvar,
+}
+
+impl Stack {
+    fn push(&self, frame: u64, req: Req) {
+        if let Ok(mut q) = self.reqs.lock() {
+            q.push((frame, req));
+            self.ready.notify_one();
+        }
+    }
+
+    /// Marks a waiting lookup as wanted by `frame` again.
+    fn bump(&self, frame: u64, key: &str) {
+        if let Ok(mut q) = self.reqs.lock() {
+            if let Some(r) = q.iter_mut().find(|r| r.1.key() == key) {
+                r.0 = r.0.max(frame);
+            }
+        }
+    }
+
+    fn pop(&self) -> Option<Req> {
+        let mut q = self.reqs.lock().ok()?;
+        loop {
+            if let Some(newest) = q.iter().map(|r| r.0).max() {
+                let i = q.iter().position(|r| r.0 == newest)?;
+                return Some(q.remove(i).1);
+            }
+            q = self.ready.wait(q).ok()?;
+        }
+    }
+}
+
 pub struct Listens {
     map: HashMap<String, (Option<Stat>, u64)>,
     pending: HashSet<String>,
-    tx: Option<Sender<Req>>,
+    tx: Option<Arc<Stack>>,
     rx: Option<Receiver<(String, Option<Stat>)>>,
     path: Option<PathBuf>,
     dirty: bool,
+    /// Counts `pump` calls (once per frame), to order lookups by when they were last wanted.
+    frame: u64,
     pub enabled: bool,
 }
 
@@ -122,15 +173,16 @@ impl Listens {
             .and_then(|s| serde_json::from_str::<Disk>(&s).ok())
             .map(|d| d.entries)
             .unwrap_or_default();
-        Self { map, pending: HashSet::new(), tx: None, rx: None, path: Some(path), dirty: false, enabled: true }
+        Self { map, pending: HashSet::new(), tx: None, rx: None, path: Some(path), dirty: false, frame: 0, enabled: true }
     }
 
-    fn ensure_worker(&mut self) -> &Sender<Req> {
+    fn ensure_worker(&mut self) -> &Stack {
         if self.tx.is_none() {
-            let (tx, req_rx) = channel::<Req>();
+            let stack = Arc::new(Stack::default());
             let (done_tx, rx) = channel();
-            thread::spawn(move || worker(req_rx, done_tx));
-            self.tx = Some(tx);
+            let reqs = stack.clone();
+            thread::spawn(move || worker(&reqs, done_tx));
+            self.tx = Some(stack);
             self.rx = Some(rx);
         }
         self.tx.as_ref().unwrap()
@@ -145,9 +197,11 @@ impl Listens {
                 return stat.clone();
             }
         }
+        let frame = self.frame;
         if self.pending.insert(key.clone()) {
-            let tx = self.ensure_worker();
-            let _ = tx.send(req(key.clone()));
+            self.ensure_worker().push(frame, req(key.clone()));
+        } else if let Some(stack) = &self.tx {
+            stack.bump(frame, &key);
         }
         self.map.get(&key).and_then(|(s, _)| s.clone())
     }
@@ -170,8 +224,14 @@ impl Listens {
         self.get(key, move |key| Req::Album { key, artist: a, album: al })
     }
 
+    /// Whether a song's figures are still being looked up.
+    pub fn waiting(&self, artist: &str, title: &str) -> bool {
+        self.enabled && self.pending.contains(&track_key(artist, title))
+    }
+
     /// Collects finished lookups; returns true when something new arrived.
     pub fn pump(&mut self) -> bool {
+        self.frame += 1;
         let Some(rx) = &self.rx else { return false };
         let mut got = false;
         while let Ok((key, stat)) = rx.try_recv() {
@@ -202,8 +262,8 @@ impl Listens {
     }
 }
 
-fn worker(rx: Receiver<Req>, tx: Sender<(String, Option<Stat>)>) {
-    while let Ok(req) = rx.recv() {
+fn worker(reqs: &Stack, tx: Sender<(String, Option<Stat>)>) {
+    while let Some(req) = reqs.pop() {
         let key_api = crate::scrobble::load_config().lastfm.api_key.trim().to_string();
         let (key, stat) = match req {
             Req::Track { key, artist, title } => {
@@ -438,6 +498,11 @@ impl Stat {
         (total > 0).then_some(total)
     }
 
+    /// The figure a song counts towards an album's total: streams, else Last.fm plays.
+    pub fn total(&self) -> Option<u64> {
+        self.streams().or(self.plays.filter(|p| *p > 0))
+    }
+
     /// Short label for a table cell, plus a 0..1 popularity for the bar meter (used only when
     /// there is no label). Streams first, then Last.fm plays, then the Deezer rank.
     pub fn cell(&self) -> (Option<String>, f32) {
@@ -610,6 +675,23 @@ not json at all
         let current = Some(Stat { v: STAT_VERSION, youtube: Some(1), ..Default::default() });
         assert!(fresh("t\u{1f}playboicarti\u{1f}location", &current, at, at + 1));
         assert!(fresh(&track_key("Playboi Carti", "Location"), &None, at, at + 60), "misses are cached for a day");
+    }
+
+    #[test]
+    fn newest_page_is_looked_up_first_in_order() {
+        let t = |k: &str| Req::Track { key: k.into(), artist: String::new(), title: String::new() };
+        let st = Stack::default();
+        st.push(1, t("old-a"));
+        st.push(1, t("old-b"));
+        st.push(2, t("new-a"));
+        st.push(2, t("new-b"));
+        let next = |st: &Stack| st.pop().map(|r| r.key().to_string()).unwrap();
+        assert_eq!(next(&st), "new-a");
+        assert_eq!(next(&st), "new-b");
+        // Seen again on screen: jumps ahead of the rest of its old page.
+        st.bump(3, "old-b");
+        assert_eq!(next(&st), "old-b");
+        assert_eq!(next(&st), "old-a");
     }
 
     #[test]

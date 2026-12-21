@@ -147,6 +147,30 @@ impl Player {
             .child(icon("search").size(px(13.)).text_color(text2()))
             .child(div().flex_1().min_w_0().text_size(px(13.)).child(self.search.clone()));
 
+        let suggestions = focused.then(|| {
+            let rows = self.completions(cx);
+            let mut menu = div().flex().flex_col().px(px(12.)).text_size(px(12.));
+            if !rows.is_empty() && self.search.read(cx).text().trim().is_empty() {
+                menu = menu.child(div().flex().justify_between().py(px(6.)).text_color(text3())
+                    .child("Recent searches")
+                    .child(div().id("forget-searches").cursor_pointer().child("Clear")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.eng.forget_searches();
+                            this.suggestion_index = None;
+                            cx.notify();
+                        }))));
+            }
+            for (i, q) in rows.into_iter().enumerate() {
+                menu = menu.child(div().id(("completion", i)).rounded(px(6.)).p(px(6.))
+                    .cursor_pointer().truncate().child(q.clone())
+                    .when(self.suggestion_index == Some(i), |d| d.bg(selected_bg()))
+                    .hover(|d| d.bg(hover()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.submit_completion(q.clone(), window, cx);
+                    })));
+            }
+            menu
+        });
         let side_top = self.side_top.clone();
         let mut list = div()
             .id("sidebar-scroll")
@@ -350,6 +374,7 @@ impl Player {
             .border_r_1()
             .border_color(separator())
             .child(div().p(px(12.)).pb(px(4.)).child(search_box))
+            .children(suggestions)
             .child(list)
             .children(activity)
             .child(footer)
@@ -541,7 +566,7 @@ impl Player {
             .child(div().w(px(64.)).flex_none())
             .child(div().flex_1().min_w_0().child("Title"))
             .when(!narrow, |d| d.child(div().w(gpui::relative(0.3)).flex_none().child("Album")))
-            .when(!compact, |d| d.child(div().w(px(64.)).flex_none().flex().justify_end().pr(px(8.)).child("Plays")))
+            .when(!compact, |d| d.child(super::browse::streams_header()))
             .child(div().w(px(36.)).flex_none())
             .child(div().w(px(56.)).flex_none().flex().justify_end().child(icon("clock").size(px(12.)).text_color(text3())));
 
@@ -575,6 +600,7 @@ impl Player {
             let title_c = if is_cur { accent_h() } else { text() };
             let f_like = fname.clone();
             let f_queue = fname.clone();
+            let f_add = fname.clone();
             let f_menu = fname.clone();
             let group = SharedString::from(format!("row{ix}"));
 
@@ -596,6 +622,13 @@ impl Player {
                 .hover(|s| s.bg(hover()))
                 .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                     this.row_picked = true;
+                    if ev.modifiers().shift {
+                        let start = this.eng.track_state.selected().unwrap_or(ix);
+                        if let Some(files) = this.eng.track_list.get(start.min(ix)..=start.max(ix)) {
+                            this.pick_tracks(vec![], files.to_vec(), cx);
+                        }
+                        return;
+                    }
                     if ev.click_count() >= 2 {
                         this.play_row(ix, cx);
                     } else {
@@ -648,7 +681,7 @@ impl Player {
                         .child(self.artist_links(format!("row-ar{ix}"), &e.artist, 12., text2(), cx)),
                 )
                 .when(!narrow, |d| d.child(div().w(gpui::relative(0.3)).flex_none().pr(px(12.)).child(self.album_link(format!("row-al{ix}"), &e.artist, &e.album, 12.5, text2(), cx))))
-                .when(!compact, |d| d.child(super::browse::listen_cell(if self.eng.lib.ui.hide_listen_counts { None } else { self.listens.track(&e.artist, &e.title) })))
+                .when(!compact, |d| d.child(self.stream_cell(&e.artist, &e.title)))
                 .child(
                     div()
                         .w(px(36.))
@@ -672,6 +705,11 @@ impl Player {
                                 })),
                         ),
                 )
+                .child(icon_button(("playlist-add", ix), "playlist", 14., text2())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pick_tracks(vec![], vec![f_add.clone()], cx);
+                    })))
                 .child(
                     div()
                         .w(px(56.))

@@ -164,6 +164,9 @@ macro_rules! with_icon_names {
             "zap", "minus", "grid", "mic", "palette", "grip", "home", "clock-plus", "album",
             "mic-artist", "more-h", "eye-off", "radio", "save", "chevron-up", "arrow-up-top", "mini", "share",
             "copy", "headphones",
+            "theme-pear", "theme-midnight", "theme-cat", "theme-city", "theme-rose", "theme-chip",
+            "theme-tree", "theme-sunset", "theme-snow", "theme-gem", "theme-cover", "theme-mono",
+            "viz-bars", "viz-mirror", "viz-wave", "viz-pulse", "viz-waterfall", "viz-stars",
         )
     };
 }

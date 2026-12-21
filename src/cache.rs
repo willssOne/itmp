@@ -159,6 +159,12 @@ pub struct UiPrefs {
     /// What was playing last time, so Home can offer to pick up where you left off.
     #[serde(default)]
     pub session: Option<SavedSession>,
+    /// Window zoom (Ctrl + scroll, Ctrl +/-/0). 0 means 100%.
+    #[serde(default)]
+    pub zoom: f32,
+    /// Latest searches, newest first (shown when the search field is empty).
+    #[serde(default)]
+    pub recent_searches: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

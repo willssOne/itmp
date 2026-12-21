@@ -27,7 +27,7 @@ const MAX_CACHED_GENIUS: usize = 40;
 const MAX_CACHED_SPOTIFY: usize = 20;
 /// Bumped whenever the search backend changes so stale entries refresh automatically
 /// (3: SoundCloud results gained artwork).
-const SEARCH_CACHE_VERSION: u8 = 5;
+const SEARCH_CACHE_VERSION: u8 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cached<T> {
@@ -46,6 +46,10 @@ pub struct CachedSearch {
     pub cursor: crate::downloader::SongCursor,
     #[serde(default)]
     pub albums: Vec<AlbumSummary>,
+    #[serde(default)]
+    pub top: Option<crate::search::TopHit>,
+    #[serde(default)]
+    pub artists: Vec<crate::search::ArtistHit>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -308,30 +312,20 @@ impl MetaCache {
         Some(entry)
     }
 
-    pub fn put_search_songs(&mut self, dir: &Path, query: &str, songs: Vec<SearchResult>, cursor: crate::downloader::SongCursor) {
+    pub fn put_search(&mut self, dir: &Path, query: &str, page: &crate::search::SearchPage) {
         let key = search_key(query);
         if key.is_empty() {
             return;
         }
-        let entry = self.searches.entry(key).or_default();
-        entry.fetched_at = now_ts();
-        entry.version = SEARCH_CACHE_VERSION;
-        entry.songs = songs;
-        entry.cursor = cursor;
-        self.trim_searches();
-        self.save(dir);
-    }
-
-    pub fn put_search_albums(&mut self, dir: &Path, query: &str, albums: Vec<AlbumSummary>) {
-        let key = search_key(query);
-        if key.is_empty() {
-            return;
-        }
-        let entry = self.searches.entry(key).or_default();
-        entry.fetched_at = now_ts();
-        if entry.version < SEARCH_CACHE_VERSION { entry.songs.clear(); }
-        entry.version = SEARCH_CACHE_VERSION;
-        entry.albums = albums;
+        self.searches.insert(key, CachedSearch {
+            fetched_at: now_ts(),
+            version: SEARCH_CACHE_VERSION,
+            songs: page.songs.clone(),
+            cursor: page.cursor.clone(),
+            albums: page.albums.clone(),
+            top: page.top.clone(),
+            artists: page.artists.clone(),
+        });
         self.trim_searches();
         self.save(dir);
     }

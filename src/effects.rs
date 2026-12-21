@@ -103,14 +103,14 @@ impl EffectId {
             EffectId::LyricSpotlight => "Lyric Spotlight",
             EffectId::BeatBorders => "Bass Heartbeat",
             EffectId::ProgressSpark => "Glow Progress",
-            EffectId::AlbumTint => "Cover Ambient Tint",
+            EffectId::AlbumTint => "Album Art Colour",
             EffectId::VuMeter => "Studio VU Meter",
             EffectId::VinylSpin => "Vinyl Spin",
-            EffectId::MonoStudio => "Monochrome Console",
+            EffectId::MonoStudio => "Monochrome",
             EffectId::MiniViz => "Mini Visualizer",
             EffectId::WaveformBar => "Waveform Seekbar",
             EffectId::LiveBpm => "Live BPM Pulse",
-            EffectId::RainbowSpectrum => "Prism Spectrum",
+            EffectId::RainbowSpectrum => "Rainbow Visualizer",
         }
     }
 
