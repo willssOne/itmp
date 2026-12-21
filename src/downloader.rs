@@ -516,6 +516,7 @@ fn search_soundcloud(query: &str, limit: usize) -> Result<Vec<SearchResult>, Str
     let out = crate::proc::cmd("yt-dlp")
         .args([
             "--flat-playlist",
+            "--skip-download",
             "--no-warnings",
             "--print",
             "%(id)s\t%(duration_string)s\t%(uploader)s\t%(title)s\t%(thumbnail,thumbnails.-1.url)s\t%(webpage_url)s",
@@ -537,7 +538,10 @@ fn search_soundcloud(query: &str, limit: usize) -> Result<Vec<SearchResult>, Str
 fn extract_url_tracks(url: &str) -> Result<Vec<SearchResult>, String> {
     let out = crate::proc::cmd("yt-dlp")
         .args([
+            // A song URL may contain a playlist context. Standalone playlist URLs still expand.
+            "--no-playlist",
             "--flat-playlist",
+            "--skip-download",
             "--no-warnings",
             "--print",
             "%(id)s\t%(duration_string)s\t%(uploader)s\t%(title)s\t%(thumbnail,thumbnails.-1.url)s\t%(webpage_url)s",
@@ -654,7 +658,7 @@ fn has_strong_match(query: &str, results: &[SearchResult]) -> bool {
         let all_match = q_tokens
             .iter()
             .all(|t| query_token_matches(t, &words, &norm));
-        if all_match {
+        if all_match && q_tokens.iter().all(|t| folded_words(&format!("{title} {artist}")).contains(t)) {
             return r.plays >= 1_000 || r.official_audio;
         }
         // Handle non-Latin official titles (e.g. "yoasobi idol" -> "アイドル" by YOASOBI).
@@ -709,6 +713,17 @@ fn score_search_candidate(item: &SearchResult, source_rank: usize, query: &str) 
         }
     }
 
+    // A cover album may name the original artist. Prefer actual performer credits.
+    let query_key = names::norm(query);
+    if !artist.is_empty() && !title.is_empty()
+        && (query_key == names::norm(&format!("{title} {artist}"))
+            || query_key == names::norm(&format!("{artist} {title}")))
+    {
+        score += 150;
+    }
+    if item.source_label() == Some("SoundCloud") && matches!(item.seconds(), 1..=90) {
+        score -= 95;
+    }
     if item.official_audio {
         score += 35;
     }
@@ -1245,26 +1260,16 @@ fn score_song_match(hit: &SearchResult, title: &str, artist: &str, dur: u64) -> 
     let want = names::title_key(title, artist);
     let (clean_hit_title, hit_artist) = hit.song_name();
     let have = names::title_key(&clean_hit_title, &hit_artist);
-    let whole = names::norm(&hit.title);
-    let mut score = if !want.is_empty()
-        && (have == want || names::title_key(&hit.title, artist) == want)
-    {
-        100
-    } else if !want.is_empty() && whole.contains(&want) {
-        40
-    } else {
-        return None;
-    };
-
+    if want.is_empty() || have != want { return None; }
+    let mut score = 100;
     if !artist.trim().is_empty() {
-        let first = names::norm(artist.split(',').next().unwrap_or(artist));
-        if names::same_artist(&hit_artist, artist) || names::same_artist(&hit.channel, artist) {
-            score += 45;
-        } else if !first.is_empty() && whole.contains(&first) {
-            score += 15;
-        } else {
-            score -= 45;
-        }
+        if !names::same_lead(&hit_artist, artist) { return None; }
+        score += 45;
+    }
+    if !crate::cache::duration_matches(dur, hit.seconds()) { return None; }
+    if dur > 0 && hit.seconds() == 0 { return None; }
+    if dur == 0 && hit.source_label() == Some("SoundCloud") && matches!(hit.seconds(), 1..=90) {
+        return None;
     }
 
     let up_dur = hit.seconds();
@@ -1453,6 +1458,7 @@ fn run_yt_dlp(args: &[&str], job: &jobs::Guard) -> Result<String, String> {
 pub fn download_and_cache_track(
     dir: &Path,
     yt_url_or_search: &str,
+    expected_id: Option<&str>,
     title: &str,
     artist: &str,
     album: &str,
@@ -1462,12 +1468,8 @@ pub fn download_and_cache_track(
     keep: bool,
     max_bytes: u64,
 ) -> Result<(String, String), String> {
-    let video_id = yt_url_or_search
-        .split_once("watch?v=")
-        .map(|(_, rest)| rest.split('&').next().unwrap_or(rest).to_string())
-        .filter(|s| !s.is_empty());
     let lib = load_and_sync_library(dir);
-    if let Some(have) = find_cached_track(&lib, title, artist, duration_sec, video_id.as_deref()) {
+    if let Some(have) = find_cached_track(&lib, title, artist, duration_sec, expected_id) {
         if keep || playlist_name.is_some() {
             edit_library(dir, |lib| {
                 if let Some(e) = lib.entries.get_mut(&have) { e.downloaded |= keep; }
@@ -1503,6 +1505,7 @@ pub fn download_and_cache_track(
             "--newline",
             "--progress",
             "--no-playlist",
+            "--playlist-end", "1",
             "-f",
             BEST_AUDIO_FORMAT,
             "-S",
@@ -1549,6 +1552,9 @@ pub fn download_and_cache_track(
         .iter()
         .find_map(|l| l.strip_prefix("ID="))
         .map(str::to_string);
+    if expected_id.is_some() && expected_id != source_id.as_deref() {
+        return Err("The provider returned a different recording. Refresh search and try again.".into());
+    }
     let quality_badge = lines
         .iter()
         .find_map(|l| l.strip_prefix("QUALITY="))
@@ -1929,6 +1935,32 @@ mod tests {
             plays,
             official_audio,
         }
+    }
+
+    #[test]
+    fn same_title_search_prefers_full_track_and_keeps_each_download_distinct() {
+        let cover = make_song("cover", "Video Games", "Midnite String Quartet",
+            "MSQ Performs Lana Del Rey", "3:52", 1_000_000, true);
+        let mut items = vec![(0, cover.clone())];
+        for (i, duration) in ["30", "1:30", "4:44"].iter().enumerate() {
+            let mut song = make_song(&i.to_string(), "Video Games", "Lana Del Rey", "", duration, 0, false);
+            song.url = format!("https://soundcloud.com/artist/track-{i}");
+            items.push((i, song));
+        }
+        let query = "video games lana del rey";
+        assert!(!has_strong_match(query, &[cover.clone()]));
+        let ranked = rank_and_dedupe_songs(query, items);
+        assert_eq!(ranked[0].seconds(), 284);
+        let full = crate::Job::from_upload(&ranked[0]);
+        assert!(full.same_recording(&full.clone()));
+        for other in &ranked[1..] {
+            assert!(!full.same_recording(&crate::Job::from_upload(other)));
+            assert!(score_song_match(other, "Video Games", "Lana Del Rey", 284).is_none());
+        }
+        assert!(score_song_match(&cover, "Video Games", "Lana Del Rey", 232).is_none());
+        assert!(score_song_match(&ranked[0], "Video Games", "Lana Del Rey", 282).is_some());
+        let remix = make_song("mix", "Video Games (Remix)", "Lana Del Rey", "", "4:44", 999999, true);
+        assert!(score_song_match(&remix, "Video Games", "Lana Del Rey", 284).is_none());
     }
 
     #[test]

@@ -17,8 +17,7 @@ enum SpecSource {
 
 impl Player {
     fn selected_download(&self, job: &Job) -> Option<usize> {
-        self.download_selection.iter().position(|j| j.source == job.source &&
-            j.title == job.title && j.artist == job.artist && j.album == job.album)
+        self.download_selection.iter().position(|j| j.same_recording(job))
     }
 
     fn toggle_download(&mut self, job: Job, cx: &mut Context<Self>) {
@@ -208,21 +207,24 @@ impl Player {
                 .map(|(_, names)| names).filter(|s| !s.is_empty()).unwrap_or(&tr.artist),
             SpecSource::Artist => &tr.artist,
         };
+        let spec = Job::from_spec(tr, None);
         let saved = self.eng.is_saved(&tr.title, &tr.artist, tr.duration_sec);
         let downloading = self
             .eng
             .active_job
             .as_ref()
-            .is_some_and(|j| j.title.eq_ignore_ascii_case(&tr.title) && j.artist.eq_ignore_ascii_case(&tr.artist));
+            .is_some_and(|j| j.same_recording(&spec));
         let queued = !downloading
-            && self.eng.jobs.iter().any(|j| j.title.eq_ignore_ascii_case(&tr.title) && j.artist.eq_ignore_ascii_case(&tr.artist));
+            && self.eng.jobs.iter().any(|j| j.same_recording(&spec));
         let playing_now = self
             .eng
             .player
             .current_file
             .as_deref()
             .and_then(|f| self.eng.lib.entries.get(f))
-            .is_some_and(|e| e.title.eq_ignore_ascii_case(&tr.title));
+            .is_some_and(|e| e.title.eq_ignore_ascii_case(&tr.title)
+                && crate::names::same_lead(&e.artist, &tr.artist)
+                && crate::cache::duration_matches(e.duration_sec, tr.duration_sec));
         let group = SharedString::from(format!("spec{ix}"));
         let status: AnyElement = if downloading {
             div().size(px(8.)).rounded_full().bg(accent_h()).opacity(0.4 + 0.6 * ((self.elapsed() * 4.).sin() * 0.5 + 0.5)).into_any_element()
@@ -355,11 +357,17 @@ impl Player {
             let mut list = div().flex().flex_col().mx(px(-12.));
             for (ix, r) in self.eng.search_results.iter().enumerate() {
                 let (title, artist) = r.song_name();
-                let saved = self.eng.is_saved(&title, &artist, r.seconds());
+                let row = Job::from_upload(r);
+                let saved = self.eng.saved_ids.contains(&r.id);
+                let download = row.clone();
+                let play = row.clone();
                 let thumb = self.eng.thumbs.get(&format!("yt:{}", r.id)).cloned();
-                let downloading = self.eng.active_job.as_ref().is_some_and(|j| j.title == title && j.artist == artist);
+                let downloading = self.eng.active_job.as_ref().is_some_and(|j| j.same_recording(&row));
+                let queued = self.eng.jobs.iter().any(|j| j.same_recording(&row));
                 let status: AnyElement = if downloading {
                     div().size(px(8.)).rounded_full().bg(accent_h()).opacity(0.4 + 0.6 * ((self.elapsed() * 4.).sin() * 0.5 + 0.5)).into_any_element()
+                } else if queued {
+                    div().text_size(px(11.)).text_color(text3()).child("Queued").into_any_element()
                 } else if saved {
                     div().text_size(px(11.)).text_color(text3()).child("In Library").into_any_element()
                 } else {
@@ -371,10 +379,7 @@ impl Player {
                         .child(icon("download").size(px(14.)).text_color(text2()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            if let Some(item) = this.eng.search_results.get(ix) {
-                                let job = Job::from_upload(item);
-                                this.eng.request_track(job);
-                            }
+                            this.eng.request_track(download.clone());
                             cx.notify();
                         }))
                         .into_any_element()
@@ -383,8 +388,8 @@ impl Player {
                 list = list.child(
                     div()
                         .id(("sr", ix))
-                        .when(self.selected_download(&Job::from_upload(r)).is_some(), |d| d.bg(selected_bg()))
-                        .on_mouse_down(gpui::MouseButton::Right, self.remote_click(Job::from_upload(r), cx))
+                        .when(self.selected_download(&row).is_some(), |d| d.bg(selected_bg()))
+                        .on_mouse_down(gpui::MouseButton::Right, self.remote_click(row, cx))
                         .flex()
                         .items_center()
                         .gap(px(12.))
@@ -397,18 +402,14 @@ impl Player {
                         .hover(|s| s.bg(hover()))
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                             if ev.modifiers().control {
-                                if let Some(item) = this.eng.search_results.get(ix) {
-                                    this.toggle_download(Job::from_upload(item), cx);
-                                }
+                                this.toggle_download(play.clone(), cx);
                                 return;
                             }
                             this.row_picked = true;
                             this.eng.search_state.select(Some(ix));
-                            if let Some(item) = this.eng.search_results.get(ix) {
-                                let mut job = Job::from_upload(item);
-                                job.play = true;
-                                this.eng.request_track(job);
-                            }
+                            let mut job = play.clone();
+                            job.play = true;
+                            this.eng.request_track(job);
                             cx.notify();
                         }))
                         .child(match thumb {

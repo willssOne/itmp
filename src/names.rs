@@ -124,6 +124,13 @@ fn artist_parts(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// A shared guest credit alone does not identify a recording.
+pub fn same_lead(a: &str, b: &str) -> bool {
+    let a = artist_parts(a);
+    let b = artist_parts(b);
+    !a.is_empty() && a.first() == b.first()
+}
+
 pub fn same_artist(a: &str, b: &str) -> bool {
     let pb = artist_parts(b);
     artist_parts(a).iter().any(|p| pb.contains(p))

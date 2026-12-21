@@ -523,7 +523,11 @@ pub fn clean_artist_name(raw: &str) -> String {
     s
 }
 
-/// Strict lookup: same source video, or the same cleaned title by the same artist.
+/// Only metadata-only requests may fall back to title and artist.
+pub fn duration_matches(a: u64, b: u64) -> bool {
+    a == 0 || b == 0 || a.abs_diff(b) <= (a.min(b) / 20).clamp(2, 8)
+}
+
 pub fn find_cached_track(
     lib: &Library,
     title: &str,
@@ -532,9 +536,9 @@ pub fn find_cached_track(
     source_id: Option<&str>,
 ) -> Option<String> {
     if let Some(id) = source_id {
-        if let Some(e) = lib.entries.values().find(|e| e.source_id.as_deref() == Some(id)) {
-            return Some(e.filename.clone());
-        }
+        return lib.entries.values()
+            .filter(|e| !id.is_empty() && e.source_id.as_deref() == Some(id))
+            .map(|e| e.filename.clone()).min();
     }
     let want = crate::names::title_key(title, artist);
     if want.is_empty() {
@@ -543,18 +547,18 @@ pub fn find_cached_track(
     lib.entries
         .values()
         .filter(|e| crate::names::title_key(&e.title, &e.artist) == want)
-        .filter(|e| artist.trim().is_empty() || crate::names::same_artist(&e.artist, artist))
+        .filter(|e| crate::names::same_lead(&e.artist, artist))
+        .filter(|e| duration_matches(duration_sec, e.duration_sec))
         .map(|e| {
             let gap = if duration_sec > 0 && e.duration_sec > 0 {
                 duration_sec.abs_diff(e.duration_sec)
             } else {
                 0
             };
-            (gap, &e.filename)
+            (duration_sec > 0 && e.duration_sec == 0, gap, &e.filename)
         })
-        .filter(|(gap, _)| *gap <= 20)
         .min()
-        .map(|(_, f)| f.clone())
+        .map(|(_, _, f)| f.clone())
 }
 
 pub fn fmt_mb(bytes: u64) -> String {
@@ -582,4 +586,20 @@ fn prune_preserves_downloads_and_removes_playback_cache() {
     assert_eq!(prune_lru(&dir, &mut lib, 50), (1, 100));
     assert!(lib.entries.contains_key("saved.opus"));
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn explicit_recordings_never_fall_back_to_a_nearby_title() {
+    let mut lib = Library::default();
+    let entry: TrackEntry = serde_json::from_value(serde_json::json!({
+        "filename": "one.opus", "title": "Video Games", "artist": "Lana Del Rey",
+        "duration_sec": 284, "source_id": "one", "size_bytes": 100, "last_used": 0
+    })).unwrap();
+    lib.entries.insert(entry.filename.clone(), entry);
+    let lookup = |artist, duration, id| find_cached_track(&lib, "Video Games", artist, duration, id);
+    assert_eq!(lookup("Lana Del Rey", 284, Some("one")).as_deref(), Some("one.opus"));
+    assert_eq!(lookup("Lana Del Rey", 284, Some("two")), None);
+    assert_eq!(lookup("Lana Del Rey", 270, None), None);
+    assert_eq!(lookup("Other feat. Lana Del Rey", 284, None), None);
+    assert_eq!(lookup("Lana Del Rey", 282, None).as_deref(), Some("one.opus"));
 }

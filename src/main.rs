@@ -315,6 +315,7 @@ struct Job {
     id: u64,
     /// A direct audio URL, or `audiosearch:` to let the downloader pick the best official audio track.
     source: String,
+    source_id: Option<String>,
     title: String,
     artist: String,
     album: String,
@@ -339,6 +340,18 @@ struct ImportGroup {
 }
 
 impl Job {
+    fn same_recording(&self, other: &Self) -> bool {
+        match (&self.source_id, &other.source_id) {
+            (Some(a), Some(b)) => !a.is_empty() && a == b,
+            (None, None) => self.source == other.source
+                && self.title.eq_ignore_ascii_case(&other.title)
+                && self.artist.eq_ignore_ascii_case(&other.artist)
+                && self.album.eq_ignore_ascii_case(&other.album)
+                && cache::duration_matches(self.duration_sec, other.duration_sec),
+            _ => false,
+        }
+    }
+
     fn merge_actions(&mut self, other: &Self) {
         self.keep |= other.keep;
         self.liked |= other.liked;
@@ -363,6 +376,7 @@ impl Job {
         let (title, artist) = item.song_name();
         Job {
             source: item.source_url(),
+            source_id: Some(item.id.clone()),
             title,
             artist,
             album: item.album.clone(),
@@ -386,6 +400,7 @@ impl Job {
         download_and_cache_track(
             dir,
             &self.source,
+            self.source_id.as_deref(),
             &self.title,
             &self.artist,
             &self.album,
@@ -936,15 +951,14 @@ impl App {
             .get(&names::title_key(title, artist))
             .map(|found| {
                 found.iter().any(|(a, d)| {
-                    (artist.trim().is_empty() || names::same_artist(a, artist))
-                        && (secs == 0 || *d == 0 || secs.abs_diff(*d) <= 20)
+                    names::same_lead(a, artist) && cache::duration_matches(secs, *d)
                 })
             })
             .unwrap_or(false)
     }
 
     fn find_saved(&self, job: &Job) -> Option<String> {
-        let id = job.source.split_once("watch?v=").map(|(_, id)| id);
+        let id = job.source_id.as_deref();
         cache::find_cached_track(&self.lib, &job.title, &job.artist, job.duration_sec, id)
     }
 
@@ -994,7 +1008,7 @@ impl App {
             self.play_when_ready = Some(job.id);
         }
         if let Some(active) = self.active_job.as_mut() {
-            if active.source == job.source && active.label() == job.label() {
+            if active.same_recording(&job) {
                 active.merge_actions(&job);
                 if job.play {
                     self.play_when_ready = Some(active.id);
@@ -1002,9 +1016,17 @@ impl App {
                 return;
             }
         }
-        let same = |j: &Job| j.source == job.source && j.label() == job.label();
-        if let Some(old) = self.jobs.iter().position(same).and_then(|i| self.jobs.remove(i)) {
-            job.merge_actions(&old);
+        let same = |j: &Job| j.same_recording(&job);
+        if let Some(i) = self.jobs.iter().position(same) {
+            // Keep the queued ID so a second Save click cannot lose pending playback.
+            let queued = &mut self.jobs[i];
+            queued.merge_actions(&job);
+            if job.play {
+                self.play_when_ready = Some(queued.id);
+                let promoted = self.jobs.remove(i).unwrap();
+                self.jobs.push_front(promoted);
+            }
+            return;
         }
         let waiting = self.active_job.is_some();
         let label = job.label();
@@ -7059,6 +7081,7 @@ fn main() {
                         match download_and_cache_track(
                             &dir,
                             "audiosearch:",
+                            None,
                             &tr.title,
                             &tr.artist,
                             &tr.album,
@@ -7106,6 +7129,7 @@ fn main() {
                             match download_and_cache_track(
                                 &dir,
                                 "audiosearch:",
+                                None,
                                 &tr.title,
                                 &tr.artist,
                                 &tr.album,
@@ -7137,6 +7161,7 @@ fn main() {
                             match download_and_cache_track(
                                 &dir,
                                 &url,
+                                Some(&item.id),
                                 &title,
                                 &artist,
                                 &item.album,
@@ -7178,6 +7203,7 @@ fn main() {
                     match download_and_cache_track(
                         &dir,
                         &url,
+                        Some(&first.id),
                         &title,
                         &artist,
                         &first.album,

@@ -1198,8 +1198,9 @@ impl Player {
 
     /// A popular song that isn't in the library: click downloads and plays it.
     fn online_top_row(&self, ix: usize, tr: &crate::downloader::SpotifyTrackSpec, cx: &mut Context<Self>) -> AnyElement {
-        let queued = self.eng.jobs.iter().any(|j| j.title.eq_ignore_ascii_case(&tr.title) && j.artist.eq_ignore_ascii_case(&tr.artist))
-            || self.eng.active_job.as_ref().is_some_and(|j| j.title.eq_ignore_ascii_case(&tr.title) && j.artist.eq_ignore_ascii_case(&tr.artist));
+        let spec = crate::Job::from_spec(tr, None);
+        let queued = self.eng.jobs.iter().any(|j| j.same_recording(&spec))
+            || self.eng.active_job.as_ref().is_some_and(|j| j.same_recording(&spec));
         let art = match tr.cover_url.as_deref().and_then(|u| self.eng.thumbs.get(&format!("url:{u}")).cloned()) {
             Some(p) => img(p).size(px(40.)).rounded(px(5.)).object_fit(ObjectFit::Cover).into_any_element(),
             None => art_placeholder(40., 5.).into_any_element(),

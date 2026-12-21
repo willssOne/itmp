@@ -1080,7 +1080,7 @@ impl Player {
         e.queue.front().hash(&mut h);
         e.lib.entries.len().hash(&mut h);
         e.busy.hash(&mut h);
-        e.active_job.is_some().hash(&mut h);
+        e.active_job.as_ref().map(|j| j.id).hash(&mut h);
         crate::jobs::sig().hash(&mut h);
         e.jobs.len().hash(&mut h);
         e.search_results.len().hash(&mut h);
