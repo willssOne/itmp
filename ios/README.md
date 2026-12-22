@@ -78,6 +78,19 @@ Ogg, WMA, MKA, MP4 and MKV audio is converted to AAC in a temporary M4A
 file. Originals stay on the PC. This is a one-way copy, with no deletion
 or automatic synchronization. The + button also imports audio from Files.
 
+## Cinema on iPhone
+
+Tap Cinema in the full player. Tap the picture to show the controls, then use
+the arrows beside the scene name to step through 17 scenes. Tap the name to
+select one or return to Auto. Auto uses the song and lyric pacing to change
+scenes between phrases. Footage keeps the original moving cover.
+
+The film menu sets lyric style, color treatment and widescreen bars. Choices
+carry over between tracks. The iPhone scenes use mobile Metal effects inspired
+by the desktop scenes. They follow the playback clock, respond to bass, and
+respect Reduce Motion. Songs without timed lyrics show the title and artist
+over the scene while the player looks for lyrics.
+
 ## Pear Music 2.2
 
 Cinema is a port of the desktop "Edit" look: the cover is the footage (blurred
