@@ -10,11 +10,13 @@ mod bar;
 mod browse;
 mod cover;
 mod listens;
+mod lyric_find;
 mod cinema;
 mod devices;
 mod glyphs;
 mod home;
 mod imgcache;
+mod info;
 mod input;
 mod library;
 mod lyrics;
@@ -24,6 +26,7 @@ mod panes;
 mod queue;
 mod resize;
 mod settings;
+mod smart_sheet;
 mod stats;
 mod studio;
 mod style;
@@ -204,6 +207,9 @@ fn mode_key(m: &InputMode) -> u8 {
         InputMode::SearchResults => 9,
         InputMode::LibraryFilter => 10,
         InputMode::CommandPalette => 11,
+        InputMode::SmartPlaylist => 12,
+        InputMode::SongInfo(_) => 13,
+        InputMode::LyricFind => 14,
     }
 }
 
@@ -247,6 +253,19 @@ pub struct Player {
     filter_q: Entity<TextInput>,
     /// Lyric search box (see `render_lyric_search`).
     lyrics_q: Entity<TextInput>,
+    /// Name field of the smart playlist editor, and the rules being edited.
+    smart_name: Entity<TextInput>,
+    smart_draft: Option<smart_sheet::Draft>,
+    /// Get Info: title, artist and album fields, and the song's cached DNA.
+    info_title: Entity<TextInput>,
+    info_artist: Entity<TextInput>,
+    info_album: Entity<TextInput>,
+    info_dna: Option<crate::dna::SongDna>,
+    /// Find a song by a lyric line: the query field, the selected hit, and the hits for the query.
+    lyric_find_q: Entity<TextInput>,
+    lyric_sel: usize,
+    lyric_hits: Vec<crate::lyric_index::Hit>,
+    lyric_hits_key: (String, usize),
     /// The lyric search is open over the song's lyrics (it's always shown when there are none).
     lyrics_search_open: bool,
     /// The song the lyric search box was last prefilled for.
@@ -401,6 +420,11 @@ impl Player {
         let palette_q = cx.new(|cx| TextInput::new("Search actions, views, effects, themes…", cx));
         let filter_q = cx.new(|cx| TextInput::new("Filter", cx));
         let lyrics_q = cx.new(|cx| TextInput::new("Artist and song name", cx));
+        let smart_name = cx.new(|cx| TextInput::new("Playlist name", cx));
+        let info_title = cx.new(|cx| TextInput::new("Title", cx));
+        let lyric_find_q = cx.new(|cx| TextInput::new("A line you remember", cx));
+        let info_artist = cx.new(|cx| TextInput::new("Artist", cx));
+        let info_album = cx.new(|cx| TextInput::new("Album", cx));
         let mut subs = Vec::new();
         let search_focus = search.focus_handle(cx);
         subs.push(cx.on_focus(&search_focus, window, |_, _, cx| cx.notify()));
@@ -495,6 +519,25 @@ impl Player {
             InputEvent::Down => window.focus(&this.focus),
             InputEvent::Up => {}
         }));
+        subs.push(cx.subscribe_in(&lyric_find_q, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Submit(_) => this.play_lyric_hit(cx),
+            InputEvent::Cancel => {
+                this.close_modal(cx);
+                window.focus(&this.focus);
+            }
+            InputEvent::Up => {
+                this.lyric_sel = this.lyric_sel.saturating_sub(1);
+                cx.notify();
+            }
+            InputEvent::Down => {
+                this.lyric_sel = (this.lyric_sel + 1).min(this.lyric_hits.len().saturating_sub(1));
+                cx.notify();
+            }
+            InputEvent::Changed(_) => {
+                this.lyric_sel = 0;
+                cx.notify();
+            }
+        }));
         subs.push(cx.subscribe_in(&lyrics_q, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit(q) => this.start_lyric_search(q, cx),
             InputEvent::Cancel => {
@@ -546,6 +589,16 @@ impl Player {
             palette_q,
             filter_q,
             lyrics_q,
+            smart_name,
+            smart_draft: None,
+            info_title,
+            info_artist,
+            info_album,
+            info_dna: None,
+            lyric_find_q,
+            lyric_sel: 0,
+            lyric_hits: Vec::new(),
+            lyric_hits_key: (String::new(), 0),
             lyrics_search_open: false,
             lyrics_q_file: None,
             view_epoch: 0,
@@ -881,6 +934,8 @@ impl Player {
         self.pending_jobs.clear();
         self.pending_files.clear();
         self.popover_pending_file = None;
+        self.smart_draft = None;
+        self.info_dna = None;
         cx.notify();
     }
 
@@ -1260,6 +1315,35 @@ impl Player {
                     self.open_ctx_menu(f, gpui::point(px(700.), px(300.)), cx);
                 }
             }
+            // Opens the lyric finder (type after it with `typ:`).
+            "lyricfind" => {
+                self.eng.ensure_lyric_index();
+                self.eng.input_mode = InputMode::LyricFind;
+            }
+            // Get Info for the playing song; `rate:4` rates it.
+            "info" => {
+                if let Some(f) = self.eng.player.current_file.clone() {
+                    self.eng.input_mode = InputMode::SongInfo(f);
+                }
+            }
+            "rate" => {
+                if let (Some(f), Ok(n)) = (self.eng.player.current_file.clone(), arg.parse::<u8>()) {
+                    self.eng.set_rating(&f, n);
+                }
+            }
+            // Smart playlist editor sheet, or a preset saved as a smart playlist (`smartmk:Loved`).
+            "smartnew" => self.open_smart_editor(None, cx),
+            "smartmk" => {
+                if let Some((label, rules)) = crate::smart::preset(arg) {
+                    self.eng.save_smart_playlist(None, label, rules);
+                }
+            }
+            // Song Radio from the playing song (the queue fills in the background).
+            "radio" => {
+                if let Some(f) = self.eng.player.current_file.clone() {
+                    self.eng.start_song_radio(&f);
+                }
+            }
             "mixedit" => self.mix_test_open(cx),
             "more" => self.open_popover(overlays::PopKind::More, gpui::point(px(1300.), px(60.)), cx),
             "pl" => self.go(View::Playlist(arg.parse().unwrap_or(0)), cx),
@@ -1335,6 +1419,9 @@ impl Player {
         let mut changed = self.eng.poll_worker();
         self.poll_while_buffering(cx);
         self.eng.tick_playback();
+        if crate::mpris::take_raise() {
+            window.activate_window();
+        }
         self.thumbs.pump(&self.eng, cx);
         self.panel_woken |= self.eng.player.current_file.is_some();
         changed |= self.show_stats;
@@ -1436,6 +1523,9 @@ impl Player {
         let mut changed = self.eng.poll_worker();
         self.eng.tick_playback();
         changed |= self.show_stats;
+        if crate::mpris::take_raise() {
+            window.activate_window();
+        }
         changed |= self.listens.pump();
         changed |= !self.test_steps.is_empty() && Instant::now() >= self.test_next;
         changed |= self.ui_sig() != self.ui_sig;
@@ -1865,6 +1955,21 @@ impl Player {
                 window.focus(&self.prompt.focus_handle(cx));
             } else {
                 match self.eng.input_mode {
+                    InputMode::SmartPlaylist => window.focus(&self.smart_name.focus_handle(cx)),
+                    InputMode::LyricFind => {
+                        self.reset_lyric_find(cx);
+                        window.focus(&self.lyric_find_q.focus_handle(cx));
+                    }
+                    InputMode::SongInfo(_) => {
+                        let file = match &self.eng.input_mode {
+                            InputMode::SongInfo(f) => Some(f.clone()),
+                            _ => None,
+                        };
+                        if let Some(f) = file {
+                            self.load_song_info(&f, cx);
+                        }
+                        window.focus(&self.info_title.focus_handle(cx));
+                    }
                     InputMode::CommandPalette => {
                         self.eng.input_buf.clear();
                         self.palette_q.update(cx, |i, cx| i.set_text("", cx));

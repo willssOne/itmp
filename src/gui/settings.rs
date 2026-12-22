@@ -503,12 +503,25 @@ impl Player {
                     })),
             )
             .child(
-                row_switch("static-bg", "Still artwork background", Some("Stops the blurred album art behind the player from drifting".into()), ui.static_backdrop)
+                row_switch("static-bg", "Still artwork background", Some("Stops the cover's colours behind the Full Player from moving".into()), ui.static_backdrop)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.eng.edit(|lib| lib.ui.static_backdrop = !lib.ui.static_backdrop);
                         cx.notify();
                     })),
             );
+
+        let notify = group_card().child(
+            row_switch(
+                "notify-song",
+                "Song change notifications",
+                Some("Shows a desktop notification with the cover when a new song starts".into()),
+                ui.notify_song,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.eng.edit(|lib| lib.ui.notify_song = !lib.ui.notify_song);
+                cx.notify();
+            })),
+        );
 
         div()
             .flex()
@@ -517,6 +530,7 @@ impl Player {
             .child(described("Visualizer", "The animation on the EQ & Visualizer page", div().flex().flex_col().child(viz).child(rainbow)))
             .child(section("Cinema", cinema))
             .child(section("Motion", motion))
+            .when(cfg!(target_os = "linux"), |d| d.child(section("Notifications", notify)))
     }
 
     /// Theme presets, album-art colour and Monochrome are one choice: picking one turns the others off.

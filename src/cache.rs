@@ -39,6 +39,12 @@ pub struct TrackEntry {
     /// Stable provider page for an online song. Never store signed media URLs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<String>,
+    /// Star rating, 0 = unrated, up to 5.
+    #[serde(default)]
+    pub rating: u8,
+    /// When the song entered the library (unix seconds); 0 = unknown.
+    #[serde(default)]
+    pub added: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +54,9 @@ pub struct Playlist {
     /// A picture, GIF or video loop chosen for it (see `plcover.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<crate::plcover::PlaylistCover>,
+    /// Rules for a smart playlist; its songs come from the library, not from `tracks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart: Option<crate::smart::SmartRules>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +165,9 @@ pub struct UiPrefs {
     /// Web listen counts (ListenBrainz / Last.fm) next to songs.
     #[serde(default)]
     pub hide_listen_counts: bool,
+    /// Desktop notification with the cover when a new song starts (Linux, via notify-send).
+    #[serde(default)]
+    pub notify_song: bool,
     /// What was playing last time, so Home can offer to pick up where you left off.
     #[serde(default)]
     pub session: Option<SavedSession>,
@@ -350,6 +362,14 @@ fn read_index_only(dir: &Path) -> Library {
 fn read_and_sync(dir: &Path) -> (Library, bool) {
     let mut lib = read_index_only(dir);
     let mut dirty = false;
+    // Songs from before "added" existed: the file's modification time is the closest date.
+    for e in lib.entries.values_mut().filter(|e| e.added == 0) {
+        let mtime = fs::metadata(dir.join(&e.filename)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        if let Some(d) = mtime {
+            e.added = d.as_secs();
+            dirty = true;
+        }
+    }
     // Keep previously imported albums even when an older index lacks the download flag.
     for pl in &lib.playlists {
         for file in &pl.tracks {
@@ -428,6 +448,8 @@ fn read_and_sync(dir: &Path) -> (Library, bool) {
                     play_count: 0,
                     source_id: None,
                     stream: None,
+                    rating: 0,
+                    added: mtime,
                 }
             }
         };
@@ -555,7 +577,7 @@ pub fn prune_lru(dir: &Path, lib: &mut Library, max_bytes: u64) -> (usize, u64) 
 
 pub fn add_track_to_playlist(lib: &mut Library, playlist_name: &str, filename: &str) {
     if let Some(pl) = lib.playlists.iter_mut().find(|p| p.name.eq_ignore_ascii_case(playlist_name)) {
-        if !pl.tracks.iter().any(|t| t == filename) {
+        if pl.smart.is_none() && !pl.tracks.iter().any(|t| t == filename) {
             pl.tracks.push(filename.to_string());
         }
     } else {
@@ -563,6 +585,7 @@ pub fn add_track_to_playlist(lib: &mut Library, playlist_name: &str, filename: &
             name: playlist_name.to_string(),
             tracks: vec![filename.to_string()],
             cover: None,
+            smart: None,
         });
     }
 }

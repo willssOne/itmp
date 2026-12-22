@@ -22,11 +22,15 @@ mod gui;
 mod lyrics;
 mod mem;
 mod metacache;
+mod mpris;
+mod lyric_index;
 mod names;
+mod notify;
 #[cfg(target_os = "linux")]
 mod native_audio;
 mod player;
 mod qol;
+mod radio;
 mod repair;
 mod scrobble;
 mod spotify;
@@ -34,6 +38,7 @@ mod stats;
 mod surround;
 mod search;
 mod songart;
+mod smart;
 mod sync;
 mod tempo;
 mod transitions;
@@ -270,6 +275,12 @@ enum InputMode {
     SearchResults,
     LibraryFilter,
     CommandPalette,
+    /// The smart playlist editor sheet (GUI only).
+    SmartPlaylist,
+    /// Get Info for one song (GUI only).
+    SongInfo(String),
+    /// Find a song by a line of its lyrics (GUI only).
+    LyricFind,
 }
 
 enum WorkerMsg {
@@ -317,6 +328,12 @@ enum WorkerMsg {
     ScrobbleDone(scrobble::ScrobbleResult),
     /// A transport command from a paired phone (Pear Music Connect).
     Remote(connect::RemoteCmd),
+    /// A media key, playerctl or bar widget request (MPRIS).
+    Mpris(mpris::Cmd),
+    /// Song Radio finished: the request id and the songs to queue.
+    RadioReady(u64, Vec<String>),
+    /// The lyric index is ready for this many library songs.
+    LyricIndexReady(usize, std::sync::Arc<lyric_index::Index>),
 }
 
 /// One song waiting to be downloaded.
@@ -438,6 +455,9 @@ enum ButtonAction {
     Shuffle,
     Repeat,
     Like,
+    SongRadio,
+    SongInfo,
+    FindLyric,
     VolDown,
     VolUp,
     Import,
@@ -743,6 +763,13 @@ struct App {
     pub lyric_search_busy: bool,
     pub lyric_search_error: Option<String>,
     lyric_search_req: u64,
+    /// Latest Song Radio request; older results are ignored.
+    radio_req: u64,
+    /// Lyric index for "find a song by a line"; built on a thread the first time it is needed.
+    lyric_index: Option<std::sync::Arc<lyric_index::Index>>,
+    /// Library size the index was built for; a different size means it is stale.
+    lyric_index_for: usize,
+    lyric_index_busy: bool,
 
     status: String,
     status_at: Instant,
@@ -767,6 +794,13 @@ impl App {
             let tx = tx.clone();
             connect::init(&lib, move |cmd| {
                 let _ = tx.send(WorkerMsg::Remote(cmd));
+            });
+        }
+        {
+            // Media keys and playerctl (Linux). Silently off without a session bus.
+            let tx = tx.clone();
+            mpris::init(move |cmd| {
+                let _ = tx.send(WorkerMsg::Mpris(cmd));
             });
         }
         let mut sidebar_state = ListState::default();
@@ -935,6 +969,10 @@ impl App {
             lyric_search_busy: false,
             lyric_search_error: None,
             lyric_search_req: 0,
+            radio_req: 0,
+            lyric_index: None,
+            lyric_index_for: 0,
+            lyric_index_busy: false,
             hits: HitAreas::default(),
             mouse_pos: (0, 0),
             last_click: None,
@@ -1059,6 +1097,10 @@ impl App {
         self.lib = lib;
         if len_changed {
             self.index_saved();
+        }
+        // A smart playlist on screen follows the library: liking or rating a song updates it.
+        if self.in_smart_view() {
+            self.rebuild_track_list();
         }
         out
     }
@@ -1438,6 +1480,7 @@ impl App {
                     qol::SortOrder::Duration => {
                         eb.duration_sec.cmp(&ea.duration_sec).then_with(|| a.cmp(b))
                     }
+                    qol::SortOrder::Rating => eb.rating.cmp(&ea.rating).then_with(|| a.cmp(b)),
                     qol::SortOrder::MostPlayed => eb
                         .play_count
                         .cmp(&ea.play_count)
@@ -1473,7 +1516,10 @@ impl App {
                 .lib
                 .playlists
                 .get(*idx)
-                .map(|p| p.tracks.clone())
+                .map(|p| match &p.smart {
+                    Some(rules) => smart::evaluate(&self.lib.entries, rules, cache::now_ts()),
+                    None => p.tracks.clone(),
+                })
                 .unwrap_or_default(),
             View::Search
             | View::Stats
@@ -1560,6 +1606,9 @@ impl App {
                 let j = self.next_rand(i + 1);
                 pool.swap(i, j);
             }
+            // No artist twice in a row when another song fits about as well.
+            let lib = &self.lib;
+            let pool = qol::spread_by_key(pool, |f| lib.entries.get(f).map(|e| e.artist.to_lowercase()).unwrap_or_default(), 8);
             self.upcoming = pool.into();
         } else if let Some(cur) = current_file {
             if let Some(pos) = pool.iter().position(|x| x == cur) {
@@ -2066,7 +2115,7 @@ impl App {
         }
         let n = tracks.len();
         let name = name.to_string();
-        self.edit(|lib| lib.playlists.push(Playlist { name, tracks, cover: None }));
+        self.edit(|lib| lib.playlists.push(Playlist { name, tracks, cover: None, smart: None }));
         n
     }
 
@@ -2098,6 +2147,24 @@ impl App {
         self.start_playback(fname, record_history, rebuild_up, None);
     }
 
+    /// Desktop notification for a new song, with its cover (Linux, through notify-send).
+    fn notify_now_playing(&self, fname: &str) {
+        let Some(e) = self.lib.entries.get(fname) else { return };
+        let title = if e.title.trim().is_empty() { cache::pretty_title_from_filename(fname) } else { e.title.clone() };
+        let body = match (e.artist.trim(), e.album.trim()) {
+            ("", "") => String::new(),
+            (a, "") => a.to_string(),
+            ("", b) => b.to_string(),
+            (a, b) => format!("{a} · {b}"),
+        };
+        let icon = self
+            .cover_path_for(fname)
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "audio-x-generic".into());
+        notify::now_playing(&title, &body, &icon);
+    }
+
     fn start_playback(&mut self, fname: &str, record_history: bool, rebuild_up: bool, stream: Option<stream::Stream>) {
         let online = stream.is_some();
         let fade = self.xf.pending.take();
@@ -2126,6 +2193,9 @@ impl App {
         // Lyrics first, so the filter is in place before the first sample plays.
         self.refresh_lyrics_for(fname);
         self.refresh_cover_accent(Some(fname));
+        if record_history && self.lib.ui.notify_song {
+            self.notify_now_playing(fname);
+        }
         let play_path = stream.as_ref().map(|s| s.url.clone()).unwrap_or_else(|| self.playback_path(fname));
         let surround_layout = surround::target_layout();
         let encoding_51 = if !online && self.lib.surround_51
@@ -2506,12 +2576,74 @@ impl App {
         self.set_notice(format!("Added to playlist '{name}'"));
     }
 
+    /// True when the open view is a smart playlist.
+    fn in_smart_view(&self) -> bool {
+        matches!(self.view, View::Playlist(i) if self.lib.playlists.get(i).is_some_and(|p| p.smart.is_some()))
+    }
+
+    /// Creates a smart playlist, or sets the name and rules of playlist `editing`.
+    fn save_smart_playlist(&mut self, editing: Option<usize>, name: &str, rules: smart::SmartRules) -> bool {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return false;
+        }
+        let taken = self.lib.playlists.iter().enumerate().any(|(i, p)| Some(i) != editing && p.name.eq_ignore_ascii_case(&name));
+        if taken {
+            self.set_notice(format!("A playlist named '{name}' already exists"));
+            return false;
+        }
+        match editing {
+            Some(i) => self.edit(|lib| {
+                if let Some(p) = lib.playlists.get_mut(i) {
+                    p.name = name.clone();
+                    p.smart = Some(rules);
+                }
+            }),
+            None => {
+                self.edit(|lib| lib.playlists.push(Playlist { name: name.clone(), tracks: Vec::new(), cover: None, smart: Some(rules) }));
+                self.view = View::Playlist(self.lib.playlists.len() - 1);
+                self.rebuild_track_list();
+            }
+        }
+        self.set_notice(format!("Smart playlist '{name}' saved"));
+        true
+    }
+
+    /// Saves the title, artist and album edited in Get Info.
+    fn save_song_info(&mut self, file: &str, title: &str, artist: &str, album: &str) {
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            self.set_notice("A song needs a title");
+            return;
+        }
+        let (artist, album) = (artist.trim().to_string(), album.trim().to_string());
+        self.edit(|lib| {
+            if let Some(e) = lib.entries.get_mut(file) {
+                e.title = title;
+                e.artist = artist;
+                e.album = album;
+            }
+        });
+        self.set_notice("Song info saved");
+    }
+
+    /// Sets a song's star rating, 0..=5 (0 clears it).
+    fn set_rating(&mut self, file: &str, stars: u8) {
+        let stars = stars.min(5);
+        self.edit(|lib| {
+            if let Some(e) = lib.entries.get_mut(file) {
+                e.rating = stars;
+            }
+        });
+        self.set_notice(if stars == 0 { "Rating cleared".to_string() } else { format!("Rated {stars} of 5") });
+    }
+
     fn create_playlist(&mut self, name: &str) -> bool {
         let name = name.trim().to_string();
         if name.is_empty() {
             return false;
         }
-        self.edit(|lib| lib.playlists.push(Playlist { name: name.clone(), tracks: Vec::new(), cover: None }));
+        self.edit(|lib| lib.playlists.push(Playlist { name: name.clone(), tracks: Vec::new(), cover: None, smart: None }));
         self.set_notice(format!("Created playlist '{name}'"));
         true
     }
@@ -2520,11 +2652,18 @@ impl App {
         let Some(pl_name) = self.lib.playlists.get(pl_idx).map(|p| p.name.clone()) else {
             return;
         };
+        if self.lib.playlists[pl_idx].smart.is_some() {
+            self.set_notice(format!("'{pl_name}' fills itself from its rules"));
+            return;
+        }
         self.edit(|lib| add_track_to_playlist(lib, &pl_name, fname));
         self.set_notice(format!("Added to playlist '{pl_name}'"));
     }
 
     fn remove_file_from_playlist(&mut self, pl_idx: usize, fname: &str) {
+        if self.lib.playlists.get(pl_idx).is_some_and(|p| p.smart.is_some()) {
+            return;
+        }
         let removed = self.edit(|lib| match lib.playlists.get_mut(pl_idx) {
             Some(pl) => match pl.tracks.iter().position(|x| x == fname) {
                 Some(i) => {
@@ -3499,6 +3638,9 @@ impl App {
             all.push(("EQ".into(), format!("EQ Preset: {}", p.name), ButtonAction::EqPreset(idx)));
         }
 
+        all.push(("PLAY".into(), "Song Radio: songs like the current song".into(), ButtonAction::SongRadio));
+        all.push(("PLAY".into(), "Get Info: current song".into(), ButtonAction::SongInfo));
+        all.push(("LIB".into(), "Find Song by Lyric…".into(), ButtonAction::FindLyric));
         let query = self.input_buf.trim();
         if query.is_empty() {
             return all;
@@ -3689,6 +3831,138 @@ impl App {
         }
     }
 
+    /// Builds the lyric index on a background thread if the library changed since the last one.
+    fn ensure_lyric_index(&mut self) {
+        let size = self.lib.entries.len();
+        if self.lyric_index_busy || (self.lyric_index.is_some() && self.lyric_index_for == size) {
+            return;
+        }
+        self.lyric_index_busy = true;
+        let dir = self.dir.clone();
+        let files: Vec<String> = self.lib.entries.keys().cloned().collect();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let index = lyric_index::build(&dir, &files);
+            let _ = tx.send(WorkerMsg::LyricIndexReady(size, std::sync::Arc::new(index)));
+        });
+    }
+
+    /// Song Radio: plays `seed` and queues songs that sound like it. Analysis and ranking run on
+    /// a background thread; the queue fills in when they finish.
+    fn start_song_radio(&mut self, seed: &str) {
+        let Some(seed_entry) = self.lib.entries.get(seed).cloned() else { return };
+        self.play_filename(seed, true);
+        self.radio_req += 1;
+        let req = self.radio_req;
+        let dir = self.dir.clone();
+        let follows = radio::follows(&self.stats.events, seed);
+        let hidden: HashSet<String> = self.lib.ui.hidden.iter().cloned().collect();
+        let candidates: Vec<(String, String, String, u32)> = self
+            .lib
+            .entries
+            .values()
+            .filter(|e| e.filename != seed && !hidden.contains(&e.filename))
+            .map(|e| (e.filename.clone(), e.artist.clone(), e.album.clone(), e.play_count))
+            .collect();
+        let seed_file = seed.to_string();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let seed_song = radio::Song {
+                file: seed_file.clone(),
+                artist: seed_entry.artist.clone(),
+                album: seed_entry.album.clone(),
+                plays: seed_entry.play_count,
+                follows: 0,
+                dna: dna::load_or_analyze(&dir, &seed_file),
+            };
+            let songs = candidates.into_iter().filter(|c| dir.join(&c.0).is_file()).map(|(file, artist, album, plays)| {
+                radio::Song {
+                    follows: follows.get(&file).copied().unwrap_or(0),
+                    dna: dna::load_cached(&dir, &file),
+                    file,
+                    artist,
+                    album,
+                    plays,
+                }
+            });
+            let list = radio::pick(&seed_song, songs, radio::RADIO_LEN);
+            let _ = tx.send(WorkerMsg::RadioReady(req, list));
+        });
+        self.set_notice("Song Radio: finding songs like this…");
+    }
+
+    /// Applies a media key, playerctl or bar widget request (MPRIS).
+    fn mpris_control(&mut self, cmd: mpris::Cmd) {
+        use mpris::{Cmd, LoopStatus};
+        match cmd {
+            Cmd::Play => self.remote_control(connect::RemoteCmd::Play),
+            Cmd::Pause | Cmd::Stop => self.remote_control(connect::RemoteCmd::Pause),
+            Cmd::PlayPause => self.toggle_play_or_start(),
+            Cmd::Next => self.play_next(false),
+            Cmd::Previous => self.play_prev(),
+            Cmd::SeekBy(d) => {
+                let target = (self.smooth_pos + d).max(0.0);
+                self.remote_control(connect::RemoteCmd::Seek(target));
+            }
+            Cmd::SeekTo(secs) => self.remote_control(connect::RemoteCmd::Seek(secs.max(0.0))),
+            Cmd::Volume(v) => self.set_volume_saved(i32::from(v)),
+            Cmd::Shuffle(on) => {
+                if on != self.shuffle {
+                    self.shuffle = on;
+                    let cur = self.player.current_file.clone();
+                    self.rebuild_upcoming(cur.as_deref());
+                }
+            }
+            Cmd::Loop(l) => {
+                self.repeat = match l {
+                    LoopStatus::Off => RepeatMode::Off,
+                    LoopStatus::Track => RepeatMode::One,
+                    LoopStatus::Playlist => RepeatMode::All,
+                };
+                let cur = self.player.current_file.clone();
+                self.rebuild_upcoming(cur.as_deref());
+            }
+            Cmd::Raise => mpris::request_raise(),
+        }
+    }
+
+    /// What the MPRIS bus reports. `mpris::publish` calls this only a few times a second.
+    fn mpris_snapshot(&self) -> mpris::Snapshot {
+        use mpris::{LoopStatus, PlayState};
+        let file = self.player.current_file.clone();
+        let entry = file.as_deref().and_then(|f| self.lib.entries.get(f));
+        let title = entry
+            .map(|e| e.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| file.as_deref().map(cache::pretty_title_from_filename))
+            .unwrap_or_default();
+        mpris::Snapshot {
+            title,
+            artist: entry.map(|e| e.artist.clone()).unwrap_or_default(),
+            album: entry.map(|e| e.album.clone()).unwrap_or_default(),
+            cover: file.as_deref().and_then(|f| self.cover_path_for(f)),
+            length: if self.pb.dur > 0.0 {
+                self.pb.dur
+            } else {
+                entry.map_or(0.0, |e| e.duration_sec as f64)
+            },
+            position: self.smooth_pos,
+            state: match (self.pb.active, self.pb.paused) {
+                (false, _) => PlayState::Stopped,
+                (true, true) => PlayState::Paused,
+                (true, false) => PlayState::Playing,
+            },
+            volume: self.player.volume.clamp(0, 100) as u8,
+            shuffle: self.shuffle,
+            loop_status: match self.repeat {
+                RepeatMode::Off => LoopStatus::Off,
+                RepeatMode::All => LoopStatus::Playlist,
+                RepeatMode::One => LoopStatus::Track,
+            },
+            file,
+        }
+    }
+
     /// What paired phones see on `/state`. Only called when the snapshot is due (a few times a second).
     fn connect_now_playing(&self) -> connect::NowPlaying {
         let file = self.player.current_file.clone();
@@ -3804,6 +4078,7 @@ impl App {
             self.smooth_pos += err * 0.35;
         }
         connect::publish_now_playing(|| self.connect_now_playing());
+        mpris::publish(|| self.mpris_snapshot());
         if let Some(cur) = self.player.current_file.clone() {
             if self.pb.dur > 1.0 {
                 let unknown = self
@@ -3878,6 +4153,28 @@ impl App {
                 }
                 WorkerMsg::Progress(p) => self.set_notice(p),
                 WorkerMsg::Remote(cmd) => self.remote_control(cmd),
+                WorkerMsg::Mpris(cmd) => self.mpris_control(cmd),
+                WorkerMsg::LyricIndexReady(size, index) => {
+                    self.lyric_index = Some(index);
+                    self.lyric_index_for = size;
+                    self.lyric_index_busy = false;
+                }
+                WorkerMsg::RadioReady(req, list) => {
+                    if req != self.radio_req {
+                        continue;
+                    }
+                    let list: Vec<String> = list.into_iter().filter(|f| self.lib.entries.contains_key(f)).collect();
+                    if list.is_empty() {
+                        self.set_notice("Song Radio: no similar songs in the library");
+                        continue;
+                    }
+                    let n = list.len();
+                    self.queue = list.into();
+                    if matches!(self.view, View::Queue) {
+                        self.rebuild_track_list();
+                    }
+                    self.set_notice(format!("Song Radio: {n} songs queued"));
+                }
                 WorkerMsg::ThumbReady(key, path) => {
                     self.thumbs.insert(key, path);
                 }
@@ -5247,6 +5544,18 @@ impl App {
                 self.set_notice(format!("Repeat: {}", self.repeat.label()));
             }
             ButtonAction::Like => self.toggle_like(),
+            ButtonAction::FindLyric => {
+                self.ensure_lyric_index();
+                self.input_mode = InputMode::LyricFind;
+            }
+            ButtonAction::SongInfo => match self.player.current_file.clone() {
+                Some(cur) => self.input_mode = InputMode::SongInfo(cur),
+                None => self.set_notice("Play a song first to see its info"),
+            },
+            ButtonAction::SongRadio => match self.player.current_file.clone() {
+                Some(cur) => self.start_song_radio(&cur),
+                None => self.set_notice("Play a song first, then start Song Radio"),
+            },
             ButtonAction::VolDown => {
                 let v = self.player.volume - 5;
                 self.set_volume_saved(v);
@@ -6827,6 +7136,12 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                             }
                             _ => {}
                         },
+                        // The smart playlist editor is GUI-only; the terminal UI never opens it.
+                        InputMode::SmartPlaylist | InputMode::SongInfo(_) | InputMode::LyricFind => {
+                            if key.code == KeyCode::Esc {
+                                app.input_mode = InputMode::Normal;
+                            }
+                        }
                         InputMode::CommandPalette => match key.code {
                             KeyCode::Esc => {
                                 app.input_buf.clear();

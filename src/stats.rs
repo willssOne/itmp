@@ -1683,6 +1683,8 @@ mod tests {
                 play_count: 3,
                 source_id: None,
                 stream: None,
+                rating: 0,
+                added: 0,
             },
         );
         lib.entries.insert(
@@ -1702,6 +1704,8 @@ mod tests {
                 play_count: 2,
                 source_id: None,
                 stream: None,
+                rating: 0,
+                added: 0,
             },
         );
 

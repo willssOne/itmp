@@ -45,6 +45,7 @@ pub enum PaletteAct {
     Engine(ButtonAction),
     Go(View),
     NewPlaylist,
+    NewSmartPlaylist,
     FullPlayer,
     Panel(Panel),
     FocusSearch,
@@ -77,6 +78,7 @@ pub fn palette_items(p: &Player) -> Vec<PaletteItem> {
         all.push(PaletteItem { cat: "LIST", label: format!("Playlist: {}", pl.name), act: PaletteAct::Go(View::Playlist(i)) });
     }
     all.push(PaletteItem { cat: "LIB", label: "New Playlist…".into(), act: PaletteAct::NewPlaylist });
+    all.push(PaletteItem { cat: "LIB", label: "New Smart Playlist (rules)…".into(), act: PaletteAct::NewSmartPlaylist });
     all.push(PaletteItem { cat: "LIB", label: "Import Music (link, CSV, file or folder)…".into(), act: PaletteAct::Engine(ButtonAction::Import) });
     all.push(PaletteItem { cat: "LIB", label: "Link Spotify Playlist / Album…".into(), act: PaletteAct::Engine(ButtonAction::SpotifyAddUrl) });
     all.push(PaletteItem { cat: "LIB", label: "Prune Cache (free space)".into(), act: PaletteAct::Engine(ButtonAction::PruneCache) });
@@ -145,6 +147,7 @@ impl Player {
             }
             PaletteAct::Go(v) => self.go(v, cx),
             PaletteAct::NewPlaylist => self.new_playlist(None, cx),
+            PaletteAct::NewSmartPlaylist => self.open_smart_editor(None, cx),
             PaletteAct::FullPlayer => self.open_full_player(true, cx),
             PaletteAct::Panel(pn) => {
                 if self.panel() != pn {
@@ -196,6 +199,19 @@ impl Player {
             InputMode::AddToPlaylist(f) => {
                 let f = f.clone();
                 layer = layer.child(self.render_playlist_picker(f, cx));
+                any = true;
+            }
+            InputMode::SmartPlaylist => {
+                layer = layer.child(self.render_smart_sheet(cx));
+                any = true;
+            }
+            InputMode::SongInfo(f) => {
+                let f = f.clone();
+                layer = layer.child(self.render_song_info(&f, cx));
+                any = true;
+            }
+            InputMode::LyricFind => {
+                layer = layer.child(self.render_lyric_find(cx));
                 any = true;
             }
             m if super::is_prompt(m) => {
@@ -944,6 +960,27 @@ impl Player {
         menu
     }
 
+    /// Five stars in the song menu; the current rating clears when clicked again.
+    fn rating_row(file: &str, rating: u8, cx: &mut Context<Self>) -> Div {
+        let mut row = div().flex().items_center().gap(px(3.)).px(px(10.)).py(px(4.)).child(div().w(px(54.)).text_size(px(12.)).text_color(text3()).child("Rating"));
+        for k in 1..=5u8 {
+            let on = k <= rating;
+            let file = file.to_string();
+            row = row.child(
+                div()
+                    .id(("menu-star", usize::from(k)))
+                    .cursor_pointer()
+                    .child(icon(if on { "star-fill" } else { "star" }).size(px(16.)).text_color(if on { gold() } else { text3() }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ctx_menu = None;
+                        this.eng.set_rating(&file, if rating == k { 0 } else { k });
+                        cx.notify();
+                    })),
+            );
+        }
+        row
+    }
+
     fn render_ctx_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(menu) = self.ctx_menu.as_ref() else { return div().into_any_element() };
         let file = menu.file.clone();
@@ -993,6 +1030,9 @@ impl Player {
             .child(item!("m-queue", "queue", "Add to Queue", false, |this, f, cx| {
                 this.eng.enqueue(&f, false);
             }))
+            .child(item!("m-radio", "radio", "Song Radio", false, |this, f, cx| {
+                this.eng.start_song_radio(&f);
+            }))
             .child(Self::menu_sep())
             .child(item!("m-pl", "playlist", "Add to Playlist…", false, |this, f, cx| {
                 if this.eng.lib.playlists.is_empty() {
@@ -1004,6 +1044,10 @@ impl Player {
             }))
             .child(item!("m-like", if e.liked { "heart-fill" } else { "heart" }, if e.liked { "Remove from Loved" } else { "Love" }, false, |this, f, cx| {
                 this.toggle_like_file(&f, cx);
+            }))
+            .child(Self::rating_row(&file, e.rating, cx))
+            .child(item!("m-info", "info", "Get Info…", false, |this, f, _cx| {
+                this.eng.input_mode = InputMode::SongInfo(f);
             }));
         if e.stream.is_some() {
             m = m.child(item!("m-download", "download", "Download for Offline Listening", false, |this, _f, cx| {
@@ -1175,6 +1219,7 @@ impl Player {
             SortOrder::Artist,
             SortOrder::Duration,
             SortOrder::MostPlayed,
+            SortOrder::Rating,
         ]
         .into_iter()
         .enumerate()
@@ -1211,6 +1256,7 @@ impl Player {
 
     fn playlist_menu(&mut self, idx: usize, cx: &mut Context<Self>) -> Div {
         let name = self.eng.lib.playlists.get(idx).map(|p| p.name.clone()).unwrap_or_default();
+        let is_smart = self.eng.lib.playlists.get(idx).is_some_and(|p| p.smart.is_some());
         Self::menu_shell()
             .child(div().px(px(10.)).pt(px(4.)).pb(px(6.)).truncate().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(name)))
             .child(Self::menu_sep())
@@ -1233,6 +1279,12 @@ impl Player {
                 this.open_cover_editor(idx, cx);
             })))
             .child(Self::menu_sep())
+            .when(is_smart, |m| {
+                m.child(Self::menu_item("plm-rules", "sliders", "Edit Rules…", false).on_click(cx.listener(move |this, _, _, cx| {
+                    this.popover = None;
+                    this.open_smart_editor(Some(idx), cx);
+                })))
+            })
             .child(Self::menu_item("plm-del", "trash", "Delete Playlist", true).on_click(cx.listener(move |this, _, _, cx| {
                 this.popover = None;
                 this.eng.delete_playlist(idx);
@@ -1515,6 +1567,7 @@ impl Player {
                     ("Delete".into(), "Delete (or remove from playlist)"),
                     ("O".into(), "Cycle sort order"),
                     ("J".into(), "Jump to the playing song"),
+                    ("Song menu".into(), "Song Radio · Get Info · rate 1–5"),
                     (format!("{m}N / {m}O"), "New playlist / import"),
                 ],
             ),
@@ -1529,6 +1582,7 @@ impl Player {
                     (format!("{m}Shift+C"), "Cinema kinetic lyrics"),
                     (format!("{m}J"), "Downloads"),
                     (format!("{m},"), "Settings"),
+                    ("Palette".into(), "New smart playlist (rules)"),
                 ],
             ),
             (
@@ -1539,6 +1593,7 @@ impl Player {
                     ("[ / ] / \\".into(), "Nudge lyric timing / reset"),
                     ("S".into(), "Re-sync lyrics"),
                     ("?".into(), "Explain the current line (Genius)"),
+                    ("Palette".into(), "Find a song by a lyric line"),
                     ("Right-click".into(), "Song actions"),
                     ("Esc / Backspace".into(), "Close / go back"),
                 ],

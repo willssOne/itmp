@@ -323,7 +323,7 @@ impl Player {
                 .find(|e| !e.album.is_empty() && e.album == pl.name)
                 .map(|e| (super::browse::first_artist(&e.artist), e.album.clone()));
             section = section.child(
-                self.side_item_with_cover(("nav-pl", i), key, if album.is_some() { "album" } else { "playlist" }, pl.name.clone(), active, cover)
+                self.side_item_with_cover(("nav-pl", i), key, if album.is_some() { "album" } else if pl.smart.is_some() { "sparkles" } else { "playlist" }, pl.name.clone(), active, cover)
                     .when(album.is_some(), |d| self.linked(d, format!("sidebar-{i}").into(), cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some((artist, title)) = &album {

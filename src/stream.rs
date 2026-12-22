@@ -1011,6 +1011,8 @@ pub fn entry_for(job: &crate::Job) -> cache::TrackEntry {
         play_count: 0,
         last_used: 0,
         lrc_offset_ms: 0,
+        rating: 0,
+        added: cache::now_ts(),
     }
 }
 
@@ -1037,6 +1039,10 @@ fn promote(lib: &mut cache::Library, old: &str, file: &str) {
     saved.liked |= previous.liked;
     saved.play_count = saved.play_count.saturating_add(previous.play_count);
     saved.lrc_offset_ms = previous.lrc_offset_ms;
+    saved.rating = saved.rating.max(previous.rating);
+    if previous.added > 0 {
+        saved.added = previous.added;
+    }
     for playlist in &mut lib.playlists {
         if playlist.tracks.iter().any(|t| t == file) {
             playlist.tracks.retain(|t| t != old);
@@ -1114,6 +1120,8 @@ impl crate::App {
                     stream: Some(job.source),
                     size_bytes: 0,
                     cover: None,
+                    rating: 0,
+                    added: cache::now_ts(),
                     liked: false,
                     downloaded: false,
                     play_count: 0,

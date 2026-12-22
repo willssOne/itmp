@@ -109,16 +109,21 @@ fn dna_path(dir: &Path, filename: &str) -> Option<PathBuf> {
     Some(dir.join(format!("{stem}.dna.json")))
 }
 
-/// Loads the cached DNA or analyzes the song (a few hundred ms to a few seconds).
-pub fn load_or_analyze(dir: &Path, filename: &str) -> Option<SongDna> {
+/// The cached DNA, if the song was analyzed before. Never decodes audio.
+pub fn load_cached(dir: &Path, filename: &str) -> Option<SongDna> {
     let path = dna_path(dir, filename)?;
-    if let Some(d) = std::fs::read_to_string(&path)
+    std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<SongDna>(&raw).ok())
         .filter(|d| d.version == DNA_VERSION)
-    {
+}
+
+/// Loads the cached DNA or analyzes the song (a few hundred ms to a few seconds).
+pub fn load_or_analyze(dir: &Path, filename: &str) -> Option<SongDna> {
+    if let Some(d) = load_cached(dir, filename) {
         return Some(d);
     }
+    let path = dna_path(dir, filename)?;
     let mut an = Analyzer::default();
     decode(&dir.join(filename), &mut |pcm| an.push(pcm))?;
     let dna = an.finish()?;
@@ -587,6 +592,25 @@ fn detect_key(chroma: &[f64; 12]) -> Option<(u8, bool)> {
         }
     }
     (best.0 > 0.25).then_some((best.1, best.2))
+}
+
+/// How alike two songs sound, 0..=1: tempo (double and half time count as the same), key,
+/// average loudness and vocal presence. Missing parts count as neutral.
+pub fn similarity(a: &SongDna, b: &SongDna) -> f32 {
+    let tempo = match fold_ratio(a, b) {
+        // Within about 3% is the same tempo; the score falls to zero at about 18% off.
+        Some(r) => (1.0 - (r.ln().abs() - 0.03) / 0.15).clamp(0.0, 1.0) as f32,
+        None => 0.5,
+    };
+    let key = key_compat(a.key, b.key);
+    let mean = |v: &[f32]| if v.is_empty() { None } else { Some(v.iter().sum::<f32>() / v.len() as f32) };
+    let close = |x: Option<f32>, y: Option<f32>, span: f32| match (x, y) {
+        (Some(x), Some(y)) => (1.0 - (x - y).abs() / span).clamp(0.0, 1.0),
+        _ => 0.5,
+    };
+    let energy = close(mean(&a.energy), mean(&b.energy), 0.6);
+    let vocal = close(mean(&a.vocal), mean(&b.vocal), 0.4);
+    0.35 * tempo + 0.25 * key + 0.25 * energy + 0.15 * vocal
 }
 
 /// 1.0 = same key / relative / neighbouring on the circle of fifths, 0.0 = clash.
