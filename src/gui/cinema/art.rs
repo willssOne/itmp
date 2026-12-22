@@ -7,12 +7,15 @@ use gpui::{Context, RenderImage, Window};
 use image::RgbaImage;
 
 use super::super::Player;
+use super::canvas::{circle, Canvas, Cover, Ink};
 use crate::App as Engine;
 
 /// Covers larger than this are shrunk first.
 const MAX_PX: u32 = 1024;
 /// Songs kept ready: the one playing, the one fading out and the next one.
 const KEEP: usize = 3;
+/// The most pixels of a cover that is printed on paper.
+const COVER_PX: u32 = 768;
 
 type Palette = [[f32; 3]; gpui::stage::COLORS];
 
@@ -23,6 +26,8 @@ pub struct Art {
     pub palette: Palette,
     /// Interesting spots in the cover, 0..=1 from its top left.
     pub points: Vec<[f32; 2]>,
+    /// The cover for scenes made of paper.
+    pub cover: Arc<Cover>,
 }
 
 impl Art {
@@ -30,12 +35,9 @@ impl Art {
     pub fn plain(seed: u32) -> Self {
         let turn = (seed % 360) as f32 / 360.;
         let tone = |h: f32, l: f32| lab_to_linear(lab(l, 0.13, h * std::f32::consts::TAU));
-        Self {
-            image: None,
-            soft: None,
-            palette: [tone(turn, 0.68), tone(turn + 0.12, 0.6), tone(turn + 0.55, 0.62), tone(turn + 0.45, 0.42), tone(turn + 0.05, 0.3)],
-            points: vec![[0.5, 0.5]],
-        }
+        let palette = [tone(turn, 0.68), tone(turn + 0.12, 0.6), tone(turn + 0.55, 0.62), tone(turn + 0.45, 0.42), tone(turn + 0.05, 0.3)];
+        let cover = Arc::new(Cover { id: seed as u64, image: poster(&palette), palette });
+        Self { image: None, soft: None, palette, points: vec![[0.5, 0.5]], cover }
     }
 
     /// The leading colour, light enough for text.
@@ -44,6 +46,34 @@ impl Art {
         let c: gpui::Hsla = gpui::Rgba { r, g, b, a: 1. }.into();
         gpui::hsla(c.h, (c.s * 0.95).min(0.9), c.l.max(0.74).min(0.86), 1.)
     }
+}
+
+/// A record sleeve for a song without one: a sun over its colours.
+fn poster(palette: &Palette) -> tiny_skia::Pixmap {
+    const SIZE: f32 = 320.;
+    let ink = |i: usize| {
+        let [r, g, b] = palette[i].map(|v| (v.clamp(0., 1.).powf(1. / 2.2) * 255.).round() as u8);
+        Ink(r, g, b, 1.)
+    };
+    let mut c = Canvas::new(SIZE, SIZE);
+    c.rect(0., 0., SIZE, SIZE, ink(4));
+    for (i, colour) in [2, 3, 1].into_iter().enumerate() {
+        let y = SIZE * (0.62 + 0.13 * i as f32);
+        c.rect(0., y, SIZE, SIZE - y, ink(colour));
+    }
+    c.fill(circle(SIZE * 0.5, SIZE * 0.44, SIZE * 0.27), ink(0));
+    c.done()
+}
+
+/// A square of the cover's middle, for painters.
+fn square(img: &RgbaImage) -> Option<tiny_skia::Pixmap> {
+    use image::imageops::{crop_imm, resize, FilterType};
+    let side = img.width().min(img.height());
+    let cut = crop_imm(img, (img.width() - side) / 2, (img.height() - side) / 2, side, side).to_image();
+    let mut cut = if side > COVER_PX { resize(&cut, COVER_PX, COVER_PX, FilterType::Triangle) } else { cut };
+    cut.pixels_mut().for_each(|p| p.0[3] = 255);
+    let size = tiny_skia::IntSize::from_wh(cut.width(), cut.height())?;
+    tiny_skia::Pixmap::from_vec(cut.into_raw(), size)
 }
 
 #[derive(Default)]
@@ -140,9 +170,13 @@ fn load(path: &std::path::Path) -> Option<Art> {
     // Melted in two steps, so no blocks survive the enlargement.
     let small = blur(&resize(&sharp, 48, 48, FilterType::Triangle), 1.8);
     let soft = blur(&resize(&small, 192, 192, FilterType::CatmullRom), 2.6);
-    let study = resize(&sharp, GRID as u32, GRID as u32, FilterType::Triangle);
+    // Sharp enough that small, strong colours keep their say.
+    let study = resize(&resize(&sharp, 192, 192, FilterType::Lanczos3), GRID as u32, GRID as u32, FilterType::Lanczos3);
     let labs: Vec<[f32; 3]> = study.pixels().map(|p| to_lab([p[0], p[1], p[2]])).collect();
-    Some(Art { palette: palette(&labs), points: points(&labs), image: Some(texture(sharp)), soft: Some(texture(soft)) })
+    let palette = palette(&labs);
+    let id = super::words::hash(&path.to_string_lossy());
+    let cover = Arc::new(Cover { id, image: square(&sharp).unwrap_or_else(|| poster(&palette)), palette });
+    Some(Art { palette, points: points(&labs), image: Some(texture(sharp)), soft: Some(texture(soft)), cover })
 }
 
 /// GPUI draws BGRA.

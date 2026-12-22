@@ -30,6 +30,10 @@ hmac = "0.12"
 sha2 = "0.10"
 socket2 = "0.6"
 url = "2"
+# Cinema's paper scenes are printed on the CPU. All three are already pulled in by GPUI's SVG renderer.
+tiny-skia = "0.11.4"
+rustybuzz = "0.20.1"
+fontdb = "0.23"
 
 # MPRIS on the Linux session bus (media keys, playerctl, bar widgets). Both are already in Cargo.lock.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -52,6 +56,11 @@ opt-level = "s"
 [profile.release.package.gpui]
 opt-level = 3
 [profile.release.package.taffy]
+opt-level = 3
+# So does printing Cinema's paper.
+[profile.release.package.tiny-skia]
+opt-level = 3
+[profile.release.package.tiny-skia-path]
 opt-level = 3
 
 # xattr 0.2 (pulled in by GPUI) still reads libc::ENOATTR, which libc removed on Linux.

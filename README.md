@@ -37,7 +37,7 @@ Windows and Linux check for updates automatically.
 
 - **Search & download**: find and download songs from YouTube Music and SoundCloud, open Spotify artist pages, and import Spotify playlists, CSV/JSON exports or local folders.
 - **Synced lyrics**: big, bold lines that fill in as the song plays, and a click on any line jumps there. Lyrics a little early or late? Nudge them with `[` and `]`. Wrong match? Search for lyrics and pick the right one.
-- **Cinema**: a live lyric video for whatever's playing: eight scenes made from the cover art, words that move with the singing, and lighting that follows the beat.
+- **Cinema**: a live lyric video for whatever's playing: storm clouds, a night drive, liquid chrome, a photocopied zine and thirteen more scenes made from the cover art, words that move with the singing, and lighting that follows the beat.
 - **Sound**: a 10-band EQ, effects and one-click vibes, speed and pitch control, and crossfade. On Linux, a smart mix starts each song on the beat.
 - **Library**: playlists with picture or GIF covers, smart playlists that fill themselves, star ratings, Loved Songs, and every artist and album.
 - **Discover**: start a Song Radio from any song, or find a song by a line you remember from its lyrics.
@@ -71,7 +71,7 @@ Windows and Linux check for updates automatically.
   - Per-track sync nudge (`[` / `]` / `\`), saved automatically.
   - Genius annotations: ask what a lyric means with `?`.
   - Lyrics search & pick: when the match is wrong, search for synced lyrics and pick the right one.
-- **Cinema mode**: a lyric video for whatever's playing, drawn by shaders on Linux. A director picks scenes and cuts between them with the music, or you hold one (`1`–`8`, `0` for the director). Lyric styles (`V`), looks (`B`), widescreen bars (`X`) and the rest are in its settings (`C`). Windows and macOS get a simpler version.
+- **Cinema mode**: a lyric video for whatever's playing, drawn by shaders on Linux. A director picks scenes that suit the song and cuts between them with the music, or you hold one (`1`–`9` for the first nine, `N` / `P` to step through all seventeen, `0` for the director). Lyric styles (`V`), looks (`B`), widescreen bars (`X`) and the rest are in its settings (`C`). Windows and macOS get a simpler version.
 - **Playlists**: covers from your own pictures, GIFs or video clips, chosen when you create the playlist or later (or drop a file on the cover). Select several songs with `Ctrl`/`Shift`+click, drag to reorder, rename, duplicate, undo a delete, and import or export M3U.
 - **Smart playlists**: rules on rating, plays, love, length and when a song was added or last played, with ready-made ones like Most Played.
 - **Song Radio, Get Info & ratings**: right-click a song to queue similar ones, edit its title, artist and album, or rate it 1–5.

@@ -15,6 +15,8 @@ const STOP: &[&str] = &[
 
 /// A silence between sung lines at least this long is a break.
 const BREAK: f64 = 7.;
+/// How long a line stays up after its last word, if no other comes.
+const LINGER: f64 = 1.6;
 
 pub fn hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
@@ -95,7 +97,7 @@ fn unspaced(c: char) -> bool {
     matches!(c as u32, 0x2E80..=0x30FF | 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0xFF66..=0xFF9F | 0x20000..=0x3FFFF | 0x0E00..=0x0E7F)
 }
 
-fn right_to_left(text: &str) -> bool {
+pub fn right_to_left(text: &str) -> bool {
     let rtl = |c: char| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF);
     let (r, l) = text.chars().fold((0, 0), |(r, l), c| if rtl(c) { (r + 1, l) } else { (r, l + c.is_alphabetic() as i32) });
     r > l
@@ -276,10 +278,32 @@ impl Script {
     /// The line being sung. It stays up a little after its last word, then the frame clears.
     pub fn lead_at(&self, pos: f64) -> Option<usize> {
         let i = self.leads.partition_point(|l| l.start <= pos + 0.06).checked_sub(1)?;
-        (pos < self.leads[i].end + 1.6).then_some(i)
+        (pos < self.leads[i].end + LINGER).then_some(i)
     }
 
-    /// The next line to come and how long until it starts.
+    /// When line `i` leaves the screen.
+    pub fn out(&self, i: usize) -> f64 {
+        let next = self.leads.get(i + 1).map_or(f64::MAX, |n| n.start);
+        (self.leads[i].end + LINGER).min(next)
+    }
+
+    /// When the hook that is playing at `pos` began.
+    pub fn hook_since(&self, pos: f64) -> Option<f64> {
+        let last = self.leads.partition_point(|l| l.start <= pos + 0.06).checked_sub(1)?;
+        if !self.leads[last].hook || pos > self.out(last) + 0.6 {
+            return None;
+        }
+        let first = (0..=last).rev().take_while(|&i| self.leads[i].hook).last()?;
+        Some(self.leads[first].start)
+    }
+
+    /// How fast the song is sung, in words a second.
+    pub fn words_a_second(&self) -> f32 {
+        let words: f64 = self.leads.iter().flat_map(|l| &l.words).map(|w| if w.glued { 0.4 } else { 1. }).sum();
+        let sung: f64 = self.leads.iter().map(|l| (l.end - l.words.first().map_or(l.start, |w| w.start)).max(0.3)).sum();
+        if sung > 0. { (words / sung) as f32 } else { 0. }
+    }
+
     /// True when backing vocals are heard while lead line `i` is up.
     pub fn has_company(&self, i: usize) -> bool {
         let Some(lead) = self.leads.get(i) else { return false };
@@ -287,6 +311,7 @@ impl Script {
         self.backing.iter().any(|p| p.start < until && p.finish > lead.start)
     }
 
+    /// The next line to come and how long until it starts.
     pub fn next_after(&self, pos: f64) -> Option<(usize, f64)> {
         let i = self.leads.partition_point(|l| l.start <= pos + 0.06);
         self.leads.get(i).map(|l| (i, l.start - pos))
@@ -398,6 +423,15 @@ mod tests {
         let parts: Vec<Part> = s.sections.iter().map(|s| s.part).collect();
         assert_eq!(parts, [Part::Intro, Part::Verse, Part::Hook, Part::Verse, Part::Hook, Part::Verse, Part::Outro]);
         assert_eq!(s.section_at(1.).map(|s| s.1.part), Some(Part::Intro));
+    }
+
+    #[test]
+    fn a_hook_is_counted_from_its_first_line() {
+        let mut s = Script::new(&[plain("one two", 1.), plain("sing it loud", 4.), plain("sing it proud", 7.), plain("three four", 10.)], 20.);
+        s.leads.iter_mut().zip([false, true, true, false]).for_each(|(l, h)| l.hook = h);
+        assert_eq!([2., 4.5, 8., 11.].map(|t| s.hook_since(t)), [None, Some(4.), Some(4.), None]);
+        assert_eq!(s.out(0), s.leads[0].end + LINGER.min(4. - s.leads[0].end));
+        assert!(s.words_a_second() > 0.5 && Script::default().words_a_second() == 0.);
     }
 
     #[test]

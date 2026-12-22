@@ -1,27 +1,39 @@
-//! Cinema: the song as a music video. A shader scene lit by the cover and moved by the music
-//! (`director`), the lyrics as moving type on top (`kinetic`, timed by `words`), a camera over
-//! both, and controls that get out of the way (`dock`).
+//! Cinema: the song as a music video. Most scenes are films (`films`, run by `projector`):
+//! shaders that are given the words, the beat and the cover, and make a picture of all three.
+//! The older ones are a scene lit by the cover with moving type on top (`director`). The lyrics
+//! are timed by `words`, set by `kinetic` and placed by `show`; the controls get out of the way
+//! (`dock`).
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::stage::{Stage, StageLayer, StageMotion, StageScene};
-use gpui::{canvas, div, hsla, point, prelude::*, px, AnyElement, App, Bounds, Context, MouseButton, Pixels, Window};
+use gpui::{canvas, div, hsla, prelude::*, px, AnyElement, Context, MouseButton, Window};
 
 use super::{style::*, Player};
 use crate::View;
 
 pub(super) mod art;
+mod canvas;
 mod director;
 mod dock;
+mod films;
 mod kinetic;
+mod paper;
+mod poster;
+mod projector;
+mod show;
+mod tempo;
 mod words;
+mod xerox;
 
 use art::Art;
-use director::Style;
-use kinetic::{Beat, Block, Room, Row};
-use words::{Lead, Script};
+use director::{Picture, Style};
+use kinetic::{Beat, Block, Face, Lettering, Room, Row, Setting};
+use projector::{Asked, Projector};
+use show::{smooth, Corner, Line, Rolling, Show, Title, Voice};
+use words::Script;
 
 /// Seconds one scene takes to dissolve into the next.
 const DISSOLVE: f32 = 0.9;
@@ -80,14 +92,17 @@ pub(super) struct Cine {
     pub arts: art::ArtStore,
     plate: Plate,
     dock: dock::Dock,
+    films: Projector,
     script: Rc<Script>,
     script_key: u64,
     song: String,
     seed: u64,
     pulse: director::Pulse,
     last: Instant,
-    /// Seconds since Cinema was opened, and since this song came on.
+    /// Seconds since Cinema was opened, since there has been a picture and since this song
+    /// came on.
     age: f32,
+    lit: f32,
     song_age: f32,
     /// Where in the song it came on (mixes can skip an intro).
     song_from: f64,
@@ -99,12 +114,19 @@ pub(super) struct Cine {
     shot: u64,
     shot_age: f32,
     lead: Option<usize>,
-    leaving: Option<(usize, Style, f32)>,
-    flow: Flow,
-    blocks: Vec<((usize, Style), Rc<Block>)>,
-    rows: Vec<(usize, Rc<Row>)>,
-    title: Option<(String, Rc<Title>)>,
-    room: Room,
+    /// The line before, and how long ago it was replaced.
+    leaving: Option<(usize, f32)>,
+    /// Flow's column on a stage and in a film.
+    flows: [Flow; 2],
+    blocks: Vec<((usize, Setting), Rc<Block>)>,
+    /// Backing phrases by number and size.
+    rows: Vec<((usize, u32), Rc<Row>)>,
+    titles: Vec<((String, String), Setting, Rc<Title>)>,
+    corner: Option<(String, Rc<Corner>)>,
+    /// How free the corner is of a second voice.
+    corner_free: f32,
+    /// What the type was laid out for: the window's size and scale, and the bars.
+    size: [f32; 4],
     /// 1 while the picture is on its own, 0 while words need the middle of it.
     focus: f32,
     letterbox: f32,
@@ -112,14 +134,58 @@ pub(super) struct Cine {
     speed: f32,
     frame: f32,
     settled: f32,
+    /// Seconds until there is something new to see, when that isn't the next frame.
+    nap: Option<Duration>,
 }
 
-struct Title {
-    lead: Lead,
-    block: Block,
-    artist: Row,
-    small: Row,
-    small_artist: Row,
+/// The song's name, while it fills the frame.
+struct Card {
+    title: String,
+    artist: String,
+    /// Seconds it has been up, and its opacity.
+    clock: f32,
+    fade: f32,
+}
+
+/// This frame's time and place.
+struct Tick {
+    dt: f32,
+    playing: bool,
+    /// Where the lyrics are, and where the music is.
+    pos: f64,
+    heard: f64,
+    len: f64,
+    lead: Option<usize>,
+    next: Option<(usize, f64)>,
+    w: f32,
+    h: f32,
+    scale: f32,
+    /// Height of a black bar now, and once it stopped moving, as shares of the window's.
+    bars: f32,
+    bar: f32,
+    /// The controls' upper edge.
+    floor: f32,
+    /// How dark the picture is while it fades in.
+    fade: f32,
+    /// Reduced motion.
+    calm: bool,
+}
+
+impl Tick {
+    fn device(&self) -> [f32; 2] {
+        [self.w * self.scale, self.h * self.scale]
+    }
+
+    fn progress(&self) -> f32 {
+        if self.len > 0. { (self.heard / self.len).clamp(0., 1.) as f32 } else { 0. }
+    }
+
+    /// The room words have between the bars, wherever those are right now: nothing is laid out
+    /// again while they move.
+    fn room(&self, fixed: bool) -> Room {
+        let bars = if fixed { 0. } else { 2. * self.bar * self.h };
+        Room { w: self.w, h: self.h - bars, scale: (self.w / 1600.).min(self.h / 900.).clamp(0.5, 2.4) }
+    }
 }
 
 impl Cine {
@@ -128,6 +194,7 @@ impl Cine {
             arts: Default::default(),
             plate: Default::default(),
             dock: Default::default(),
+            films: Default::default(),
             script: Default::default(),
             script_key: 0,
             song: String::new(),
@@ -135,6 +202,7 @@ impl Cine {
             pulse: Default::default(),
             last: Instant::now(),
             age: 0.,
+            lit: 0.,
             song_age: 0.,
             song_from: 0.,
             takes: Vec::new(),
@@ -145,29 +213,33 @@ impl Cine {
             shot_age: 0.,
             lead: None,
             leaving: None,
-            flow: Default::default(),
+            flows: Default::default(),
             blocks: Vec::new(),
             rows: Vec::new(),
-            title: None,
-            room: Room { w: 0., h: 0., scale: 1. },
+            titles: Vec::new(),
+            corner: None,
+            corner_free: 1.,
+            size: [0.; 4],
             focus: 1.,
             letterbox: 0.,
             speed: 1.,
             frame: 1. / 60.,
             settled: 0.,
+            nap: None,
         }
     }
 
     /// Forgets what was on screen, so the next show starts fresh.
-    fn wrap(&mut self) {
+    fn wrap(&mut self, window: &mut Window) {
+        self.films.close(window);
         let arts = std::mem::take(&mut self.arts);
-        let speed = self.speed;
-        *self = Self { arts, speed, ..Self::new() };
+        let films = Projector::knowing(std::mem::take(&mut self.films.songs));
+        *self = Self { arts, films, speed: self.speed, ..Self::new() };
     }
 
     /// Height of the controls on screen, from the bottom of the window.
     pub fn controls_h(&self) -> f32 {
-        self.dock.shown * (dock::DOCK_H + dock::PANEL_H * self.dock.panel)
+        self.dock.shown * (dock::DOCK_H + dock::panel_h(self.size[0]) * self.dock.panel)
     }
 
     /// Whether the Full Player's backdrop has anything to animate.
@@ -188,15 +260,15 @@ impl Cine {
         }
     }
 
-    fn block(&mut self, window: &Window, i: usize, style: Style) -> Rc<Block> {
-        let key = (i, style);
+    fn block(&mut self, window: &Window, i: usize, set: &Setting) -> Rc<Block> {
+        let key = (i, *set);
         if let Some(at) = self.blocks.iter().position(|(k, _)| *k == key) {
             let hit = self.blocks.remove(at);
             let block = hit.1.clone();
             self.blocks.push(hit);
             return block;
         }
-        let block = Rc::new(Block::new(window, &self.script.leads[i], style, self.room));
+        let block = Rc::new(Block::new(window, &self.script.leads[i], set));
         self.blocks.push((key, block.clone()));
         if self.blocks.len() > BLOCKS {
             self.blocks.remove(0);
@@ -204,16 +276,143 @@ impl Cine {
         block
     }
 
-    fn backing_row(&mut self, window: &Window, i: usize, size: f32, room: f32) -> Rc<Row> {
-        if let Some((_, row)) = self.rows.iter().find(|(k, _)| *k == i) {
+    /// A laid out backing phrase; `make` lays it out the first time.
+    fn row(&mut self, key: (usize, u32), make: impl FnOnce() -> Row) -> Rc<Row> {
+        if let Some((_, row)) = self.rows.iter().find(|(k, _)| *k == key) {
             return row.clone();
         }
-        let row = Rc::new(kinetic::row(window, &self.script.backing[i].words, kinetic::Face::Serif, size, room, true));
-        self.rows.push((i, row.clone()));
+        let row = Rc::new(make());
+        self.rows.push((key, row.clone()));
         if self.rows.len() > BLOCKS {
             self.rows.remove(0);
         }
         row
+    }
+
+    /// The words of this frame: for a film if there is a `lettering`, or for a stage.
+    #[allow(clippy::too_many_arguments)]
+    fn show(&mut self, window: &Window, tick: &Tick, pick: Option<Style>, lettering: Option<&'static Lettering>, cold: bool, card: Option<&Card>, tint: gpui::Hsla) -> Show {
+        let script = self.script.clone();
+        let room = tick.room(lettering.is_some_and(|l| l.fixed));
+        let seed = self.seed;
+        let style_of = |i: usize| {
+            let hook = script.leads[i].hook;
+            pick.unwrap_or_else(|| lettering.map_or_else(|| director::auto_style(seed, hook), |l| l.style(hook, cold)))
+        };
+        let set_of = |i: usize| {
+            let (style, lead) = (style_of(i), &script.leads[i]);
+            lettering.map_or_else(|| Setting::of(style, lead, room), |l| l.setting(style, lead, cold, room))
+        };
+        let m = &self.pulse.motion;
+        let mut show = Show {
+            script: script.clone(),
+            beat: Beat {
+                pos: tick.pos,
+                time: m.time,
+                beat: m.beat,
+                bass: m.bass,
+                white: gpui::rgb(lettering.map_or(0xffffff, |l| l.white)).into(),
+                tint,
+                leaving: None,
+                still: tick.calm,
+                filmed: lettering.is_some(),
+            },
+            room,
+            lettering,
+            cold,
+            line: None,
+            leaving: None,
+            flow: Vec::new(),
+            backing: Vec::new(),
+            title: None,
+            count: None,
+            floor: tick.floor,
+        };
+        if let Some(i) = tick.lead.filter(|&i| style_of(i) != Style::Flow) {
+            show.line = Some(Line { i, style: style_of(i), block: self.block(window, i, &set_of(i)), gone: 0. });
+        }
+        // In a film the old line is gone before the new one's first word lands.
+        let leave = if lettering.is_some() && tick.lead.is_some() && !cold { kinetic::HURRY } else { kinetic::LEAVE };
+        if let Some((i, age)) = self.leaving.filter(|l| style_of(l.0) != Style::Flow && l.1 < leave) {
+            show.leaving = Some(Line { i, style: style_of(i), block: self.block(window, i, &set_of(i)), gone: age / leave });
+        }
+
+        let voices: Vec<_> = script.backing.iter().enumerate().filter(|(_, p)| p.start <= tick.pos && tick.pos < p.finish).collect();
+
+        // Flow keeps the lines around the current one on screen, and scrolls to the next line
+        // as soon as this one is over.
+        let mut flow = std::mem::take(&mut self.flows[lettering.is_some() as usize]);
+        flow.age += tick.dt;
+        toward(&mut flow.duck, !voices.is_empty() as u32 as f32, tick.dt, 5.);
+        let anchor = tick.lead.or(tick.next.map(|n| n.0)).filter(|&i| style_of(i) == Style::Flow);
+        let up = anchor.is_some() && (tick.lead.is_some() || tick.next.is_some_and(|(_, s)| s < 4.));
+        toward(&mut flow.alpha, up as u32 as f32, tick.dt, if tick.calm { 14. } else { 7. });
+        if let Some(i) = anchor.or((flow.at < script.leads.len()).then_some(flow.at)).filter(|_| flow.alpha > 0.) {
+            let gap = 26. * room.scale;
+            let below = ((tick.floor - (tick.h - room.h) / 2.) / room.h - 0.47).max(0.);
+            let rows: Vec<_> = (i.saturating_sub(2)..(i + 5).min(script.leads.len()))
+                .filter(|&j| style_of(j) == Style::Flow)
+                .map(|j| (j, self.block(window, j, &set_of(j))))
+                .collect();
+            // Middles relative to the current line's.
+            let mut middles: Vec<f32> = Vec::with_capacity(rows.len());
+            for (k, (_, b)) in rows.iter().enumerate() {
+                middles.push(if k == 0 { 0. } else { middles[k - 1] + (rows[k - 1].1.h + b.h) * 0.45 + gap });
+            }
+            let of = |line: usize| rows.iter().position(|(j, _)| *j == line).map(|k| middles[k]);
+            let base = of(i).unwrap_or(0.);
+            if flow.at != i {
+                let left = flow.offset(0);
+                flow.shift = if flow.alpha < 0.05 || tick.calm { 0. } else { of(flow.at).map_or(0., |old| base - old + left) };
+                (flow.at, flow.age) = (i, 0.);
+            }
+            for (k, (j, block)) in rows.into_iter().enumerate() {
+                let d = j as isize - i as isize;
+                let y = middles[k] - base + flow.offset(d);
+                let turn = smooth(flow.age / 0.3);
+                let near = match d {
+                    0 if tick.lead.is_some() => turn,
+                    -1 => 1. - turn,
+                    _ => 0.,
+                };
+                let melt = 0.16 - 0.06 * flow.duck;
+                let reach = if y > 0. { (0.3 - 0.13 * flow.duck).min(below - melt).max(0.02) } else { 0.3 };
+                let edge = 1. - smooth((y.abs() / room.h - reach) / melt);
+                let fade = edge * flow.alpha * if d < 0 { (0.75 + 0.25 * near) * (1. - 0.4 * (d + 1).abs() as f32) } else { 1. };
+                show.flow.push(Rolling { i: j, block, y, near, fade: fade.max(0.) });
+            }
+        }
+        let rolling = flow.alpha > 0.5;
+        self.flows[lettering.is_some() as usize] = flow;
+
+        // Backing vocals sing in a band of their own under the lead.
+        for (i, p) in voices {
+            let size = show::voice_size(lettering, p.lanes, room);
+            let row = self.row((i, size.to_bits()), || kinetic::row(window, &p.words, Face::Serif, size, room.w * 0.8, true));
+            show.backing.push(Voice { row, lane: p.lane, lanes: p.lanes, fade: smooth(((p.finish - tick.pos) / 0.28) as f32) });
+        }
+
+        if let Some(card) = card {
+            let set = lettering.map_or_else(|| Setting::of(Style::Float, &words::Lead::spoken(&card.title, 0., 0.), room), |l| Title::setting(l, room));
+            show.title = Some((self.title(window, card, &set, 44. * room.scale), card.clock, card.fade));
+        }
+
+        // The next line after a long break is counted down to.
+        let since = match tick.lead {
+            Some(_) => 0.,
+            None => tick.next.and_then(|(n, _)| n.checked_sub(1)).map_or(tick.pos, |p| tick.pos - script.leads[p].end),
+        };
+        let left = tick.next.map(|n| n.1).filter(|left| tick.lead.is_none() && *left < 3.6 && since + left > 5.);
+        // The title card has the middle of the screen until it's gone.
+        show.count = left.filter(|_| lettering.is_none() && !rolling && show.title.is_none()).map(|l| l as f32);
+        show
+    }
+
+    /// Colours for a song without a cover, the same ones every time.
+    fn plain(&mut self) -> Arc<Art> {
+        let on = self.films.on.as_ref().and_then(|r| r.plain_art(&self.song));
+        let staged = || self.takes.last().filter(|t| t.key == self.song && t.art.image.is_none()).map(|t| t.art.clone());
+        on.or_else(staged).unwrap_or_else(|| Arc::new(Art::plain(self.seed as u32)))
     }
 
     /// Lowers the resolution when frames come late, and tries a higher one again much later.
@@ -235,125 +434,6 @@ impl Cine {
     }
 }
 
-/// Everything the words need for one frame.
-struct Show {
-    script: Rc<Script>,
-    beat: Beat,
-    room: Room,
-    line: Option<(usize, Style, Rc<Block>)>,
-    leaving: Option<(usize, Style, Rc<Block>, f32)>,
-    /// Flow's rows: line, middle, nearness and opacity.
-    flow: Vec<(usize, Rc<Block>, f32, f32, f32)>,
-    /// Backing vocals: baseline and opacity.
-    backing: Vec<(Rc<Row>, f32, f32)>,
-    /// The song's name over the frame or in its corner, its clock and opacity.
-    title: Option<(Rc<Title>, bool, f32, f32)>,
-    /// Seconds until the next line after a long break, and where to count down.
-    count: Option<(f32, f32)>,
-    /// Darkness behind the words.
-    shade: f32,
-    /// How far down words may go before they'd be behind the controls, in pixels.
-    floor: f32,
-}
-
-/// Where the backing vocals' band starts, as a share of the picture's height.
-const BACKING_TOP: f32 = 0.76;
-
-fn middle(style: Style) -> f32 {
-    match style {
-        Style::Type => 0.7,
-        Style::Slam => 0.48,
-        _ => 0.46,
-    }
-}
-
-impl Show {
-    fn paint(self, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let (x0, y0) = (f32::from(area.origin.x), f32::from(area.origin.y));
-        let (w, h) = (f32::from(area.size.width), f32::from(area.size.height));
-        let top = y0 + (h - self.room.h) / 2.;
-        let cx0 = x0 + w / 2.;
-        let y_of = |share: f32| top + self.room.h * share;
-        let leads = &self.script.leads;
-        let floor = y0 + self.floor;
-        // Words make way for the controls, and for backing vocals sung while they're up.
-        let mid = |i: usize, style: Style, block: &Block| {
-            let ends = if self.script.has_company(i) { floor.min(y_of(BACKING_TOP)) } else { floor };
-            y_of(middle(style)).min(ends - block.h / 2.)
-        };
-        for (i, style, block, fade) in self
-            .leaving
-            .iter()
-            .map(|(i, s, b, age)| (*i, *s, b, 1. - (age / kinetic::LEAVE).min(1.)))
-            .chain(self.line.iter().map(|(i, s, b)| (*i, *s, b, 1.)))
-        {
-            if style != Style::Flow {
-                kinetic::shade((cx0, mid(i, style, block)), block.w * 1.15 + 80., block.h * 1.3 + 60., self.shade * fade, window);
-            }
-        }
-        if let Some((i, style, block, age)) = &self.leaving {
-            let beat = Beat { leaving: Some(*age), ..self.beat };
-            kinetic::paint_line(block, &leads[*i].words, *i, *style, (cx0, mid(*i, *style, block)), beat, window, cx);
-        }
-        let left = x0 + (w - (w * 0.8).min(1500. * self.room.scale)) / 2.;
-        let column = self.flow.iter().map(|f| f.4).fold(0., f32::max);
-        let wide = self.flow.iter().map(|f| f.1.w).fold(0., f32::max);
-        kinetic::shade((left + wide * 0.45, y_of(0.47)), wide * 1.3 + 200., self.room.h * 0.8, 0.3 * column, window);
-        for (i, block, dy, near, fade) in &self.flow {
-            kinetic::flow_line(block, &leads[*i].words, left, y_of(0.47) + dy, *near, *fade, self.beat, window, cx);
-        }
-        if let Some((i, style, block)) = &self.line {
-            kinetic::paint_line(block, &leads[*i].words, *i, *style, (cx0, mid(*i, *style, block)), self.beat, window, cx);
-        }
-        // Backing vocals move up together, and fade where that would put them in the lead's way.
-        let lead_ends = self.line.iter().map(|(i, s, b)| mid(*i, *s, b) + b.h / 2.).fold(if self.flow.is_empty() { y0 } else { y_of(0.71) }, f32::max);
-        let size = self.backing.iter().map(|b| b.0.size).fold(1., f32::max);
-        let lowest = self.backing.iter().map(|b| y_of(b.1)).fold(f32::MIN, f32::max) + size * 0.35;
-        let highest = self.backing.iter().map(|b| y_of(b.1)).fold(f32::MAX, f32::min) - size * 0.8;
-        let lift = (lowest - floor).max(0.);
-        let clear = smooth((highest - lift - lead_ends) / (size * 0.5) + 0.5);
-        let show = 1. - smooth(lift / size) * (1. - clear);
-        for (row, y, fade) in &self.backing {
-            kinetic::rise(row, cx0 - row.w / 2., y_of(*y) - lift, self.beat.tint, *fade * show, self.beat, window, cx);
-        }
-        if let Some((title, large, clock, fade)) = &self.title {
-            let beat = Beat { pos: *clock as f64, ..self.beat };
-            if *large {
-                let y = y_of(0.5).min(floor - title.block.h / 2.);
-                kinetic::shade((cx0, y), title.block.w * 1.1 + 80., title.block.h * 1.3 + 100., 0.3 * fade, window);
-                let beat = Beat { white: beat.white.opacity(*fade), ..beat };
-                kinetic::paint_line(&title.block, &title.lead.words, 7, Style::Float, (cx0, y), beat, window, cx);
-                let above = y - title.block.h / 2. - title.artist.size * 0.45;
-                kinetic::rise(&title.artist, cx0 - title.artist.w / 2., above, beat.tint, *fade, beat, window, cx);
-            } else {
-                let (x, y) = (x0 + w * 0.05, y_of(0.93));
-                let size = title.small.size;
-                let bar = Bounds { origin: point(px(x - size * 0.42), px(y - size * 1.9)), size: gpui::size(px(3. * self.room.scale), px(size * 2.1 * smooth(clock / 0.5))) };
-                window.paint_quad(gpui::fill(bar, beat.tint.opacity(*fade)));
-                kinetic::rise(&title.small, x, y - size * 0.95, beat.white, *fade, beat, window, cx);
-                kinetic::rise(&title.small_artist, x, y + size * 0.1, beat.tint, *fade, beat, window, cx);
-            }
-        }
-        if let Some((left_s, x_share)) = self.count {
-            let r = 7. * self.room.scale;
-            for k in 0..3 {
-                let due = left_s - (2 - k) as f32;
-                let lit = smooth(1. - due);
-                let own = smooth((3.6 - left_s) / 0.4) * smooth(left_s / 0.18);
-                let grow = r * (0.8 + 0.35 * lit * (1. - (due.fract().abs()) * 0.3) + 0.1 * self.beat.beat);
-                let at = (x0 + w * x_share + (k as f32 - 1.) * r * 4.2, y_of(0.47));
-                let dot = Bounds { origin: point(px(at.0 - grow), px(at.1 - grow)), size: gpui::size(px(grow * 2.), px(grow * 2.)) };
-                let color = if lit > 0.5 { self.beat.tint } else { self.beat.white };
-                window.paint_quad(gpui::fill(dot, color.opacity(own * (0.28 + 0.72 * lit))).corner_radii(px(grow)));
-            }
-        }
-    }
-}
-
-fn smooth(t: f32) -> f32 {
-    kinetic::smooth(t as f64)
-}
-
 fn toward(from: &mut f32, to: f32, dt: f32, rate: f32) {
     *from += (to - *from) * (1. - (-dt * rate).exp());
     if (*from - to).abs() < 0.002 {
@@ -366,7 +446,7 @@ impl Player {
     /// leaving only undoes a fullscreen that Cinema made.
     pub(super) fn cine_switch(&mut self, cinema: bool, window: &mut Window) {
         self.was_cinema = cinema;
-        self.cine.wrap();
+        self.cine.wrap(window);
         if cinema {
             if !window.is_fullscreen() {
                 window.toggle_fullscreen();
@@ -470,20 +550,22 @@ impl Player {
         let vp = window.viewport_size();
         let (vw, vh) = (f32::from(vp.width).max(1.), f32::from(vp.height).max(1.));
         let ui = &self.eng.lib.ui;
-        let (scene_pick, style_pick) = (director::fixed_scene(&ui.cine_scene), director::fixed_style(&ui.cine_style));
-        let (look, wide) = (ui.cine_look.clone(), ui.cine_wide);
+        let asked = Asked { scene: director::fixed_scene(&ui.cine_scene), style: director::fixed_style(&ui.cine_style), look: ui.cine_look.clone() };
+        let wide = ui.cine_wide;
 
         // --- the song --- //
         let file = self.eng.player.current_file.clone().unwrap_or_default();
         let dur = self.eng.pb.dur;
-        let pos = self.eng.lyric_position();
+        let (heard, pos) = (self.eng.smooth_pos, self.eng.lyric_position());
         if self.cine.song != file {
             self.cine.song = file.clone();
             self.cine.seed = words::hash(&file);
             self.cine.song_age = 0.;
+            self.cine.films.new_song();
         }
         // Lyrics of the last song can linger for a moment.
-        let current = self.eng.lrc_file.as_deref() == Some(file.as_str()) || self.eng.lrc_file.is_none();
+        let lyrics_known = self.eng.lrc_file.as_deref() == Some(file.as_str());
+        let current = lyrics_known || self.eng.lrc_file.is_none();
         let lines: &[_] = if current && !file.is_empty() { &self.eng.lrc_lines } else { &[] };
         let key = words::fingerprint(Some(&file), lines, dur);
         if key != self.cine.script_key {
@@ -495,204 +577,142 @@ impl Player {
         }
         let art_key = art::art_key(&self.eng, &file);
         self.load_cine_art(&file, cx);
-        if let Some(next) = self.cine_next().filter(|_| self.cine.arts.has(&art_key)) {
-            self.load_cine_art(&next, cx);
+        self.load_cine_dna(&file, cx);
+        if let Some(next) = self.cine_next() {
+            if self.cine.arts.has(&art_key) {
+                self.load_cine_art(&next, cx);
+            }
+            self.load_cine_dna(&next, cx);
         }
 
         let (bass, levels) = (self.eng.viz.bass, self.eng.viz.levels);
-        let entry = self.eng.current_track_entry().map(|e| (e.title.clone(), e.artist.clone()));
+        let (title, artist) = self.eng.current_track_entry().map(|e| (e.title.clone(), e.artist.clone())).unwrap_or_default();
         let cine = &mut self.cine;
         let script = cine.script.clone();
         cine.pulse.step(dt, playing, bass, &levels, calm);
         cine.age += dt;
         cine.song_age += dt * cine.pulse.flow;
         cine.shot_age += dt * cine.pulse.flow;
-        cine.flow.age += dt;
         cine.takes.iter_mut().for_each(|t| t.age += dt);
+        if !cine.takes.is_empty() || cine.films.on.is_some() {
+            cine.lit += dt;
+        }
+        if cine.song_age < 0.15 {
+            cine.song_from = pos;
+        }
+
+        // --- the frame --- //
+        let bar = ((vh - vw / 2.39) / 2. / vh).max(0.);
+        toward(&mut cine.letterbox, wide as u32 as f32, dt, if calm { 30. } else { 6. });
+        let size = [vw, vh, window.scale_factor(), wide as u32 as f32];
+        if size != cine.size {
+            cine.size = size;
+            cine.blocks.clear();
+            cine.rows.clear();
+            cine.titles.clear();
+            cine.corner = None;
+        }
+        let tick = Tick {
+            dt,
+            playing,
+            pos,
+            heard,
+            len: dur,
+            lead: script.lead_at(pos),
+            next: script.next_after(pos),
+            w: vw,
+            h: vh,
+            scale: size[2],
+            bars: bar * cine.letterbox,
+            bar: if wide { bar } else { 0. },
+            floor: vh - cine.controls_h() - 14.,
+            fade: 1. - smooth(cine.lit / 0.7),
+            calm,
+        };
 
         // --- the picture --- //
-        let section = script.section_at(pos);
-        let wanted = match scene_pick {
-            Some(s) => s,
-            None if file.is_empty() => StageScene::Aurora,
-            None => director::auto_scene(cine.seed, section, self.eng.smooth_pos),
-        };
         let art = cine.arts.get(&art_key);
         let ready = art.is_some() || file.is_empty() || cine.song_age.max(cine.age.min(cine.song_age + 0.8)) > 0.8;
-        let top = cine.takes.last();
-        let fresh = top.is_none_or(|t| t.scene != wanted || t.key != art_key || (art.is_some() && !Arc::ptr_eq(&t.art, art.as_ref().unwrap())));
-        // The scene changes at most once a dissolve, so skipping around doesn't stack them up.
-        if fresh && ready && top.is_none_or(|t| t.age > DISSOLVE * 0.6) {
-            let first = cine.takes.is_empty();
-            let art = art.unwrap_or_else(|| Arc::new(Art::plain(cine.seed as u32)));
-            cine.takes.push(Take { scene: wanted, key: art_key, art, age: if first { DISSOLVE } else { 0. } });
-            cine.next_shot(first);
-            if !first {
-                cine.pulse.cut(section.is_some_and(|(_, s)| s.part == words::Part::Hook));
+        let art = art.or_else(|| ready.then(|| cine.plain()));
+        let wanted = cine.wanted(&tick, &asked, lyrics_known);
+        let song = (title.as_str(), artist.as_str());
+        let next = cine.change_film(wanted, art.as_ref(), &tick, song, window);
+        let section = script.section_at(pos);
+        if let (Some(Picture::Stage(scene)), Some(art)) = (wanted, art) {
+            let top = cine.takes.last();
+            let fresh = top.is_none_or(|t| t.scene != scene || t.key != art_key || !Arc::ptr_eq(&t.art, &art));
+            // The scene changes at most once a dissolve, so skipping around doesn't stack them up.
+            if fresh && top.is_none_or(|t| t.age > DISSOLVE * 0.6) {
+                let first = cine.takes.is_empty();
+                cine.takes.push(Take { scene, key: art_key, art, age: if first { DISSOLVE } else { 0. } });
+                cine.next_shot(first);
+                if !first {
+                    cine.pulse.cut(section.is_some_and(|(_, s)| s.part == words::Part::Hook), 1.);
+                }
             }
         }
         if let Some(done) = cine.takes.iter().rposition(|t| t.age >= DISSOLVE) {
             cine.takes.drain(..done);
         }
+        if cine.films.is_full() {
+            cine.takes.clear();
+        }
+        let staged = !cine.takes.is_empty();
 
-        // --- the words --- //
-        let seed = cine.seed;
-        let style_of = |i: usize| style_pick.unwrap_or_else(|| director::auto_style(seed, script.leads[i].hook));
-        let lead = script.lead_at(pos);
-        let hook = lead.is_some_and(|i| script.leads[i].hook);
-        if lead != cine.lead {
-            cine.leaving = cine.lead.filter(|i| *i < script.leads.len()).map(|i| (i, style_of(i), 0.));
-            cine.lead = lead;
-            if let Some(i) = lead {
+        // --- the lines --- //
+        let hook = tick.lead.is_some_and(|i| script.leads[i].hook);
+        if tick.lead != cine.lead {
+            cine.leaving = cine.lead.filter(|i| *i < script.leads.len()).map(|i| (i, 0.));
+            cine.lead = tick.lead;
+            if let Some(i) = tick.lead.filter(|_| staged) {
                 if hook || i % 2 == 0 {
                     cine.next_shot(hook || i % 4 == 0);
                 }
-                cine.pulse.cut(hook && cine.pulse.motion.energy > 0.55);
+                cine.pulse.cut(hook && cine.pulse.motion.energy > 0.55, 1.);
             }
-        } else if lead.is_none() && cine.shot_age > 6.5 && (cine.pulse.motion.beat > 0.9 || cine.shot_age > 10.) {
+        } else if staged && tick.lead.is_none() && cine.shot_age > 6.5 && (cine.pulse.motion.beat > 0.9 || cine.shot_age > 10.) {
             cine.next_shot(false);
         }
         if let Some(l) = &mut cine.leaving {
-            l.2 += dt;
+            l.1 += dt;
         }
-        cine.leaving = cine.leaving.filter(|l| l.2 < kinetic::LEAVE);
-
-        toward(&mut cine.letterbox, wide as u32 as f32, dt, if calm { 30. } else { 6. });
-        let bars = ((vh - vw / 2.39) / 2. / vh).max(0.) * cine.letterbox;
-        // Laid out for where the bars end up, so nothing is measured again while they move.
-        let still_bars = if wide { ((vh - vw / 2.39) / 2.).max(0.) } else { 0. };
-        let room = Room { w: vw, h: vh - 2. * still_bars, scale: (vw / 1600.).min(vh / 900.).clamp(0.5, 2.4) };
-        if room != cine.room {
-            cine.room = room;
-            cine.blocks.clear();
-            cine.rows.clear();
-            cine.title = None;
-        }
-
-        let next = script.next_after(pos);
-        let controls = cine.controls_h();
-        let below = ((vh - controls - 14. - (vh - room.h) / 2.) / room.h - 0.47).max(0.);
-        let mut show = Show {
-            script: script.clone(),
-            beat: Beat {
-                pos,
-                time: cine.pulse.motion.time,
-                beat: cine.pulse.motion.beat,
-                bass: cine.pulse.motion.bass,
-                white: hsla(0., 0., 1., 1.),
-                tint: cine.takes.last().map_or(hsla(0., 0., 1., 1.), |t| t.art.tint()),
-                leaving: None,
-                still: calm,
-            },
-            room,
-            line: None,
-            leaving: None,
-            flow: Vec::new(),
-            backing: Vec::new(),
-            title: None,
-            count: None,
-            shade: 0.34,
-            floor: vh - controls - 14.,
-        };
-        if let Some((i, s)) = lead.map(|i| (i, style_of(i))).filter(|l| l.1 != Style::Flow) {
-            show.line = Some((i, s, cine.block(window, i, s)));
-        }
-        if let Some((i, s, age)) = cine.leaving.filter(|l| l.1 != Style::Flow) {
-            show.leaving = Some((i, s, cine.block(window, i, s), age));
-        }
-
-        let voices: Vec<_> = script.backing.iter().enumerate().filter(|(_, p)| p.start <= pos && pos < p.finish).collect();
-        toward(&mut cine.flow.duck, !voices.is_empty() as u32 as f32, dt, 5.);
-
-        // Flow keeps the lines around the current one on screen, and scrolls to the next line
-        // as soon as this one is over.
-        let anchor = lead.or(next.map(|n| n.0)).filter(|&i| style_of(i) == Style::Flow);
-        let up = anchor.is_some() && (lead.is_some() || next.is_some_and(|(_, s)| s < 4.));
-        toward(&mut cine.flow.alpha, up as u32 as f32, dt, if calm { 14. } else { 7. });
-        if let Some(i) = anchor.or((cine.flow.at < script.leads.len()).then_some(cine.flow.at)).filter(|_| cine.flow.alpha > 0.) {
-            let gap = 26. * room.scale;
-            let rows: Vec<_> = (i.saturating_sub(2)..(i + 5).min(script.leads.len()))
-                .filter(|&j| style_of(j) == Style::Flow)
-                .map(|j| (j, cine.block(window, j, Style::Flow)))
-                .collect();
-            // Middles relative to the current line's.
-            let mut middles: Vec<f32> = Vec::with_capacity(rows.len());
-            for (k, (_, b)) in rows.iter().enumerate() {
-                middles.push(if k == 0 { 0. } else { middles[k - 1] + (rows[k - 1].1.h + b.h) * 0.45 + gap });
-            }
-            let of = |line: usize| rows.iter().position(|(j, _)| *j == line).map(|k| middles[k]);
-            let base = of(i).unwrap_or(0.);
-            if cine.flow.at != i {
-                let left = cine.flow.offset(0);
-                cine.flow.shift = if cine.flow.alpha < 0.05 || calm { 0. } else { of(cine.flow.at).map_or(0., |old| base - old + left) };
-                (cine.flow.at, cine.flow.age) = (i, 0.);
-            }
-            for (k, (j, b)) in rows.into_iter().enumerate() {
-                let d = j as isize - i as isize;
-                let y = middles[k] - base + cine.flow.offset(d);
-                let turn = smooth(cine.flow.age / 0.3);
-                let near = match d {
-                    0 if lead.is_some() => turn,
-                    -1 => 1. - turn,
-                    _ => 0.,
-                };
-                let melt = 0.16 - 0.06 * cine.flow.duck;
-                let reach = if y > 0. { (0.3 - 0.13 * cine.flow.duck).min(below - melt).max(0.02) } else { 0.3 };
-                let edge = 1. - smooth((y.abs() / room.h - reach) / melt);
-                let fade = edge * cine.flow.alpha * if d < 0 { (0.75 + 0.25 * near) * (1. - 0.4 * (d + 1).abs() as f32) } else { 1. };
-                show.flow.push((j, b, y, near, fade.max(0.)));
-            }
-        }
-
-        // Backing vocals sing in a band of their own under the lead.
-        for (i, p) in voices {
-            let band = 0.18 / p.lanes.max(1) as f32;
-            let size = (52. * room.scale).min(room.h * band * 0.62).max(14.);
-            let row = cine.backing_row(window, i, size, room.w * 0.8);
-            let fade = smooth(((p.finish - pos) / 0.28) as f32);
-            show.backing.push((row, BACKING_TOP + band * (p.lane as f32 + 0.6), fade));
-        }
+        cine.leaving = cine.leaving.filter(|l| l.1 < kinetic::LEAVE);
 
         // --- the title --- //
         let first = script.leads.first().map(|l| l.start);
         let until = first.map_or(f64::MAX, |f| f - pos - 0.7);
-        if cine.song_age < 0.15 {
-            cine.song_from = pos;
-        }
-        let opening = self.eng.smooth_pos < 20. && first.is_none_or(|f| f - cine.song_from > 2.6);
-        if let Some((title, artist)) = entry.filter(|_| cine.song_age < TITLE + 1. && !file.is_empty()) {
-            let made = cine.title.take().filter(|t| t.0 == file).map(|t| t.1).unwrap_or_else(|| {
-                let lead = Lead::spoken(&title, 0.55, 0.13);
-                let by = Lead::spoken(&artist, 0.3, 0.1);
-                Rc::new(Title {
-                    block: Block::new(window, &lead, Style::Float, room),
-                    artist: kinetic::row(window, &by.words, kinetic::Face::Serif, 44. * room.scale, room.w * 0.7, true),
-                    small: kinetic::row(window, &lead.words, kinetic::Face::Bold, 30. * room.scale, room.w * 0.5, false),
-                    small_artist: kinetic::row(window, &by.words, kinetic::Face::Serif, 26. * room.scale, room.w * 0.5, false),
-                    lead,
-                })
-            });
-            cine.title = Some((file.clone(), made.clone()));
-            // The dock names the song too, so the corner title is only there without it.
-            let (large, clock) = (opening, if opening { cine.song_age.min(cine.age) } else { cine.song_age.min(cine.age - 3.2) });
-            let out = if large { smooth(until as f32 / 0.5).min(smooth((TITLE - clock) / 0.7)) } else { smooth((5.5 - clock) / 0.6) * (1. - cine.dock.shown) };
-            if out > 0. && clock > 0. && !(large && lead.is_some()) {
-                show.title = Some((made, large, clock, out));
-            }
-        }
-        let since = lead.is_none().then(|| next.and_then(|(n, _)| n.checked_sub(1)).map_or(pos, |p| pos - script.leads[p].end)).unwrap_or(0.);
-        if let Some((_, left)) = next.filter(|(_, left)| lead.is_none() && *left < 3.6 && since + left > 5.) {
-            let column = cine.flow.alpha > 0.5;
-            // The title card has the middle of the screen until it's gone.
-            if !column && !show.title.as_ref().is_some_and(|t| t.1) {
-                show.count = Some((left as f32, 0.5));
-            }
-        }
+        let opening = heard < 20. && first.is_none_or(|f| f - cine.song_from > 2.6);
+        let named = !title.is_empty() && !file.is_empty() && cine.song_age < TITLE + 1.;
+        let card = Some(cine.song_age.min(cine.age)).filter(|c| named && opening && *c > 0. && tick.lead.is_none()).map(|clock| {
+            let fade = smooth(until as f32 / 0.5).min(smooth((TITLE - clock) / 0.7));
+            Card { title: title.clone(), artist: artist.clone(), clock, fade }
+        });
+        let card = card.filter(|c| c.fade > 0.);
+        // The dock names the song too, so the corner title is only there without it. Paper has
+        // its own way to say who's playing.
+        let paper = cine.films.on.as_ref().is_some_and(|r| r.reel.is_paper());
+        let clock = cine.song_age.min(cine.age - 3.2);
+        // A second voice may sing down there: the corner is its, for as long as it is up.
+        let sung = script.backing.iter().any(|p| p.start - 0.35 < pos && pos < p.finish + 0.1);
+        toward(&mut cine.corner_free, if sung { 0. } else { 1. }, dt, 8.);
+        let out = smooth((5.5 - clock) / 0.6) * (1. - cine.dock.shown) * cine.corner_free;
+        let corner = (named && !opening && !paper && clock > 0. && out > 0.).then(|| {
+            let made = cine.corner.take().filter(|c| c.0 == file).map_or_else(|| Rc::new(Corner::new(window, &title, &artist, tick.room(false))), |c| c.1);
+            cine.corner = Some((file.clone(), made.clone()));
+            (made, clock, out)
+        });
 
-        let words_up = lead.is_some() || !show.flow.is_empty() || show.title.as_ref().is_some_and(|t| t.1) || show.count.is_some();
+        // --- the film --- //
+        let film = cine.film(&tick, &asked, card.as_ref(), next, song, window);
+
+        // --- the stage --- //
+        let asleep = 1. - cine.pulse.flow;
+        let show = (staged || !gpui::stage::SUPPORTED).then(|| {
+            let tint = cine.takes.last().map_or(hsla(0., 0., 1., 1.), |t| t.art.tint());
+            cine.show(window, &tick, asked.style, None, false, card.as_ref(), tint)
+        });
+        let words_up = show.as_ref().is_some_and(|s| s.is_up());
         toward(&mut cine.focus, if words_up { 0. } else { 1. }, dt, 2.2);
-
-        // --- the camera --- //
         let glide = 1. - (-dt * cine.cam_speed).exp();
         for i in 0..4 {
             cine.cam[i] += (cine.cam_to[i] - cine.cam[i]) * glide;
@@ -701,21 +721,14 @@ impl Player {
         if !calm {
             shot[2] *= 1. + 0.012 * cine.shot_age.min(14.);
         }
-        let mut lens = director::lens(&look, &cine.pulse, hook, calm);
-        let asleep = 1. - cine.pulse.flow;
+        let mut lens = director::lens(&asked.look, &cine.pulse, hook, calm);
         lens.saturation *= 1. - 0.45 * asleep;
         lens.vignette = (lens.vignette + 0.2 * asleep).min(1.);
-        lens.letterbox = bars;
-        lens.fade = 1. - smooth(cine.age / 0.7);
-        let motion = StageMotion {
-            seed: (cine.seed % 1000) as f32 / 10.,
-            progress: if dur > 0. { (self.eng.smooth_pos / dur).clamp(0., 1.) as f32 } else { 0. },
-            focus: cine.focus,
-            shot,
-            ..cine.pulse.motion
-        };
+        lens.letterbox = tick.bars;
+        lens.fade = tick.fade;
+        let motion = StageMotion { seed: (cine.seed % 1000) as f32 / 10., progress: tick.progress(), focus: cine.focus, shot, ..cine.pulse.motion };
         let sharpness = cine.takes.iter().map(|t| director::quality(t.scene)).fold(0.3, f32::max);
-        let device = vw * vh * window.scale_factor().powi(2);
+        let device = vw * vh * tick.scale.powi(2);
         let stage = Stage {
             layers: cine
                 .takes
@@ -736,26 +749,55 @@ impl Player {
         };
 
         // --- frames --- //
-        let moving = playing
-            || cine.pulse.flow > 0.
-            || cine.age < 1.
+        let settling = cine.pulse.flow != playing as u32 as f32
+            || cine.lit < 1.
             || cine.takes.last().is_some_and(|t| t.age < DISSOLVE)
             || cine.leaving.is_some()
             || cine.letterbox != wide as u32 as f32
-            || (cine.focus - if words_up { 0. } else { 1. }).abs() > 0.
-            || !ready;
-        cine.keep_up(dt, playing && cine.age > 2.);
+            || (staged && cine.focus != if words_up { 0. } else { 1. })
+            // The corner title's clock stops with the music, unless Cinema was only just opened.
+            || (corner.is_some() && (cine.pulse.flow > 0. || cine.age - 3.2 < cine.song_age))
+            || !ready
+            || cine.film_is_restless();
+        let napped = cine.nap.take().is_some();
+        cine.keep_up(dt, playing && cine.age > 2. && !napped);
         cine.arts.sweep(window);
         let dock = self.render_dock(dt, window, cx);
-        if (moving || dock.moving) && !window.is_occluded() {
-            self.elapsed();
+        if !window.is_occluded() {
+            let pose = self.cine.next_pose(pos).filter(|_| playing && self.cine.films.is_full());
+            match pose {
+                // Stop motion: there is nothing new to see before the next pose.
+                Some(left) if !settling && !dock.moving => self.cine.nap = Some(Duration::from_secs_f64(left.clamp(0.002, 0.05))),
+                _ if playing || settling || dock.moving => {
+                    self.elapsed();
+                }
+                _ => {}
+            }
         }
 
-        let picture: AnyElement = if gpui::stage::SUPPORTED {
-            canvas(|_, _, _| {}, move |b, _, window, _| window.paint_stage(b, Default::default(), &stage)).absolute().size_full().into_any_element()
-        } else {
-            self.cine_plate(&file, vw, vh, lens.zoom).into_any_element()
-        };
+        let mut layers: Vec<AnyElement> = Vec::new();
+        if !gpui::stage::SUPPORTED {
+            layers.push(self.cine_plate(&file, vw, vh, lens.zoom).into_any_element());
+        } else if staged {
+            layers.push(canvas(|_, _, _| {}, move |b, _, window, _| window.paint_stage(b, Default::default(), &stage)).absolute().size_full().into_any_element());
+        }
+        if let Some(show) = show {
+            // Its words are gone before those of a film come up, and the other way round.
+            let left = film.as_ref().map_or(1., |(f, _)| smooth(1. - 3. * f.opacity));
+            let words = canvas(|_, _, _| {}, move |b, _, window, cx| show.paint(b, window, cx)).absolute().size_full();
+            layers.push(div().absolute().size_full().opacity(left).child(words).into_any_element());
+            layers.push(canvas(|_, _, _| {}, move |_, _, window, _| window.paint_lens(lens)).absolute().size_full().into_any_element());
+        }
+        if let Some((film, words)) = film {
+            let paint = move |b, _, window: &mut Window, cx: &mut gpui::App| window.paint_film(film, |window| words.paint(b, window, cx));
+            layers.push(canvas(|_, _, _| {}, paint).absolute().size_full().into_any_element());
+        }
+        if let Some((corner, clock, fade)) = corner {
+            let tint = self.cine.arts.get(&art::art_key(&self.eng, &file)).map_or(hsla(0., 0., 1., 1.), |a| a.tint());
+            let beat = Beat { pos, time: 0., beat: 0., bass: 0., white: gpui::white(), tint, leaving: None, still: calm, filmed: false };
+            let room = tick.room(false);
+            layers.push(canvas(|_, _, _| {}, move |b, _, window, cx| corner.paint(b, room, clock, fade, beat, window, cx)).absolute().size_full().into_any_element());
+        }
         div()
             .id("cinema")
             .relative()
@@ -768,9 +810,7 @@ impl Player {
             .on_mouse_move(cx.listener(Self::on_cine_move))
             .on_scroll_wheel(cx.listener(Self::on_cine_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_cine_click))
-            .child(picture)
-            .child(canvas(|_, _, _| {}, move |b, _, window, cx| show.paint(b, window, cx)).absolute().size_full())
-            .child(canvas(|_, _, _| {}, move |_, _, window, _| window.paint_lens(lens)).absolute().size_full())
+            .children(layers)
             .children(dock.elements)
     }
 

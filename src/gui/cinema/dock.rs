@@ -8,7 +8,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, ScrollWheelEvent, SharedString, Stateful, Window,
 };
 
-use super::director::{Choice, LOOKS, SCENES, STYLES};
+use super::director::{Choice, LOOKS, OLDER, SCENES, STYLES};
 use super::{director, smooth, toward};
 use crate::gui::{style::*, Player};
 use crate::{ButtonAction, InputMode, View};
@@ -17,7 +17,25 @@ use crate::{ButtonAction, InputMode, View};
 const HOLD: Duration = Duration::from_millis(2600);
 /// What the dock covers from the bottom of the window, and what the panel adds to it.
 pub(super) const DOCK_H: f32 = 118.;
-pub(super) const PANEL_H: f32 = 224.;
+pub(super) fn panel_h(vw: f32) -> f32 {
+    let (films, older) = (rows(OLDER, FILM_W, vw), rows(SCENES.len() - OLDER, STAGE_W, vw));
+    PANEL_H + FILM_H * films + STAGE_H * older + 8. * (films + older - 2.)
+}
+/// The picker without its scenes.
+const PANEL_H: f32 = 176.;
+const PANEL_W: f32 = 1120.;
+/// The least a film's and an older scene's tile are wide, and how high they are.
+const FILM_W: f32 = 84.;
+const STAGE_W: f32 = 96.;
+const FILM_H: f32 = 72.;
+const STAGE_H: f32 = 34.;
+
+/// Rows that `n` tiles at least `w` wide take in a window `vw` wide.
+fn rows(n: usize, w: f32, vw: f32) -> f32 {
+    let inner = (vw - 40.).min(PANEL_W) - 34.;
+    (n as f32 / ((inner + 8.) / (w + 8.)).floor().max(1.)).ceil()
+}
+
 /// Seconds before the end that the next song is announced.
 const NEXT_UP: f64 = 20.;
 
@@ -64,6 +82,15 @@ fn dim(a: f32) -> Hsla {
 /// Two colours that stand for a scene in the picker.
 fn swatch(key: &str) -> (u32, u32) {
     match key {
+        "storm" => (0x7d8bb5, 0x12141f),
+        "tide" => (0x3f7fa3, 0x07131f),
+        "nightdrive" => (0xe06a3a, 0x0c1024),
+        "mercury" => (0xc9ced8, 0x3a4152),
+        "broadcast" => (0x2fa89a, 0x1a1420),
+        "swarm" => (0xffb24d, 0x2b0d2e),
+        "xerox" => (0x8d8a80, 0x16161a),
+        "ink" => (0xe5486b, 0x274a8f),
+        "poster" => (0xd9b400, 0x5a1f14),
         "footage" => (0x5c4a3a, 0x1b1714),
         "liquid" => (0xe0457b, 0x3b2a8c),
         "aurora" => (0x2fd6a0, 0x0d1b3f),
@@ -158,12 +185,14 @@ impl Player {
         std::mem::take(&mut self.cine.dock.open)
     }
 
-    /// How long until the dock starts to leave, if it's waiting to.
+    /// How long until the dock starts to leave or the picture has something new to show, if
+    /// they are waiting to.
     pub(in crate::gui) fn cine_wake(&self) -> Option<Duration> {
         if !matches!(self.eng.view, View::Cinema) {
             return None;
         }
-        HOLD.checked_sub(self.cine.dock.seen.elapsed()).map(|d| d + Duration::from_millis(20))
+        let dock = HOLD.checked_sub(self.cine.dock.seen.elapsed()).map(|d| d + Duration::from_millis(20));
+        [dock, self.cine.nap].into_iter().flatten().min()
     }
 
     pub(super) fn on_cine_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -227,6 +256,8 @@ impl Player {
                     self.set_cine_pref(Pref::Scene, i, cx);
                 }
             }
+            "n" => self.cycle_cine_pref(Pref::Scene, cx),
+            "p" => self.set_cine_pref(Pref::Scene, self.cine_pref(Pref::Scene) + SCENES.len() - 1, cx),
             "v" => self.cycle_cine_pref(Pref::Style, cx),
             "b" => self.cycle_cine_pref(Pref::Look, cx),
             "x" => self.toggle_cine_wide(cx),
@@ -253,7 +284,7 @@ impl Player {
             "move" => self.cine.dock.seen = Instant::now(),
             "hide" => self.cine.dock.seen = Instant::now().checked_sub(HOLD).unwrap_or_else(Instant::now),
             "leave" => self.leave_cinema(cx),
-            "info" => eprintln!("  cinema: {:.1} ms a frame, drawn at {:.2} of full size", self.cine.frame * 1000., self.cine.speed),
+            "info" => eprintln!("  cinema: {:.1} ms a frame, drawn at {:.2} of full size; {}", self.cine.frame * 1000., self.cine.speed, self.cine.film_info()),
             _ => {}
         }
         let _ = window;
@@ -507,31 +538,44 @@ impl Player {
     /// Scenes, lyric styles and looks in one place, with the picture going on behind it.
     fn mood_panel(&self, vw: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let scene = self.cine_pref(Pref::Scene);
-        let tiles = SCENES.iter().enumerate().map(|(i, c)| {
+        let tile = |i: usize, cx: &mut Context<Self>| {
+            let c = &SCENES[i];
             let on = i == scene;
             let (a, b) = swatch(c.key);
             div()
                 .id(("cine-scene", i))
                 .relative()
                 .flex()
-                .flex_col()
-                .justify_end()
                 .flex_1()
-                .min_w(px(80.))
-                .h(px(66.))
-                .p(px(9.))
                 .rounded(px(12.))
                 .overflow_hidden()
                 .cursor_pointer()
                 .bg(linear_gradient(155., linear_color_stop(gpui::rgb(a), 0.), linear_color_stop(gpui::rgb(b), 0.9)))
                 .border_2()
                 .border_color(if on { dim(0.95) } else { dim(0.) })
-                .when(!on, |d| d.opacity(0.72).hover(|s| s.opacity(1.)))
-                .child(div().absolute().top(px(8.)).left(px(9.)).child(icon(c.icon).size(px(16.)).text_color(dim(0.95))))
-                .child(div().absolute().top(px(7.)).right(px(9.)).text_size(px(10.)).text_color(dim(0.55)).child(i.to_string()))
-                .child(div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(c.name))
+                .when(!on, |d| d.opacity(0.78).hover(|s| s.opacity(1.)))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_cine_pref(Pref::Scene, i, cx)))
-        });
+        };
+        let name = |i: usize| div().text_size(px(12.)).whitespace_nowrap().font_weight(gpui::FontWeight::SEMIBOLD).child(SCENES[i].name);
+        let films: Vec<_> = (0..OLDER)
+            .map(|i| {
+                tile(i, cx)
+                    .flex_col()
+                    .justify_end()
+                    .min_w(px(FILM_W))
+                    .h(px(FILM_H))
+                    .p(px(8.))
+                    .child(div().absolute().top(px(8.)).left(px(8.)).child(icon(SCENES[i].icon).size(px(16.)).text_color(dim(0.95))))
+                    .when(i < 10, |d| d.child(div().absolute().top(px(7.)).right(px(8.)).text_size(px(10.)).text_color(dim(0.6)).child(i.to_string())))
+                    .child(name(i))
+            })
+            .collect();
+        let older: Vec<_> = (OLDER..SCENES.len())
+            .map(|i| {
+                let mark = icon(SCENES[i].icon).size(px(13.)).text_color(dim(0.9));
+                tile(i, cx).items_center().gap(px(7.)).min_w(px(STAGE_W)).h(px(STAGE_H)).px(px(10.)).child(mark).child(name(i))
+            })
+            .collect();
         let row = |label: &'static str, key: &'static str, body: Vec<AnyElement>| {
             div()
                 .flex()
@@ -561,12 +605,12 @@ impl Player {
             .id("cine-panel")
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .w(px((vw - 40.).min(960.)))
+            .w(px((vw - 40.).min(PANEL_W)))
             .p(px(16.))
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(div().flex().flex_wrap().gap(px(8.)).children(tiles))
+            .child(div().flex().flex_col().gap(px(8.)).children([films, older].map(|tiles| div().flex().flex_wrap().gap(px(8.)).children(tiles))))
             .child(row("Lyrics", "V", chips(Pref::Style)))
             .child(row("Look", "B", chips(Pref::Look)))
             .child(row("Frame", "X · H", frame))
