@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Pixels,
-    Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point,
+    Point, Radians, ScaledPixels, Size,
+    bounds_tree::BoundsTree,
+    point,
+    stage::{Lens, PlacedStage},
 };
 use std::{
     fmt::Debug,
@@ -32,6 +35,10 @@ pub(crate) struct Scene {
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
     pub(crate) polychrome_sprites: Vec<PolychromeSprite>,
     pub(crate) surfaces: Vec<PaintSurface>,
+    /// See [`crate::stage`].
+    pub(crate) stage: Option<PlacedStage>,
+    /// The lens and the order of the last thing it films.
+    pub(crate) lens: Option<(Lens, DrawOrder)>,
 }
 
 impl Scene {
@@ -46,6 +53,24 @@ impl Scene {
         self.monochrome_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.stage = None;
+        self.lens = None;
+    }
+
+    /// Puts the frame's stage above everything painted inside its bounds so far.
+    pub fn insert_stage(&mut self, mut stage: PlacedStage) {
+        stage.order = self.primitive_bounds.insert(stage.bounds);
+        self.paint_operations
+            .push(PaintOperation::Stage(Box::new(stage.clone())));
+        self.stage = Some(stage);
+    }
+
+    /// Films everything painted so far; `bounds` is the whole window.
+    pub fn insert_lens(&mut self, lens: Lens, bounds: Bounds<ScaledPixels>) {
+        let order = self.primitive_bounds.insert(bounds);
+        self.paint_operations
+            .push(PaintOperation::Lens(lens, bounds));
+        self.lens = Some((lens, order));
     }
 
     pub fn len(&self) -> usize {
@@ -66,9 +91,12 @@ impl Scene {
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let mut primitive = primitive.into();
-        let clipped_bounds = primitive
-            .bounds()
-            .intersect(&primitive.content_mask().bounds);
+        // Transformed sprites are clipped and stacked by where they end up.
+        let bounds = match &primitive {
+            Primitive::MonochromeSprite(sprite) => sprite.transformation.bounds_of(sprite.bounds),
+            other => *other.bounds(),
+        };
+        let clipped_bounds = bounds.intersect(&primitive.content_mask().bounds);
 
         if clipped_bounds.is_empty() {
             return;
@@ -118,6 +146,8 @@ impl Scene {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
+                PaintOperation::Stage(stage) => self.insert_stage((**stage).clone()),
+                PaintOperation::Lens(lens, bounds) => self.insert_lens(*lens, *bounds),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
             }
@@ -144,29 +174,53 @@ impl Scene {
         ),
         allow(dead_code)
     )]
+    #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub(crate) fn batches(&self) -> impl Iterator<Item = PrimitiveBatch<'_>> {
+        self.batches_in(0..DrawOrder::MAX)
+    }
+
+    /// The batches of the primitives whose order is in `orders`.
+    pub(crate) fn batches_in(
+        &self,
+        orders: Range<DrawOrder>,
+    ) -> impl Iterator<Item = PrimitiveBatch<'_>> {
+        // `finish` sorted every list by order.
+        macro_rules! within {
+            ($list:expr) => {{
+                let start = $list.partition_point(|p| p.order < orders.start);
+                let end = $list.partition_point(|p| p.order < orders.end);
+                &$list[start..end.max(start)]
+            }};
+        }
+        let shadows = within!(self.shadows);
+        let quads = within!(self.quads);
+        let paths = within!(self.paths);
+        let underlines = within!(self.underlines);
+        let monochrome_sprites = within!(self.monochrome_sprites);
+        let polychrome_sprites = within!(self.polychrome_sprites);
+        let surfaces = within!(self.surfaces);
         BatchIterator {
-            shadows: &self.shadows,
+            shadows,
             shadows_start: 0,
-            shadows_iter: self.shadows.iter().peekable(),
-            quads: &self.quads,
+            shadows_iter: shadows.iter().peekable(),
+            quads,
             quads_start: 0,
-            quads_iter: self.quads.iter().peekable(),
-            paths: &self.paths,
+            quads_iter: quads.iter().peekable(),
+            paths,
             paths_start: 0,
-            paths_iter: self.paths.iter().peekable(),
-            underlines: &self.underlines,
+            paths_iter: paths.iter().peekable(),
+            underlines,
             underlines_start: 0,
-            underlines_iter: self.underlines.iter().peekable(),
-            monochrome_sprites: &self.monochrome_sprites,
+            underlines_iter: underlines.iter().peekable(),
+            monochrome_sprites,
             monochrome_sprites_start: 0,
-            monochrome_sprites_iter: self.monochrome_sprites.iter().peekable(),
-            polychrome_sprites: &self.polychrome_sprites,
+            monochrome_sprites_iter: monochrome_sprites.iter().peekable(),
+            polychrome_sprites,
             polychrome_sprites_start: 0,
-            polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
-            surfaces: &self.surfaces,
+            polychrome_sprites_iter: polychrome_sprites.iter().peekable(),
+            surfaces,
             surfaces_start: 0,
-            surfaces_iter: self.surfaces.iter().peekable(),
+            surfaces_iter: surfaces.iter().peekable(),
         }
     }
 }
@@ -192,6 +246,8 @@ pub(crate) enum PrimitiveKind {
 
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    Stage(Box<PlacedStage>),
+    Lens(Lens, Bounds<ScaledPixels>),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
 }
@@ -599,6 +655,28 @@ impl TransformationMatrix {
                     + self.rotation_scale[1][1] * other.translation[1],
             ],
         }
+    }
+
+    /// The box around `bounds` once transformed.
+    pub(crate) fn bounds_of(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        if *self == Self::unit() {
+            return bounds;
+        }
+        let m = &self.rotation_scale;
+        let (x0, y0) = (bounds.origin.x.0, bounds.origin.y.0);
+        let (x1, y1) = (x0 + bounds.size.width.0, y0 + bounds.size.height.0);
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+            for i in 0..2 {
+                let v = m[i][0] * x + m[i][1] * y + self.translation[i];
+                lo[i] = lo[i].min(v);
+                hi[i] = hi[i].max(v);
+            }
+        }
+        Bounds::from_corners(
+            point(ScaledPixels(lo[0]), ScaledPixels(lo[1])),
+            point(ScaledPixels(hi[0]), ScaledPixels(hi[1])),
+        )
     }
 
     /// Apply transformation to a point, mainly useful for debugging

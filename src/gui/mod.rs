@@ -9,7 +9,6 @@ mod activity;
 mod bar;
 mod browse;
 mod cover;
-mod edit;
 mod listens;
 mod cinema;
 mod devices;
@@ -303,7 +302,7 @@ pub struct Player {
     /// Where the playlist page wants its moving cover painted, and the next wake for its frames.
     cover_slot: cover::CoverSlot,
     cover_wake: Cell<Option<Instant>>,
-    edit: edit::EditFx,
+    cine: cinema::Cine,
     /// Lyric lines with a Genius annotation: (lyrics file, annotations loaded, per line).
     genius_marks: Option<(String, bool, Vec<bool>)>,
     genius_requested: std::collections::HashSet<String>,
@@ -376,10 +375,6 @@ pub struct Player {
     panes_redrawn: Instant,
     /// When the Lyrics panel was last woken for paced karaoke fill (30 Hz).
     karaoke_wake: Cell<Option<Instant>>,
-    /// Cinema: whether the pointer is in the top strip that brings the bar back, and when that
-    /// last changed (see `cine_bar_reveal`).
-    cine_in_zone: bool,
-    cine_zone_at: Instant,
     /// Whether the last frame was Cinema, and whether Cinema made the window fullscreen.
     was_cinema: bool,
     cine_fullscreen: bool,
@@ -591,7 +586,7 @@ impl Player {
             cover_ed: None,
             cover_slot: Default::default(),
             cover_wake: Cell::new(None),
-            edit: edit::EditFx::new(),
+            cine: cinema::Cine::new(),
             genius_marks: None,
             genius_requested: Default::default(),
             queue_drop_at: None,
@@ -635,8 +630,6 @@ impl Player {
             glow_wake: Cell::new(None),
             panes_redrawn: now,
             karaoke_wake: Cell::new(None),
-            cine_in_zone: false,
-            cine_zone_at: now,
             was_cinema: false,
             cine_fullscreen: false,
             gpu: Default::default(),
@@ -688,6 +681,10 @@ impl Player {
         }
     }
 
+    fn in_cinema(&self) -> bool {
+        matches!(self.eng.view, View::Cinema)
+    }
+
     fn is_playing(&self) -> bool {
         self.eng.pb.active && !self.eng.pb.paused
     }
@@ -713,11 +710,7 @@ impl Player {
 
     fn go(&mut self, view: View, cx: &mut Context<Self>) {
         if self.page != browse::Page::Engine || self.eng.view != view {
-            let here = self.nav_state();
-            if self.back.last() != Some(&here) {
-                self.back.push(here);
-            }
-            self.fwd.clear();
+            self.remember_nav();
         }
         let changed = self.page != browse::Page::Engine;
         self.page = browse::Page::Engine;
@@ -1020,8 +1013,10 @@ impl Player {
             self.close_modal(cx);
         } else if self.full_player {
             self.open_full_player(false, cx);
-        } else if matches!(self.eng.view, View::Cinema) {
-            self.eng.trigger_button(ButtonAction::Home);
+        } else if self.in_cinema() {
+            if !self.close_cine_panel() {
+                self.leave_cinema(cx);
+            }
         } else {
             return false;
         }
@@ -1214,6 +1209,11 @@ impl Player {
             "full" => self.open_full_player(true, cx),
             "unfull" => self.open_full_player(false, cx),
             "cinema" => self.act(ButtonAction::OpenCinema, cx),
+            // `cine:scene,3` / `cine:style,2` / `cine:look,1` / `cine:key,x` / `cine:move`
+            "cine" => {
+                let (what, v) = arg.split_once(',').unwrap_or((arg, ""));
+                self.test_cinema(what, v, window, cx);
+            }
             "settings" => self.act(ButtonAction::Settings, cx),
             "studio" => self.act(ButtonAction::OpenVisualizer, cx),
             "effects" => self.act(ButtonAction::SettingsTab(crate::SettingsTab::Effects), cx),
@@ -1396,7 +1396,6 @@ impl Player {
         let toast_anim = !self.eng.status.is_empty() && (toast_age < 0.28 || (toast_age >= 3.55 && toast_age < 4.25));
         let loading = self.eng.busy || self.eng.artist_loading_name.is_some() || self.eng.album_loading_name.is_some();
         let full_opening = self.full_player && self.full_opened.elapsed() < Duration::from_millis(anim_ms(380) + 120);
-        let cinema_live = matches!(self.eng.view, View::Cinema) && playing;
         let viz_live = matches!(self.eng.view, View::Visualizer) && (playing || !self.eng.viz.is_settled());
         let stats_tick = playing
             && matches!(self.eng.view, View::Stats)
@@ -1411,8 +1410,7 @@ impl Player {
                 || art_moving
                 || full_opening
                 || full_lyrics_moving
-                || (self.full_player && (art_fade || like_pop || play_pop))
-                || cinema_live,
+                || (self.full_player && (art_fade || like_pop || play_pop)),
             sidebar: pill,
             main: hovering || art_fade || scrolling_list || loading || viz_live || stats_tick,
             panel: scrolling_queue || lyrics_moving,
@@ -1569,8 +1567,8 @@ impl Player {
         let mut wait: Option<Duration> = None;
         let mut take_min = |d: Duration| wait = Some(wait.map_or(d, |cur| cur.min(d)));
 
-        // Cinema: the bar holds after the pointer leaves its strip, then slides away.
-        if let Some(d) = self.cine_bar_wake() {
+        // Cinema: the controls leave some time after the pointer stops.
+        if let Some(d) = self.cine_wake() {
             take_min(d);
         }
 
@@ -1582,7 +1580,7 @@ impl Player {
                 let still = reduced_motion() || self.eng.lib.ui.static_backdrop;
                 if lyrics::karaoke_moving(&self.eng, self.eng.lyric_position()) {
                     take_min(Duration::from_millis(33));
-                } else if !still {
+                } else if !still && !self.cine.plate_flows() {
                     // The blurred backdrop drifts at most 3 px a second.
                     take_min(Duration::from_millis(100));
                 } else {
@@ -1645,7 +1643,7 @@ impl Player {
         cx.spawn(async move |cx| loop {
             let wait = match pace {
                 GpuPace::Off => return,
-                GpuPace::Fast => Duration::from_millis(33),
+                GpuPace::Fast | GpuPace::Scene => Duration::from_millis(33),
                 GpuPace::Glow => glow_step(gpui::anim::time()),
                 GpuPace::Slow => Duration::from_millis(250),
             };
@@ -1833,7 +1831,7 @@ impl Player {
             self.selection_anchor = None;
             self.download_selection.clear();
             let prev = browse::NavState { page: self.page.clone(), view: self.last_view.clone() };
-            if self.back.last() != Some(&prev) {
+            if prev.view != View::Cinema && self.back.last() != Some(&prev) {
                 self.back.push(prev);
                 self.fwd.clear();
             }
@@ -1969,6 +1967,8 @@ enum GpuPace {
     Glow,
     /// Seek bar only.
     Slow,
+    /// The Full Player's liquid backdrop.
+    Scene,
 }
 
 #[derive(Default)]
@@ -2041,8 +2041,6 @@ impl Render for Player {
         self.bar_jobs_sig = jobs_sig;
         // A pane that `tick` just found moving (a lyric line changing, a list scroll starting)
         // redraws from the next frame on; after that it keeps itself going while it's live.
-        // Cinema's bar slides and fades for a moment: its pane redraws with it.
-        let cine_moving = matches!(self.eng.view, View::Cinema) && self.cine_bar_moving();
         let wake: Vec<gpui::EntityId> = [
             (&sidebar, panes::PaneKind::Sidebar),
             (&main, panes::PaneKind::Main),
@@ -2050,7 +2048,7 @@ impl Render for Player {
             (&bar, panes::PaneKind::Bar),
         ]
         .into_iter()
-        .filter(|(_, k)| self.live.get(*k) || (*k == panes::PaneKind::Bar && (clock_ticked || cine_moving || jobs_ticked)))
+        .filter(|(_, k)| self.live.get(*k) || (*k == panes::PaneKind::Bar && (clock_ticked || jobs_ticked)))
             .map(|(e, _)| e.entity_id())
             .collect();
         if !wake.is_empty() {
@@ -2062,17 +2060,18 @@ impl Render for Player {
         let covered = self.full_player && self.full_opened.elapsed() > Duration::from_millis(anim_ms(380) + 120);
         if covered {
             // The slots aren't drawn (so nothing else stops them).
-            self.gpu.stop();
+            if self.cine.plate_flows() {
+                Self::run_gpu_motion(&self.gpu, &cx.weak_entity(), GpuPace::Scene, window, cx);
+            } else {
+                self.gpu.stop();
+            }
         }
-        let cinema = matches!(self.eng.view, View::Cinema);
+        let cinema = self.in_cinema();
         if cinema != self.was_cinema {
             self.cine_switch(cinema, window);
         }
-        // In Cinema the bar floats over the picture (see the root's `cinema` branch below).
-        let bar_reveal = if cinema { self.cine_bar_reveal() } else { 1. };
-        if cinema && self.cine_bar_moving() {
-            // Keeps the frames coming until the slide settles.
-            self.elapsed();
+        if !cinema && !self.full_player {
+            self.cine_rest(window);
         }
         self.window_w.set(f32::from(window.viewport_size().width));
         let show_panel = self.panel_shown();
@@ -2080,7 +2079,7 @@ impl Render for Player {
         // Forget icons of panes that aren't shown this frame (and the root's own, redone below).
         self.np_slots
             .borrow_mut()
-            .retain(|s| s.0 == panes::PaneKind::Bar as u8 || (s.0 != 0 && !cinema && (show_panel || s.0 != panes::PaneKind::Panel as u8)));
+            .retain(|s| s.0 != 0 && !cinema && (show_panel || s.0 != panes::PaneKind::Panel as u8));
         let cached = |w: Option<f32>| {
             let s = gpui::StyleRefinement::default().h_full();
             match w {
@@ -2088,7 +2087,9 @@ impl Render for Player {
                 None => s.flex_1().min_w_0(),
             }
         };
-        let body = if cinema {
+        let body = if cinema && covered {
+            div()
+        } else if cinema {
             div().flex().flex_1().min_h_0().child(self.render_cinema(window, cx))
         } else {
             div()
@@ -2140,14 +2141,25 @@ impl Render for Player {
             .on_action(cx.listener(|this, _: &VolumeDown, _, cx| this.act(ButtonAction::VolDown, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.full_player = false;
-                if matches!(this.eng.view, View::Cinema) {
-                    this.eng.trigger_button(ButtonAction::Home);
-                }
+                this.leave_cinema(cx);
                 window.focus(&this.search.focus_handle(cx));
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleLyrics, _, cx| this.set_panel(Panel::Lyrics, cx)))
-            .on_action(cx.listener(|this, _: &ToggleQueue, _, cx| this.set_panel(Panel::Queue, cx)))
+            .on_action(cx.listener(|this, _: &ToggleLyrics, _, cx| {
+                // Cinema shows the lyrics already, and has no side panels.
+                if !this.in_cinema() {
+                    this.set_panel(Panel::Lyrics, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleQueue, _, cx| {
+                if this.in_cinema() {
+                    this.leave_cinema(cx);
+                    if this.panel() == Panel::Queue {
+                        return;
+                    }
+                }
+                this.set_panel(Panel::Queue, cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleFullPlayer, _, cx| {
                 let open = !this.full_player;
                 this.open_full_player(open, cx)
@@ -2177,8 +2189,8 @@ impl Render for Player {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &OpenCinema, _, cx| {
-                if matches!(this.eng.view, View::Cinema) {
-                    this.act(ButtonAction::Home, cx)
+                if this.in_cinema() {
+                    this.leave_cinema(cx)
                 } else {
                     this.full_player = false;
                     this.act(ButtonAction::OpenCinema, cx)
@@ -2250,8 +2262,12 @@ impl Render for Player {
                 }
             }))
             .on_action(cx.listener(|this, _: &PlaySelected, _, cx| this.activate_selection(cx)))
-            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.move_selection(-1, cx)))
-            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.move_selection(1, cx)))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| {
+                if this.in_cinema() { this.act(ButtonAction::VolUp, cx) } else { this.move_selection(-1, cx) }
+            }))
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| {
+                if this.in_cinema() { this.act(ButtonAction::VolDown, cx) } else { this.move_selection(1, cx) }
+            }))
             .on_action(cx.listener(|this, _: &ExplainLyric, _, cx| {
                 let pos = this.eng.lyric_position();
                 if let Some(idx) = this.eng.lrc_lines.iter().rposition(|l| l.time_sec <= pos) {
@@ -2260,15 +2276,15 @@ impl Render for Player {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CinemaHud, _, cx| {
-                if matches!(this.eng.view, View::Cinema) {
-                    this.act(ButtonAction::ToggleCinemaHud, cx)
+                if this.in_cinema() {
+                    this.toggle_cine_hud(cx)
                 }
             }))
+            .on_key_down(cx.listener(Self::on_cine_key))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
                 // Clicking anywhere outside a text field returns keys to the player and closes menus.
-                let in_field = this.search.focus_handle(cx).is_focused(window)
-                    || this.filter_q.focus_handle(cx).is_focused(window);
-                if !in_field {
+                // A field that took the click has already claimed it.
+                if !window.default_prevented() {
                     window.focus(&this.focus);
                 }
                 if this.ctx_menu.take().is_some() | this.popover.take().is_some() {
@@ -2276,7 +2292,6 @@ impl Render for Player {
                 }
             }))
             .on_mouse_move(cx.listener(Self::on_drag_move))
-            .on_mouse_move(cx.listener(Self::on_cinema_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_drag_end))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_drag_end))
             .relative()
@@ -2291,18 +2306,8 @@ impl Render for Player {
             // what's underneath.
             .when(!covered, |d| {
                 if cinema {
-                    // In Cinema the bar floats over the picture instead of taking a row: it slides
-                    // up and fades out, and comes back while the pointer is in the top strip.
-                    let floating = div()
-                        .absolute()
-                        .top(px(-slide(64.) * (1. - bar_reveal)))
-                        .left_0()
-                        .w_full()
-                        .h(px(64.))
-                        .opacity(bar_reveal)
-                        .child(gpui::AnyView::from(bar).cached(gpui::StyleRefinement::default().w_full().flex_none().h(px(64.))))
-                        .child(self.slot_painter(false, cx));
-                    d.child(self.slot_painter(true, cx)).child(body).child(floating)
+                    // Cinema fills the window and has controls of its own.
+                    d.child(self.slot_painter(true, cx)).child(body).child(self.slot_painter(false, cx))
                 } else {
                     d.child(gpui::AnyView::from(bar).cached(gpui::StyleRefinement::default().w_full().flex_none().h(px(64.))))
                         .child(self.slot_painter(true, cx))
@@ -2310,7 +2315,7 @@ impl Render for Player {
                         .child(self.slot_painter(false, cx))
                 }
             })
-            .when(self.full_player, |d| d.child(self.render_full_player(cx)));
+            .when(self.full_player, |d| d.child(self.render_full_player(window, cx)));
 
         let root = root
             .child(self.cover_painter(covered || cinema, window, cx))

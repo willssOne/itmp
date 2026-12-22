@@ -39,6 +39,8 @@ impl BladeAtlasState {
 
 pub struct BladeTextureInfo {
     pub raw_view: gpu::TextureView,
+    /// Width and height in pixels.
+    pub size: [f32; 2],
 }
 
 impl BladeAtlas {
@@ -76,8 +78,22 @@ impl BladeAtlas {
         let texture = &lock.storage[id];
         BladeTextureInfo {
             raw_view: texture.raw_view,
+            size: texture.size,
         }
     }
+}
+
+/// An 8-bit mask with a transparent pixel added on every side.
+fn bordered(size: Size<DevicePixels>, bytes: &[u8]) -> Vec<u8> {
+    let (w, h) = (size.width.0.max(0) as usize, size.height.0.max(0) as usize);
+    let mut out = vec![0; (w + 2) * (h + 2)];
+    if w > 0 {
+        for (row, line) in bytes.chunks_exact(w).take(h).enumerate() {
+            let at = (row + 1) * (w + 2) + 1;
+            out[at..at + w].copy_from_slice(line);
+        }
+    }
+    out
 }
 
 impl PlatformAtlas for BladeAtlas {
@@ -94,8 +110,26 @@ impl PlatformAtlas for BladeAtlas {
             let Some((size, bytes)) = build()? else {
                 return Ok(None);
             };
-            let tile = lock.allocate(size, key.texture_kind());
-            lock.upload_texture(tile.texture_id, tile.bounds, &bytes);
+            let kind = key.texture_kind();
+            let tile = if kind == AtlasTextureKind::Monochrome {
+                // Glyphs keep a transparent border: the text transforms of `Window` sample
+                // them between pixels, where a neighbour would bleed in.
+                let one = DevicePixels(1);
+                let outer = Size {
+                    width: size.width + one + one,
+                    height: size.height + one + one,
+                };
+                let mut tile = lock.allocate(outer, kind);
+                lock.upload_texture(tile.texture_id, tile.bounds, &bordered(size, &bytes));
+                tile.bounds.origin.x += one;
+                tile.bounds.origin.y += one;
+                tile.bounds.size = size;
+                tile
+            } else {
+                let tile = lock.allocate(size, kind);
+                lock.upload_texture(tile.texture_id, tile.bounds, &bytes);
+                tile
+            };
             lock.tiles_by_key.insert(key.clone(), tile.clone());
             Ok(Some(tile))
         }
@@ -218,6 +252,7 @@ impl BladeAtlasState {
             format,
             raw,
             raw_view,
+            size: [size.width.0 as f32, size.height.0 as f32],
             live_atlas_keys: 0,
             dedicated,
         };
@@ -330,6 +365,7 @@ struct BladeAtlasTexture {
     allocator: BucketedAtlasAllocator,
     raw: gpu::Texture,
     raw_view: gpu::TextureView,
+    size: [f32; 2],
     format: gpu::TextureFormat,
     live_atlas_keys: u32,
     dedicated: bool,

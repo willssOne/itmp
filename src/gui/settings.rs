@@ -488,8 +488,8 @@ impl Player {
         );
 
         let cinema = group_card().child(
-            row_switch("cine-hud", "Always show song info", Some("Keeps the title and Exit button on screen in Cinema. When off, they appear on hover".into()), self.eng.cinema.show_hud)
-                .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCinemaHud, cx))),
+            row_switch("cine-hud", "Keep controls on screen", Some("When off, Cinema's controls hide until you move the pointer".into()), self.eng.lib.ui.cine_hud)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_cine_hud(cx))),
         );
 
         let ui = &lib.ui;

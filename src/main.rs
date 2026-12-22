@@ -2472,6 +2472,8 @@ impl App {
             self.player.stop();
             self.stream = None;
             self.was_playing_file = false;
+            self.lrc_lines.clear();
+            self.lrc_file = None;
         }
         remove_track_files(&self.dir, fname);
         self.edit(|lib| {

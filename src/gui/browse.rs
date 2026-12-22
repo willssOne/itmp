@@ -257,14 +257,22 @@ impl Player {
         NavState { page: self.page.clone(), view: self.eng.view.clone() }
     }
 
+    /// Adds this page to the history before going somewhere new. Cinema isn't a stop of its own:
+    /// going back would throw the window into full screen again.
+    pub(super) fn remember_nav(&mut self) {
+        let here = self.nav_state();
+        if here.view != View::Cinema && self.back.last() != Some(&here) {
+            self.back.push(here);
+        }
+        self.fwd.clear();
+    }
+
     /// Opens one of the app's own pages, remembering where we came from.
     pub(super) fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page == page && self.page != Page::Engine {
             return;
         }
-        let here = self.nav_state();
-        self.back.push(here);
-        self.fwd.clear();
+        self.remember_nav();
         self.page = page;
         self.full_player = false;
         self.ctx_menu = None;
@@ -293,18 +301,22 @@ impl Player {
     pub(super) fn nav_back(&mut self, cx: &mut Context<Self>) {
         let Some(prev) = self.back.pop() else { return };
         let here = self.nav_state();
-        self.fwd.push(here);
+        if !self.in_cinema() {
+            self.fwd.push(here);
+        }
         self.restore_nav(prev, cx);
     }
 
     pub(super) fn nav_forward(&mut self, cx: &mut Context<Self>) {
         let Some(next) = self.fwd.pop() else { return };
         let here = self.nav_state();
-        self.back.push(here);
+        if !self.in_cinema() {
+            self.back.push(here);
+        }
         self.restore_nav(next, cx);
     }
 
-    fn restore_nav(&mut self, st: NavState, cx: &mut Context<Self>) {
+    pub(super) fn restore_nav(&mut self, st: NavState, cx: &mut Context<Self>) {
         self.full_player = false;
         if self.eng.view != st.view {
             self.eng.view = st.view.clone();

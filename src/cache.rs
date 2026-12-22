@@ -168,6 +168,19 @@ pub struct UiPrefs {
     /// Artwork of what each recent search found, by lowercase query.
     #[serde(default)]
     pub recent_art: std::collections::BTreeMap<String, SearchArt>,
+    /// Cinema's scene, lyric style and look by name; empty or unknown means the first choice.
+    #[serde(default)]
+    pub cine_scene: String,
+    #[serde(default)]
+    pub cine_style: String,
+    #[serde(default)]
+    pub cine_look: String,
+    /// Widescreen bars in Cinema.
+    #[serde(default)]
+    pub cine_wide: bool,
+    /// Cinema's controls don't hide on their own.
+    #[serde(default)]
+    pub cine_hud: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

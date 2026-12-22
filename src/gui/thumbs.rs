@@ -114,8 +114,7 @@ impl Thumbs {
         while self.pending.len() < MAX_IN_FLIGHT {
             let Some(key) = self.wanted.pop() else { break };
             self.pending.insert(key.clone());
-            let cover = key.split('@').next().unwrap_or(&key).to_string();
-            let kind = key.rsplit_once('@').map(|(_, k)| k.to_string());
+            let (cover, kind) = split_key(&key);
             let src = eng.dir.join(&cover);
             let bg = cx.background_executor().clone();
             let thumbs_dir = eng.dir.join(".thumbs");
@@ -160,6 +159,21 @@ impl Thumbs {
             self.wanted.drain(..drop);
         }
     }
+}
+
+/// A key is a cover's file name, plus `@size` or `@kind`. File names can have an '@' of their own.
+fn split_key(key: &str) -> (String, Option<String>) {
+    match key.rsplit_once('@') {
+        Some((cover, kind)) if matches!(kind, "cinema" | "backdrop") || kind.parse::<u32>().is_ok() => (cover.into(), Some(kind.into())),
+        _ => (key.into(), None),
+    }
+}
+
+#[test]
+fn covers_with_an_at_sign_keep_their_name() {
+    assert_eq!(split_key("me@home.jpg"), ("me@home.jpg".into(), None));
+    assert_eq!(split_key("me@home.jpg@backdrop"), ("me@home.jpg".into(), Some("backdrop".into())));
+    assert_eq!(split_key("a.png@512"), ("a.png".into(), Some("512".into())));
 }
 
 fn safe_name(cover: &str) -> String {

@@ -38,6 +38,11 @@ pub fn set_fps_cap(fps: u32) {
     FPS_CAP.store(fps, Ordering::Relaxed);
 }
 
+/// The cap set with [`set_fps_cap`], 0 if there is none.
+pub fn fps_cap() -> u32 {
+    FPS_CAP.load(Ordering::Relaxed)
+}
+
 pub(crate) fn frame_interval() -> Option<Duration> {
     match FPS_CAP.load(Ordering::Relaxed) {
         0 => None,

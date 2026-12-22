@@ -25,7 +25,7 @@ pub(super) fn bounds_probe_h(cell: Rc<Cell<f32>>) -> impl IntoElement {
         .size_full()
 }
 
-fn frac_in(b: Bounds<Pixels>, x: Pixels) -> f32 {
+pub(super) fn frac_in(b: Bounds<Pixels>, x: Pixels) -> f32 {
     let w = f32::from(b.size.width).max(1.);
     (f32::from(x - b.origin.x) / w).clamp(0., 1.)
 }
@@ -38,7 +38,7 @@ impl Player {
         if self.seek_drag.is_some() {
             let b = if self.full_player { self.full_seek_bounds.get() } else { self.seek_bounds.get() };
             self.seek_drag = Some(frac_in(b, ev.position.x));
-            if self.full_player {
+            if self.full_player || self.in_cinema() {
                 self.notify_root(cx);
             } else {
                 self.notify_pane(super::panes::PaneKind::Bar, cx);
@@ -46,7 +46,11 @@ impl Player {
         } else if self.vol_drag {
             let v = (frac_in(self.vol_bounds.get(), ev.position.x) * 100.).round() as i32;
             self.eng.player.set_volume(v);
-            self.notify_pane(super::panes::PaneKind::Bar, cx);
+            if self.in_cinema() {
+                self.notify_root(cx);
+            } else {
+                self.notify_pane(super::panes::PaneKind::Bar, cx);
+            }
         } else if let Some(band) = self.eq_drag {
             let b = self.eq_bounds.borrow().get(band).copied();
             if let Some(b) = b {
@@ -99,7 +103,7 @@ impl Player {
         }
     }
 
-    fn transport(&self, big: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn transport(&self, big: bool, cx: &mut Context<Self>) -> Div {
         let s = if big { 1.45 } else { 1. };
         let on = accent_h();
         let off = text2();
@@ -153,7 +157,7 @@ impl Player {
     }
 
     /// Seek bar: thin track that thickens on hover, with a knob while hovered/dragging.
-    fn seek_bar(&self, id: &'static str, full: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn seek_bar(&self, id: &'static str, full: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let frac = self.progress();
         let cell = if full { self.full_seek_bounds.clone() } else { self.seek_bounds.clone() };
         let cell2 = cell.clone();
@@ -436,14 +440,8 @@ impl Player {
                     .on_click(cx.listener(|this, _, _, cx| this.set_panel(super::Panel::Queue, cx))),
             )
             .child(
-                icon_button("btn-cinema", "film", 15., if matches!(self.eng.view, crate::View::Cinema) { accent_h() } else { text2() })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if matches!(this.eng.view, crate::View::Cinema) {
-                            this.act(ButtonAction::Home, cx)
-                        } else {
-                            this.act(ButtonAction::OpenCinema, cx)
-                        }
-                    })),
+                icon_button("btn-cinema", "film", 15., text2())
+                    .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::OpenCinema, cx))),
             )
             .child(
                 icon_button("btn-more", "more-h", 16., if self.popover.as_ref().is_some_and(|p| matches!(p.kind, PopKind::More)) { accent_h() } else { text2() })
@@ -501,7 +499,7 @@ impl Player {
     }
 
     /// Full-window Now Playing: ambient cover backdrop, big artwork, controls and lyrics.
-    pub(super) fn render_full_player(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_full_player(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cur = self.eng.player.current_file.clone().unwrap_or_default();
         let entry = self.eng.lib.entries.get(&cur).cloned();
         let thumb = self.thumbs.get(&self.eng, &cur);
@@ -511,8 +509,11 @@ impl Player {
         let dur = self.eng.pb.dur;
         let liked = entry.as_ref().map(|e| e.liked).unwrap_or(false);
 
-        // Pre-blurred, dithered backdrop (made off-thread from the full cover); the tiny
-        // thumbnail stands in until it is ready. It drifts slowly unless motion is reduced.
+        // The cover's colours as slow liquid. Without shaders or with a still backdrop, and until
+        // the liquid is ready: a pre-blurred, dithered cover (made off-thread from the full one),
+        // with the tiny thumbnail standing in for that. It drifts slowly unless motion is reduced.
+        let liquid = if reduced_motion() || self.eng.lib.ui.static_backdrop { None } else { self.liquid_backdrop(&cur, window, cx) };
+        let (liquid, solid) = liquid.map_or((None, false), |(l, solid)| (Some(l), solid));
         let soft = self.thumbs.backdrop(&self.eng, &cur);
         let still = reduced_motion() || self.eng.lib.ui.static_backdrop || !self.is_playing();
         let t = if still { 0. } else { self.started.elapsed().as_secs_f32() };
@@ -535,12 +536,14 @@ impl Player {
             .size_full()
             .bg(gpui::rgb(0x101012))
             .map(|d| match (soft, thumb) {
+                _ if solid => d,
                 (Some(b), _) => d
                     .child(layer(b.clone(), 0.95 * fade_in, dx, dy, 140.))
                     .when(!still, |d| d.child(layer(b, 0.35 * fade_in, -dx * 1.4, -dy * 1.2, 260.))),
                 (None, Some(t)) => d.child(layer(t, 0.5 * fade_in, 0., 0., 80.)),
                 _ => d,
             })
+            .children(liquid)
             .child(
                 div().absolute().top_0().left_0().size_full().bg(gpui::linear_gradient(
                     180.,
