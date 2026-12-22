@@ -16,6 +16,7 @@ fn main() {
     ))]
     check_wgsl_shaders();
 
+    println!("cargo::rustc-check-cfg=cfg(embedded_hlsl)");
     match target.as_deref() {
         Ok("macos") => {
             #[cfg(target_os = "macos")]
@@ -24,6 +25,10 @@ fn main() {
         Ok("windows") => {
             #[cfg(target_os = "windows")]
             windows::build();
+            // The Windows SDK shader compiler only runs on Windows. Cross builds
+            // embed HLSL for the system D3D compiler on the DirectX fallback path.
+            #[cfg(not(target_os = "windows"))]
+            println!("cargo::rustc-cfg=embedded_hlsl");
         }
         _ => (),
     };
