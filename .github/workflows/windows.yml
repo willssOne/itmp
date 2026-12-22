@@ -24,8 +24,9 @@ jobs:
         shell: pwsh
         run: |
           Expand-Archive packaging/windows/prebuilt.zip target/release
-          & ./target/release/pear-tests.exe
-          if ($LASTEXITCODE -ne 0) { throw "Windows tests failed" }
+          # The harness inherits the app's GUI subsystem, so wait for its process explicitly.
+          $tests = Start-Process target\release\pear-tests.exe -NoNewWindow -Wait -PassThru
+          if ($tests.ExitCode -ne 0) { throw "Windows tests failed ($($tests.ExitCode))" }
 
       - uses: dtolnay/rust-toolchain@stable
         if: github.event_name == 'workflow_dispatch'
