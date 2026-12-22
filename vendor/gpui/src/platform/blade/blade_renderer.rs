@@ -1,7 +1,7 @@
 // Doing `if let` gives you nice scoping with passes/encoders
 #![allow(irrefutable_let_patterns)]
 
-use super::{BladeAtlas, BladeContext, blade_stage::StageRenderer};
+use super::{BladeAtlas, BladeContext, blade_film::FilmRenderer, blade_stage::StageRenderer};
 use crate::{
     Background, Bounds, DevicePixels, GpuSpecs, MonochromeSprite, Path, Point, PolychromeSprite,
     PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, Underline,
@@ -349,6 +349,7 @@ pub struct BladeRenderer {
     frames_without_paths: u32,
     drew_paths: bool,
     stage: StageRenderer,
+    film: FilmRenderer,
     rendering_parameters: RenderingParameters,
 }
 
@@ -421,6 +422,7 @@ impl BladeRenderer {
             frames_without_paths: 0,
             drew_paths: false,
             stage: StageRenderer::default(),
+            film: FilmRenderer::default(),
             rendering_parameters,
         })
     }
@@ -638,6 +640,7 @@ impl BladeRenderer {
         self.gpu.destroy_command_encoder(&mut self.command_encoder);
         self.pipelines.destroy(&self.gpu);
         self.stage.destroy(&self.gpu);
+        self.film.destroy(&self.gpu);
         self.gpu.destroy_surface(&mut self.surface);
         self.destroy_path_intermediate();
     }
@@ -649,7 +652,8 @@ impl BladeRenderer {
         };
         let size = [self.surface_config.size.width, self.surface_config.size.height];
         let stage = scene.stage.as_ref();
-        if self.stage.will_resize(stage, scene.lens.map(|_| size)) {
+        if self.stage.will_resize(stage, scene.lens.map(|_| size)) || self.film.is_foreign(surface.0)
+        {
             self.wait_for_gpu();
         }
 
@@ -691,6 +695,22 @@ impl BladeRenderer {
                 stage,
             );
         }
+        if let Some((film, _)) = &scene.film
+            && let Some(words) =
+                self.film
+                    .begin(&self.gpu, &mut self.command_encoder, surface.0, size, film)
+        {
+            let film = film.clone();
+            self.draw_batches(&film.words, 0..top, words, First::Clear, globals);
+            self.film.draw(
+                &self.gpu,
+                &mut self.command_encoder,
+                &mut self.instance_belt,
+                &self.atlas,
+                &film,
+            );
+        }
+        let film_order = scene.film.as_ref().map_or(top, |film| film.1);
         let stage_order = stage.map_or(top, |stage| stage.order);
         let window = frame.texture_view();
         if let Some((lens, lens_order)) = &scene.lens {
@@ -712,16 +732,24 @@ impl BladeRenderer {
             // A stage painted after the lens isn't filmed.
             let above = stage.filter(|_| filmed.is_none());
             let split = above.map_or(top, |stage| stage.order);
-            self.draw_batches(scene, lens_order..split, window, First::Film(lens), globals);
+            let end = split.min(film_order.max(lens_order));
+            self.draw_batches(scene, lens_order..end, window, First::Film(lens), globals);
             if let Some(stage) = above {
-                self.draw_batches(scene, split..top, window, First::Stage(stage), globals);
+                let end = film_order.max(split);
+                self.draw_batches(scene, split..end, window, First::Stage(stage), globals);
             }
         } else {
-            self.draw_batches(scene, 0..stage_order, window, First::Clear, globals);
-            if let Some(stage) = stage {
+            let end = stage_order.min(film_order);
+            self.draw_batches(scene, 0..end, window, First::Clear, globals);
+            if let Some(stage) = stage.filter(|_| stage_order < film_order) {
                 let first = First::Stage(stage);
-                self.draw_batches(scene, stage_order..top, window, first, globals);
+                self.draw_batches(scene, stage_order..film_order, window, first, globals);
             }
+        }
+        // A film covers the window, whatever is below it.
+        if let Some((film, order)) = &scene.film {
+            let first = First::Show(film.film.opacity);
+            self.draw_batches(scene, *order..top, window, first, globals);
         }
 
         self.command_encoder.present(frame);
@@ -734,6 +762,7 @@ impl BladeRenderer {
         self.wait_for_gpu();
         self.stage
             .after_frame(stage.is_some() || scene.lens.is_some(), &self.gpu);
+        self.film.after_frame(&self.gpu);
         if self.drew_paths {
             self.frames_without_paths = 0;
         } else if self.path_intermediate_texture.is_some() {
@@ -762,7 +791,7 @@ impl BladeRenderer {
                 colors: &[gpu::RenderTarget {
                     view: target,
                     init_op: match first {
-                        First::Stage(_) => gpu::InitOp::Load,
+                        First::Stage(_) | First::Show(_) => gpu::InitOp::Load,
                         _ => gpu::InitOp::Clear(gpu::TextureColor::TransparentBlack),
                     },
                     finish_op: gpu::FinishOp::Store,
@@ -780,6 +809,7 @@ impl BladeRenderer {
                 self.stage
                     .film(&mut pass, self.atlas_sampler, globals.anim_time, lens)
             }
+            First::Show(opacity) => self.film.show(&mut pass, opacity),
         }
         for batch in scene.batches_in(orders) {
             match batch {
@@ -1092,6 +1122,8 @@ enum First<'a> {
     Stage(&'a crate::stage::PlacedStage),
     /// The canvas, through a lens.
     Film(&'a crate::stage::Lens),
+    /// The finished film at this opacity, over what the target already holds.
+    Show(f32),
 }
 
 /// A set of parameters that can be set using a corresponding environment variable.

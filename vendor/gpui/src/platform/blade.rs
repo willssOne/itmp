@@ -2,6 +2,7 @@
 mod apple_compat;
 mod blade_atlas;
 mod blade_context;
+mod blade_film;
 mod blade_renderer;
 mod blade_stage;
 

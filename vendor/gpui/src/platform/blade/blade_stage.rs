@@ -120,14 +120,26 @@ struct LensData {
 }
 
 #[derive(Clone, Copy)]
-struct Target {
-    texture: gpu::Texture,
-    view: gpu::TextureView,
-    size: [u32; 2],
+pub(super) struct Target {
+    pub texture: gpu::Texture,
+    pub view: gpu::TextureView,
+    pub size: [u32; 2],
 }
 
 impl Target {
-    fn new(gpu: &gpu::Context, name: &str, format: gpu::TextureFormat, size: [u32; 2]) -> Self {
+    pub fn new(gpu: &gpu::Context, name: &str, format: gpu::TextureFormat, size: [u32; 2]) -> Self {
+        Self::with_levels(gpu, name, format, size, 1).0
+    }
+
+    /// With `count` ever smaller copies of itself, and a view of each of them if that's more
+    /// than one.
+    pub fn with_levels(
+        gpu: &gpu::Context,
+        name: &str,
+        format: gpu::TextureFormat,
+        size: [u32; 2],
+        count: u32,
+    ) -> (Self, Vec<gpu::TextureView>) {
         let size = [size[0].max(1), size[1].max(1)];
         let texture = gpu.create_texture(gpu::TextureDesc {
             name,
@@ -138,7 +150,7 @@ impl Target {
                 depth: 1,
             },
             array_layer_count: 1,
-            mip_level_count: 1,
+            mip_level_count: count,
             sample_count: 1,
             dimension: gpu::TextureDimension::D2,
             usage: gpu::TextureUsage::RESOURCE | gpu::TextureUsage::TARGET,
@@ -153,14 +165,31 @@ impl Target {
                 subresources: &Default::default(),
             },
         );
-        Self {
+        let level = |base_mip_level| {
+            gpu.create_texture_view(
+                texture,
+                gpu::TextureViewDesc {
+                    name,
+                    format,
+                    dimension: gpu::ViewDimension::D2,
+                    subresources: &gpu::TextureSubresources {
+                        base_mip_level,
+                        mip_level_count: std::num::NonZeroU32::new(1),
+                        ..Default::default()
+                    },
+                },
+            )
+        };
+        let levels = if count > 1 { (0..count).map(level).collect() } else { Vec::new() };
+        let target = Self {
             texture,
             view,
             size,
-        }
+        };
+        (target, levels)
     }
 
-    fn destroy(self, gpu: &gpu::Context) {
+    pub fn destroy(self, gpu: &gpu::Context) {
         gpu.destroy_texture_view(self.view);
         gpu.destroy_texture(self.texture);
     }
@@ -305,7 +334,7 @@ impl Pipelines {
 }
 
 /// Origin and size of a tile in its texture's coordinates, then its size in pixels.
-fn placed(atlas: &BladeAtlas, tile: &AtlasTile) -> (gpu::TextureView, [f32; 4], [f32; 4]) {
+pub(super) fn placed(atlas: &BladeAtlas, tile: &AtlasTile) -> (gpu::TextureView, [f32; 4], [f32; 4]) {
     let info = atlas.get_texture_info(tile.texture_id);
     let [tw, th] = info.size;
     let (x, y) = (tile.bounds.origin.x.0 as f32, tile.bounds.origin.y.0 as f32);
