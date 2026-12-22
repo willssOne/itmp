@@ -708,7 +708,7 @@ impl Player {
             .child(div().text_size(px(13.)).text_color(text2()).child(if busy {
                 "Searching…".to_string()
             } else if tab == SearchTab::Songs {
-                "Click to play · Right-click to download or preview · Ctrl-click to select".to_string()
+                "Click to play · Right-click for more · Ctrl-click to select".to_string()
             } else {
                 "Open a release to see its songs".to_string()
             }))

@@ -1310,7 +1310,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn mpv_streams_partial_audio_and_reuses_ranges_after_seek() {
         use std::sync::atomic::AtomicUsize;
-        if std::env::var_os("PEAR_TEST_PREVIEW").is_none() {
+        if std::env::var_os("PEAR_TEST_STREAM").is_none() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("pear-ranges-{}", std::process::id()));

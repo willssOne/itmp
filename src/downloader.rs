@@ -1398,15 +1398,6 @@ pub(crate) fn audio_candidates(title: &str, artist: &str, dur: u64) -> Vec<(i64,
     found
 }
 
-/// The best audio source for `(title, artist, dur)` (see `audio_candidates`).
-pub(crate) fn pick_best_audio_source(title: &str, artist: &str, dur: u64) -> Result<String, String> {
-    audio_candidates(title, artist, dur)
-        .into_iter()
-        .next()
-        .map(|(_, url, _)| url)
-        .ok_or_else(|| format!("no official audio source matches '{artist} - {title}'"))
-}
-
 pub(crate) fn try_audio<T>(source: &str, title: &str, artist: &str, dur: u64,
     attempt: impl FnMut(&str) -> Result<T, String>) -> Result<T, String> {
     if source.starts_with("ytsearch") || source.starts_with("audiosearch") {

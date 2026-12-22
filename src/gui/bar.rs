@@ -266,24 +266,7 @@ impl Player {
             }
             None => div(),
         };
-        let lcd_inner = if let Some(preview) = &self.eng.preview {
-            let job = preview.job.clone();
-            div().flex().flex_1().min_w_0().items_center().gap(px(8.)).px(px(10.))
-                .child(div().flex().flex_col().flex_1().min_w_0()
-                    .child(div().truncate().text_size(px(13.)).child(SharedString::from(job.label())))
-                    .child(div().text_size(px(11.)).text_color(text2()).child("Preview · First 10 seconds")))
-                .when(!job.source.starts_with("local:"), |d| d.child(
-                    icon_button("preview-save", "download", 16., accent_h())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.eng.request_track(job.clone());
-                            cx.notify();
-                        }))))
-                .child(icon_button("preview-stop", "x", 15., text2())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.eng.stop_preview(true);
-                        cx.notify();
-                    })))
-        } else if entry.is_some() {
+        let lcd_inner = if entry.is_some() {
             div()
                 .relative()
                 .flex()
@@ -368,17 +351,14 @@ impl Player {
                     .bg(lcd())
                     .border_1()
                     .border_color(separator())
-                    .when(self.eng.preview.is_some(), |d| d.child(
-                        div().size(px(46.)).flex().items_center().justify_center()
-                            .child(icon("headphones").size(px(20.)).text_color(accent_h()))))
-                    .when(self.eng.preview.is_none(), |d| d.child(
+                    .child(
                         div()
                             .id("lcd-art")
                             .flex_none()
                             .cursor_pointer()
                             .child(art)
                             .on_click(cx.listener(|this, _, _, cx| this.open_full_player(true, cx))),
-                    ))
+                    )
                     .child(lcd_inner),
             );
 

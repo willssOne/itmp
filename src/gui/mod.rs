@@ -512,14 +512,12 @@ impl Player {
         // Both paths are safe to run twice: the session is taken on the first flush.
         subs.push(cx.on_app_quit(|this, _| {
             this.eng.flush_listening_session(true);
-            this.eng.stop_preview(false);
             this.eng.player.stop();
             crate::update::launch_pending_installer();
             async {}
         }));
         cx.on_release(|this, _| {
             this.eng.flush_listening_session(true);
-            this.eng.stop_preview(false);
             this.eng.player.stop();
             crate::update::launch_pending_installer();
         })
@@ -1467,7 +1465,6 @@ impl Player {
         e.queue.front().hash(&mut h);
         e.lib.entries.len().hash(&mut h);
         e.busy.hash(&mut h);
-        e.preview.as_ref().map(|p| p.token).hash(&mut h);
         e.active_job.as_ref().map(|j| j.id).hash(&mut h);
         crate::jobs::sig().hash(&mut h);
         e.jobs.len().hash(&mut h);

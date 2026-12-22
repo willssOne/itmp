@@ -15,7 +15,6 @@ mod eq;
 mod connect;
 mod genius;
 mod proc;
-mod preview;
 mod plcover;
 mod stream;
 mod jobs;
@@ -277,7 +276,6 @@ enum WorkerMsg {
     StreamReady(u64, String, bool, bool, Result<stream::Stream, String>),
     /// Artwork found for songs saved without any.
     Artwork(Vec<songart::Found>),
-    PreviewSource(u64, Result<String, String>),
     Progress(String),
     SearchDone(u64, String, Result<search::SearchPage, String>),
     MoreSongs(u64, Result<downloader::SongPage, String>),
@@ -602,7 +600,6 @@ struct App {
 
     jobs: VecDeque<Job>,
     active_job: Option<Job>,
-    preview: Option<preview::Preview>,
     stream: Option<stream::Stream>,
     import_groups: Vec<ImportGroup>,
     next_job_id: u64,
@@ -853,7 +850,6 @@ impl App {
             cover_accent_file: None,
             jobs: VecDeque::new(),
             active_job: None,
-            preview: None,
             stream: None,
             import_groups: Vec::new(),
             next_job_id: 0,
@@ -1066,7 +1062,6 @@ impl App {
 
     /// Play or queue online songs without scheduling an offline download.
     fn request_track(&mut self, mut job: Job) {
-        if job.play || self.previewing(&job) { self.stop_preview(true); }
         job.keep |= !job.play && job.enqueue.is_none();
         if let Some(file) = self.find_saved(&job) {
             if job.playlist.is_some() || job.liked || job.keep {
@@ -2082,7 +2077,6 @@ impl App {
     }
 
     fn play_filename_internal(&mut self, fname: &str, record_history: bool, rebuild_up: bool) {
-        self.stop_preview(false);
         self.play_when_ready = None;
         if let Some(entry) = self.lib.entries.get(fname).filter(|e| e.stream.is_some()).cloned() {
             self.next_job_id += 1;
@@ -2212,7 +2206,6 @@ impl App {
     }
 
     fn toggle_play_or_start(&mut self) {
-        if self.preview.is_some() { self.stop_preview(true); return; }
         if self.pb.active {
             self.player.toggle_pause();
         } else if let Some(cur) = self.player.current_file.clone() {
@@ -3616,7 +3609,6 @@ impl App {
     /// `ended` is true when the song finished by itself.
     fn play_next(&mut self, ended: bool) {
         self.play_when_ready = None;
-        self.stop_preview(true);
         if let Some(q) = self.queue.pop_front() {
             self.play_filename_internal(&q, true, false);
             if matches!(self.view, View::Queue) {
@@ -3648,7 +3640,6 @@ impl App {
     }
 
     fn play_prev(&mut self) {
-        self.stop_preview(true);
         if self.pb.pos > 4.0 {
             self.player.seek_rel(-self.pb.pos);
             self.smooth_pos = 0.0;
@@ -3776,7 +3767,6 @@ impl App {
                 self.player.set_volume(v);
             }
             qol::SleepAction::PauseAndRestore(restore) => {
-                self.stop_preview(false);
                 self.player.set_pause(true);
                 if let Some(v) = restore {
                     self.player.set_volume(v);
@@ -3852,7 +3842,7 @@ impl App {
 
     /// Applies finished background work; true if anything arrived.
     fn poll_worker(&mut self) -> bool {
-        let mut any = self.poll_preview();
+        let mut any = false;
         while let Ok(msg) = self.rx.try_recv() {
             any = true;
             match msg {
@@ -3880,7 +3870,6 @@ impl App {
                         self.refresh_cover_accent(current.as_deref());
                     }
                 }
-                WorkerMsg::PreviewSource(token, source) => self.start_sample(token, source.map(Into::into)),
                 WorkerMsg::Progress(p) => self.set_notice(p),
                 WorkerMsg::Remote(cmd) => self.remote_control(cmd),
                 WorkerMsg::ThumbReady(key, path) => {
