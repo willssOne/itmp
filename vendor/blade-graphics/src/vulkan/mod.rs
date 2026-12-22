@@ -138,6 +138,11 @@ impl Frame {
             aspects: crate::TexelAspects::COLOR,
         }
     }
+
+    /// Whether the window can show this frame; if not, the swapchain has to be made again.
+    pub fn is_valid(&self) -> bool {
+        self.image_index.is_some()
+    }
 }
 
 fn map_timeout(millis: u32) -> u64 {

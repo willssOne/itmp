@@ -20,6 +20,12 @@ impl super::Surface {
         }
     }
 
+    /// Whether there is a swapchain to draw to. A window without an area (minimized, or still
+    /// being made) has none.
+    pub fn is_ready(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
     pub fn acquire_frame(&mut self) -> super::Frame {
         let acquire_semaphore = self.next_semaphore;
         match unsafe {
@@ -41,7 +47,10 @@ impl super::Surface {
                     image_index: Some(index),
                 }
             }
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            Err(
+                vk::Result::ERROR_OUT_OF_DATE_KHR
+                | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT,
+            ) => {
                 log::warn!("Acquire failed because the surface is out of date");
                 super::Frame {
                     internal: self.frames[0],
@@ -151,7 +160,11 @@ impl super::Context {
         }
     }
 
-    pub fn reconfigure_surface(&self, surface: &mut super::Surface, config: crate::SurfaceConfig) {
+    pub fn reconfigure_surface(
+        &self,
+        surface: &mut super::Surface,
+        mut config: crate::SurfaceConfig,
+    ) {
         let khr_surface = self.instance.surface.as_ref().unwrap();
 
         let capabilities = unsafe {
@@ -159,6 +172,16 @@ impl super::Context {
                 .get_physical_device_surface_capabilities(self.physical_device, surface.raw)
                 .unwrap()
         };
+        // Pear Music: on Windows a swapchain must have exactly the window's size, and a window
+        // without an area can't have one.
+        let hidden = cfg!(windows)
+            && (capabilities.max_image_extent.width == 0
+                || capabilities.max_image_extent.height == 0);
+        if cfg!(windows) && !hidden {
+            let (min, max) = (capabilities.min_image_extent, capabilities.max_image_extent);
+            config.size.width = config.size.width.clamp(min.width, max.width);
+            config.size.height = config.size.height.clamp(min.height, max.height);
+        }
         if config.size.width < capabilities.min_image_extent.width
             || config.size.width > capabilities.max_image_extent.width
             || config.size.height < capabilities.min_image_extent.height
@@ -228,7 +251,8 @@ impl super::Context {
         let present_mode = *mode_preferences
             .iter()
             .find(|mode| present_modes.contains(mode))
-            .unwrap();
+            // The one mode every driver has.
+            .unwrap_or(&vk::PresentModeKHR::FIFO);
         log::info!("Using surface present mode {:?}", present_mode);
 
         let queue_families = [self.queue_family_index];
@@ -295,6 +319,19 @@ impl super::Context {
         };
         if !supported_formats.is_empty() && !supported_formats.contains(&surface_format) {
             log::error!("Surface formats are incompatible: {:?}", supported_formats);
+        }
+
+        if hidden {
+            unsafe {
+                surface.deinit_swapchain(&self.device.core);
+            }
+            surface.swapchain = super::Swapchain {
+                raw: vk::SwapchainKHR::null(),
+                format,
+                alpha,
+                target_size: [0; 2],
+            };
+            return;
         }
 
         let vk_usage = super::resource::map_texture_usage(config.usage, crate::TexelAspects::COLOR);

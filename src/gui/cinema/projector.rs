@@ -204,7 +204,7 @@ impl Cine {
         if let Some(Picture::Stage(_)) = asked.scene {
             return asked.scene;
         }
-        if self.song.is_empty() || !film::SUPPORTED {
+        if self.song.is_empty() || !film::supported() {
             return Some(Picture::Stage(gpui::stage::StageScene::Aurora));
         }
         let settled = known.is_some() || films.song_up > PATIENCE;

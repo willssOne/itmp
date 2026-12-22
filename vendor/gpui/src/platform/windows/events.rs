@@ -1,4 +1,7 @@
-use std::rc::Rc;
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use ::util::ResultExt;
 use anyhow::Context as _;
@@ -26,6 +29,7 @@ pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_USER + 4;
 pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
+pub(crate) const WM_GPUI_HIDDEN_FRAME: u32 = WM_USER + 8;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
@@ -107,6 +111,7 @@ impl WindowsWindowInner {
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
+            WM_GPUI_HIDDEN_FRAME => self.draw_window(handle, false),
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => None,
         };
@@ -170,27 +175,22 @@ impl WindowsWindowInner {
     fn handle_size_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let mut lock = self.state.borrow_mut();
 
-        // Don't resize the renderer when the window is minimized, but record that it was minimized so
-        // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
+        // Don't resize the renderer when the window is minimized: it has no area then.
         if wparam.0 == SIZE_MINIMIZED as usize {
-            lock.restore_from_minimized = lock.callbacks.request_frame.take();
+            lock.minimized = true;
             return Some(0);
         }
+        lock.minimized = false;
+        lock.min_interval = None;
 
         let width = lparam.loword().max(1) as i32;
         let height = lparam.hiword().max(1) as i32;
         let new_size = size(DevicePixels(width), DevicePixels(height));
 
         let scale_factor = lock.scale_factor;
-        let mut should_resize_renderer = false;
-        if lock.restore_from_minimized.is_some() {
-            lock.callbacks.request_frame = lock.restore_from_minimized.take();
-        } else {
-            should_resize_renderer = true;
-        }
         drop(lock);
 
-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+        self.handle_size_change(new_size, scale_factor, true);
         Some(0)
     }
 
@@ -250,6 +250,18 @@ impl WindowsWindowInner {
     }
 
     fn handle_paint_msg(&self, handle: HWND) -> Option<isize> {
+        let early = {
+            let lock = self.state.borrow();
+            // Refreshes come a little irregularly; one just before its time is close enough.
+            lock.min_interval.is_some_and(|least| {
+                lock.frame_started_at.elapsed() + Duration::from_millis(2) < least
+            })
+        };
+        if early {
+            // The next refresh invalidates the window again.
+            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            return Some(0);
+        }
         self.draw_window(handle, false)
     }
 
@@ -263,6 +275,8 @@ impl WindowsWindowInner {
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
         let callback = {
             let mut lock = self.state.borrow_mut();
+            lock.destroyed = true;
+            lock.renderer.destroy();
             lock.callbacks.close.take()
         };
         if let Some(callback) = callback {
@@ -1194,7 +1208,12 @@ impl WindowsWindowInner {
 
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
-        let mut request_frame = self.state.borrow_mut().callbacks.request_frame.take()?;
+        let mut request_frame = {
+            let mut lock = self.state.borrow_mut();
+            let request_frame = lock.callbacks.request_frame.take()?;
+            lock.frame_started_at = Instant::now();
+            request_frame
+        };
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,

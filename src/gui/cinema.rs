@@ -480,7 +480,7 @@ impl Player {
     /// The Full Player's moving backdrop, and whether it hides everything under it yet. None
     /// until the song's art is ready, or where shader scenes can't be drawn.
     pub(super) fn liquid_backdrop(&mut self, file: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<(AnyElement, bool)> {
-        if !gpui::stage::SUPPORTED {
+        if !gpui::stage::supported() {
             return None;
         }
         self.load_cine_art(file, cx);
@@ -707,7 +707,7 @@ impl Player {
 
         // --- the stage --- //
         let asleep = 1. - cine.pulse.flow;
-        let show = (staged || !gpui::stage::SUPPORTED).then(|| {
+        let show = (staged || !gpui::stage::supported()).then(|| {
             let tint = cine.takes.last().map_or(hsla(0., 0., 1., 1.), |t| t.art.tint());
             cine.show(window, &tick, asked.style, None, false, card.as_ref(), tint)
         });
@@ -776,7 +776,7 @@ impl Player {
         }
 
         let mut layers: Vec<AnyElement> = Vec::new();
-        if !gpui::stage::SUPPORTED {
+        if !gpui::stage::supported() {
             layers.push(self.cine_plate(&file, vw, vh, lens.zoom).into_any_element());
         } else if staged {
             layers.push(canvas(|_, _, _| {}, move |b, _, window, _| window.paint_stage(b, Default::default(), &stage)).absolute().size_full().into_any_element());

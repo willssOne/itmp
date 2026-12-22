@@ -7,7 +7,7 @@
 //! and tone mapping. [`crate::Window::paint_film`] puts the finished picture at the current
 //! z-index over the whole window. At most one film per frame.
 //!
-//! Only the Blade renderer on Linux / FreeBSD draws them (see [`SUPPORTED`]).
+//! Only the Blade renderer draws them (see [`supported`]).
 
 use std::{
     fmt,
@@ -24,7 +24,9 @@ use crate::{
 };
 
 /// Whether this platform draws films.
-pub const SUPPORTED: bool = crate::stage::SUPPORTED;
+pub fn supported() -> bool {
+    crate::stage::supported()
+}
 
 /// Numbers a scene's painter can hand its shader.
 pub const NOTES: usize = 16;
@@ -43,7 +45,7 @@ pub fn is_ready(scene: &FilmScene) -> bool {
         .is_ok_and(|ready| ready.contains(&scene.name))
 }
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn set_ready(scene: Option<&FilmScene>) {
     if let Ok(mut ready) = READY.lock() {
         match scene {
@@ -59,7 +61,7 @@ pub fn busy() -> bool {
     BUSY.load(Ordering::Relaxed)
 }
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn set_busy(busy: bool) {
     BUSY.store(busy, Ordering::Relaxed);
 }
@@ -294,7 +296,7 @@ pub struct Film {
     pub next: Option<&'static FilmScene>,
 }
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct PlacedCard {
     pub tile: AtlasTile,
     pub place: [f32; 4],
@@ -303,7 +305,7 @@ pub(crate) struct PlacedCard {
 }
 
 /// A [`Film`] in the scene, at its z-index, with everything it needs in the atlas.
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct PlacedFilm {
     /// Differs between paints, so that presenting a frame twice doesn't play it twice.
     pub serial: u64,

@@ -26,6 +26,7 @@ use windows::{
     core::*,
 };
 
+use crate::platform::blade::BladeContext;
 use crate::*;
 
 pub(crate) struct WindowsWindow(pub Rc<WindowsWindowInner>);
@@ -38,7 +39,11 @@ pub struct WindowsWindowState {
     pub border_offset: WindowBorderOffset,
     pub appearance: WindowAppearance,
     pub scale_factor: f32,
-    pub restore_from_minimized: Option<Box<dyn FnMut(RequestFrameOptions)>>,
+    pub minimized: bool,
+    /// Least time between frames, from the last `finish_frame`.
+    pub min_interval: Option<Duration>,
+    pub frame_started_at: Instant,
+    pub destroyed: bool,
 
     pub callbacks: Callbacks,
     pub input_handler: Option<PlatformInputHandler>,
@@ -48,7 +53,7 @@ pub struct WindowsWindowState {
     pub system_key_handled: bool,
     pub hovered: bool,
 
-    pub renderer: DirectXRenderer,
+    pub renderer: WindowRenderer,
 
     pub click_state: ClickState,
     pub current_cursor: Option<HCURSOR>,
@@ -80,6 +85,7 @@ impl WindowsWindowState {
     fn new(
         hwnd: HWND,
         directx_devices: &DirectXDevices,
+        blade: Option<&BladeContext>,
         window_params: &CREATESTRUCTW,
         current_cursor: Option<HCURSOR>,
         display: WindowsDisplay,
@@ -104,9 +110,8 @@ impl WindowsWindowState {
             size: logical_size,
         };
         let border_offset = WindowBorderOffset::default();
-        let restore_from_minimized = None;
-        let renderer = DirectXRenderer::new(hwnd, directx_devices, disable_direct_composition)
-            .context("Creating DirectX renderer")?;
+        let renderer =
+            WindowRenderer::new(hwnd, blade, directx_devices, disable_direct_composition)?;
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;
@@ -126,7 +131,10 @@ impl WindowsWindowState {
             border_offset,
             appearance,
             scale_factor,
-            restore_from_minimized,
+            minimized: false,
+            min_interval: None,
+            frame_started_at: Instant::now(),
+            destroyed: false,
             min_size,
             callbacks,
             input_handler,
@@ -210,6 +218,7 @@ impl WindowsWindowInner {
         let state = RefCell::new(WindowsWindowState::new(
             hwnd,
             &context.directx_devices,
+            context.blade.as_ref(),
             cs,
             context.current_cursor,
             context.display,
@@ -356,6 +365,7 @@ struct WindowCreateContext {
     appearance: WindowAppearance,
     disable_direct_composition: bool,
     directx_devices: DirectXDevices,
+    blade: Option<BladeContext>,
 }
 
 impl WindowsWindow {
@@ -375,6 +385,7 @@ impl WindowsWindow {
             platform_window_handle,
             disable_direct_composition,
             directx_devices,
+            blade,
         } = creation_info;
         register_window_class(icon);
         let hide_title_bar = params
@@ -406,7 +417,7 @@ impl WindowsWindow {
 
             (WS_EX_APPWINDOW, dwstyle)
         };
-        if !disable_direct_composition {
+        if !disable_direct_composition && blade.is_none() {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
         }
 
@@ -435,6 +446,7 @@ impl WindowsWindow {
             appearance,
             disable_direct_composition,
             directx_devices,
+            blade,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -842,7 +854,19 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.0.state.borrow_mut().renderer.draw(scene).log_err();
+        let mut lock = self.0.state.borrow_mut();
+        // Minimized windows still run their frames (the app lives on them), but show nothing.
+        if !lock.minimized && !lock.destroyed {
+            lock.renderer.draw(scene).log_err();
+        }
+    }
+
+    fn is_occluded(&self) -> bool {
+        self.0.state.borrow().minimized
+    }
+
+    fn finish_frame(&self, _wants_next: bool, min_interval: Option<Duration>) {
+        self.0.state.borrow_mut().min_interval = min_interval;
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -1220,7 +1244,7 @@ pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
     }
 }
 
-fn get_module_handle() -> HMODULE {
+pub(crate) fn get_module_handle() -> HMODULE {
     unsafe {
         let mut h_module = std::mem::zeroed();
         GetModuleHandleExW(
