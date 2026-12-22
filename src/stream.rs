@@ -1316,7 +1316,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn mpv_streams_partial_audio_and_reuses_ranges_after_seek() {
+    fn mpv_streams_a_song_that_loads_ahead_and_reuses_its_blocks() {
         use std::sync::atomic::AtomicUsize;
         if std::env::var_os("PEAR_TEST_STREAM").is_none() {
             return;
@@ -1397,27 +1397,58 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+        // The rest of the song loads while its first second plays.
+        for _ in 0..400 {
+            if sent.load(Ordering::SeqCst) as u64 >= length {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         drop(stream);
         thread::sleep(Duration::from_millis(250));
         let played = sent.load(Ordering::SeqCst);
-        eprintln!("first second fetched {played} bytes");
-        assert!(played > 0 && played <= 4 * BLOCK as usize, "sent {played}");
-        assert_eq!(prune(&dir, u64::MAX).2, played as u64);
-        let seek = || {
-            let stream = Stream::listen(media()).unwrap();
-            let response = proc::cmd("curl")
-                .args(["-fsS", "--range", &format!("{at}-{}", at + 9)])
-                .arg(&stream.url)
-                .output()
-                .unwrap();
-            assert_eq!(response.stdout, b"seek check");
+        eprintln!("fetched {played} of {length} bytes");
+        // mpv may ask for a block that is still on its way, but nothing loads over and over.
+        assert!((length..=length + 4 * BLOCK).contains(&(played as u64)), "sent {played}");
+        let kept = prune(&dir, u64::MAX).2;
+        assert!(kept > 0 && kept <= 10 * BLOCK, "kept {kept}");
+
+        // Seeking in a loaded song asks for nothing new.
+        let stream = Stream::listen(media()).unwrap();
+        let response = proc::cmd("curl")
+            .args(["-fsS", "--range", &format!("{at}-{}", at + 9)])
+            .arg(&stream.url)
+            .output()
+            .unwrap();
+        assert_eq!(response.stdout, b"seek check");
+        drop(stream);
+        assert_eq!(sent.load(Ordering::SeqCst), played);
+
+        // Skipping a song stops loading it.
+        let forget = || {
+            let mut m = mem().lock().unwrap();
+            m.map.clear();
+            m.order.clear();
+            m.bytes = 0;
         };
-        seek();
-        assert_eq!(sent.load(Ordering::SeqCst), played + 2 * BLOCK as usize);
+        forget();
+        drop(Stream::listen(media()).unwrap());
+        thread::sleep(Duration::from_millis(500));
+        let skipped = sent.load(Ordering::SeqCst);
+        assert!(skipped - played <= 6 * BLOCK as usize, "sent {}", skipped - played);
+
+        // Blocks that left memory come from disk, even when the source is gone.
+        let around_seek = || {
+            forget();
+            let media = media();
+            let (a, b) = (media.block(49 * BLOCK).unwrap(), media.block(50 * BLOCK).unwrap());
+            assert_eq!([&a[a.len() - 5..], &b[..5]].concat(), b"seek check");
+        };
+        around_seek();
+        assert_eq!(sent.load(Ordering::SeqCst), skipped + 2 * BLOCK as usize);
         drop(TcpStream::connect(addr).unwrap());
         server.join().unwrap();
-        seek();
-        assert_eq!(media().block(0).unwrap().len(), BLOCK as usize);
+        around_seek();
         assert_eq!(prune(&dir, BLOCK).2, BLOCK);
         fs::remove_dir_all(dir).unwrap();
     }
