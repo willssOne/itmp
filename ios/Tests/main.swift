@@ -135,3 +135,22 @@ func renderDJChecks() throws {
     }
 }
 try renderDJChecks()
+
+let cinemaSeed = CinemaScene.seed("Storm")
+precondition(CinemaScene.allCases.count == 18)
+precondition(Set(CinemaScene.allCases.map(\.name)).count == 18)
+precondition(CinemaScene.xerox.resolve(seed: 2, seconds: 99, lines: [], reduced: false) == .xerox)
+let initialScene = CinemaScene.auto.resolve(seed: cinemaSeed, seconds: 0, lines: [], reduced: false)
+precondition(initialScene != .auto)
+precondition(CinemaScene.auto.resolve(seed: cinemaSeed, seconds: 23, lines: [], reduced: false) != initialScene)
+precondition(CinemaScene.auto.resolve(seed: cinemaSeed, seconds: 23, lines: [], reduced: true) == initialScene)
+let longPhrase = CineLine(time: 21, text: "hold", words: [], timed: false)
+precondition(CinemaScene.auto.resolve(seed: cinemaSeed, seconds: 23, lines: [longPhrase], reduced: false) == initialScene)
+
+let simultaneous = Cine.lines(Details(title: "Test", artist: "Test", lyrics: "[00:01]a longerword\n[00:01](echo)\n[00:04]next"))
+let estimated = simultaneous[0].words
+precondition(estimated[1].end > 3 && estimated[1].end < 4)
+precondition(estimated[0].end - estimated[0].start < estimated[1].end - estimated[1].start)
+let invalidTiming = Timing(t: 1, words: [[1.8, 2.0], [1.0, 1.5]])
+precondition(!Cine.lines(Details(title: "Test", artist: "Test", lyrics: "[00:01]a b", lines: [invalidTiming]))[0].timed)
+print("Cinema scene and timing checks passed")

@@ -381,7 +381,7 @@ struct CinePhrase: Equatable {
 
 enum Cine {
     /// Word timings come from the PC's .words.json when their count matches the text,
-    /// otherwise the words are spread evenly across the line, as on desktop.
+    /// otherwise estimate from word length and the next distinct line start.
     static func lines(_ item: Details) -> [CineLine] {
         let parsed = Lyric.parse(item)
         var result = [CineLine]()
@@ -396,15 +396,21 @@ enum Cine {
                 if part.hasSuffix(")") { inside = false }
             }
             let ranges = item.lines?.first { abs($0.t - line.time) < 0.06 }?.words
-            if let ranges, ranges.count == parts.count, ranges.allSatisfy({ $0.count >= 2 }) {
+            if let ranges, ranges.count == parts.count,
+               ranges.allSatisfy({ $0.count >= 2 && $0[0].isFinite && $0[1].isFinite && $0[0] <= $0[1] }),
+               zip(ranges, ranges.dropFirst()).allSatisfy({ $0.0[0] <= $0.1[0] }) {
                 let words = parts.indices.map { CineWord(text: parts[$0], start: ranges[$0][0], end: ranges[$0][1], adlib: marks[$0]) }
                 result.append(CineLine(time: line.time, text: line.text, words: words, timed: true))
             } else {
-                let next = index + 1 < parsed.count ? parsed[index + 1].time : line.time + 3.5
-                let span = min(6, max(0.6, next - line.time)) * 0.82
-                let step = span / Double(parts.count)
-                let words = parts.indices.map {
-                    CineWord(text: parts[$0], start: line.time + Double($0) * step, end: line.time + Double($0 + 1) * step, adlib: marks[$0])
+                let next = parsed.dropFirst(index + 1).first { $0.time > line.time + 0.01 }?.time ?? line.time + 3.5
+                let span = min(6, next - line.time) * 0.82
+                let weights = parts.map { 0.6 + 0.12 * Double(min(12, $0.count)) }
+                let unit = span / weights.reduce(0, +)
+                var cursor = line.time
+                let words = parts.indices.map { i in
+                    let start = cursor
+                    cursor += weights[i] * unit
+                    return CineWord(text: parts[i], start: start, end: cursor, adlib: marks[i])
                 }
                 result.append(CineLine(time: line.time, text: line.text, words: words, timed: false))
             }
@@ -722,5 +728,39 @@ struct DJPlan {
             tail += max(0, a.span - tail - length - a.phase).truncatingRemainder(dividingBy: beat)
         }
         mix = SongMix(length: length, skipOutro: tail, skipIntro: intro)
+    }
+}
+
+/// Stable identifiers shared by the picker and the Metal fragment function.
+enum CinemaScene: Int, CaseIterable {
+    case auto, storm, tide, nightDrive, mercury, broadcast, swarm, xerox, wetPaint, flyPoster
+    case footage, liquid, aurora, warp, halo, neon, rain, kaleido
+
+    var name: String {
+        ["Auto", "Storm", "Tide", "Night Drive", "Mercury", "Broadcast", "Swarm", "Xerox",
+         "Wet Paint", "Fly Poster", "Footage", "Liquid", "Aurora", "Warp", "Halo", "Neon",
+         "Rain", "Kaleido"][rawValue]
+    }
+
+    var paper: Bool { self == .xerox || self == .flyPoster }
+
+    static func seed(_ key: String) -> Int {
+        key.utf8.reduce(0) { ($0 &* 31 &+ Int($1)) & 0x7fffffff }
+    }
+
+    /// Keep a scene through a phrase. Re-evaluating the same position after a seek gives the same cut.
+    func resolve(seed: Int, seconds: Double, lines: [CineLine], reduced: Bool) -> CinemaScene {
+        guard self == .auto else { return self }
+        let current = lines.last { !$0.backing && $0.time <= seconds }
+        let cut = current.flatMap { seconds - $0.time < 8 ? $0.time : nil } ?? seconds
+        let chapter = reduced ? 0 : Int(max(0, cut) / 22)
+        let fast = lines.prefix(16).filter { !$0.backing }.reduce(0) { n, line in
+            let span = max(0.5, (line.words.last?.end ?? line.time) - line.time)
+            return n + (Double(line.words.count) / span > 3.2 ? 1 : 0)
+        } >= 5
+        let choices: [CinemaScene] = fast
+            ? [.broadcast, .swarm, .flyPoster, .nightDrive, .mercury, .xerox, .storm]
+            : [.tide, .wetPaint, .storm, .nightDrive, .aurora, .mercury, .halo]
+        return choices[(seed + chapter) % choices.count]
     }
 }
