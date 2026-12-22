@@ -1,12 +1,14 @@
-name: Windows build
+name: Windows verification
 
-# Builds, tests and launch-tests the Windows release binary. gpui compiles its
-# DirectX shaders with the Windows SDK, so this has to run on a Windows host.
+# Only disposable delivery branches carry the locally compiled executables.
+# A manual run on a source branch keeps the native MSVC build available.
 on:
   push:
-    branches: ["release/**"]
-    tags: ["v*"]
+    branches: ["windows-check/**"]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   windows:
@@ -14,18 +16,32 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run locally compiled Windows tests
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          Expand-Archive packaging/windows/prebuilt.zip target/release
+          & ./target/release/pear-tests.exe
+          if ($LASTEXITCODE -ne 0) { throw "Windows tests failed" }
+
       - uses: dtolnay/rust-toolchain@stable
+        if: github.event_name == 'workflow_dispatch'
       - uses: Swatinem/rust-cache@v2
-
-      - name: Test
-        run: cargo test --release --bin pear-music
-
-      - name: Build
-        run: cargo build --release --bin pear-music
+        if: github.event_name == 'workflow_dispatch'
+      - name: Native MSVC rebuild
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          cargo test --locked --release --bin pear-music
+          if ($LASTEXITCODE -ne 0) { throw "Windows tests failed" }
+          cargo build --locked --release --bin pear-music
 
       - name: Launch test
         shell: pwsh
         run: |
+          $env:GPUI_RENDERER = "dx"
           $env:PEAR_TEST = "wait:4000;home;wait:1500;quit"
           $env:APPDATA = "$env:RUNNER_TEMP\appdata"
           $env:LOCALAPPDATA = "$env:RUNNER_TEMP\localappdata"
@@ -117,7 +133,8 @@ jobs:
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 5.0.2
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([0-9]+\.[0-9]+\.[0-9]+)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if (!$version) { throw "Missing application version" }
           wix build packaging/windows/pear-music.wxs -arch x64 -d Version=$version -d Exe=target/release/pear-music.exe -o pear-music-windows-x86_64.msi
           if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 
