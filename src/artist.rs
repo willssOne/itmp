@@ -138,21 +138,7 @@ pub struct ArtistProfile {
 }
 
 pub fn curl_get_text(url: &str, timeout_secs: u32) -> Option<String> {
-    let out = crate::proc::cmd("curl")
-        .args([
-            "-sL",
-            "--max-time",
-            &timeout_secs.to_string(),
-            "-A",
-            "pear-music/0.5 (https://github.com/willssOne/itmp)",
-            url,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(crate::net::get(url).timeout(timeout_secs as u64).send().ok()?.text())
 }
 
 pub(crate) fn url_encode_query(s: &str) -> String {
@@ -227,21 +213,7 @@ fn lookup_spotify_artist_id_via_musicbrainz(artist_name: &str) -> Option<String>
 
 fn fetch_spotify_artist_embed(spotify_id: &str) -> Option<ArtistProfile> {
     let url = format!("https://open.spotify.com/embed/artist/{spotify_id}");
-    let out = crate::proc::cmd("curl")
-        .args([
-            "-sL",
-            "--max-time",
-            "10",
-            "-A",
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-            &url,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let html = String::from_utf8_lossy(&out.stdout);
+    let html = crate::net::get(&url).agent(crate::net::BROWSER).send().ok()?.text();
     let marker = "<script id=\"__NEXT_DATA__\"";
     let start = html.find(marker)?;
     let gt = html[start..].find('>')? + start + 1;

@@ -277,6 +277,15 @@ impl Player {
         let i = v.parse().unwrap_or(0);
         match what {
             "scene" => self.set_cine_pref(Pref::Scene, i, cx),
+            // Software Vulkan may still be compiling the requested scene at the next step.
+            "ready" if gpui::stage::supported() => {
+                let ready = self.cine.films.on.as_ref().is_some_and(|run| {
+                    run.reel.key() == self.eng.lib.ui.cine_scene && run.shown >= 0.99
+                });
+                if !ready {
+                    self.test_steps.push_front("cine:ready".into());
+                }
+            }
             "style" => self.set_cine_pref(Pref::Style, i, cx),
             "look" => self.set_cine_pref(Pref::Look, i, cx),
             "wide" => self.toggle_cine_wide(cx),

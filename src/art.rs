@@ -22,7 +22,6 @@ use std::{
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    process::Stdio,
 };
 
 enum Rendered {
@@ -295,14 +294,7 @@ pub fn fetch_remote_image_to_temp(url: &str, key: &str) -> Option<PathBuf> {
     let dir = thumb_cache_dir();
     let _ = fs::create_dir_all(&dir);
     let dest = dir.join(format!("{}.img", sanitize_slug(key)));
-    let status = crate::proc::cmd("curl")
-        .args(["-sL", "--max-time", "6", "-o", dest.to_str()?, url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-    if status.success() && fs::metadata(&dest).map(|m| m.len() > 256).unwrap_or(false) {
+    if crate::net::get(url).timeout(6).save(&dest).is_ok_and(|size| size > 256) {
         Some(dest)
     } else {
         let _ = fs::remove_file(&dest);

@@ -105,7 +105,7 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
     // The song each row hands over to (for the transition chip between two queued songs).
     let next_track: Vec<Option<String>> = (0..rows.len())
         .map(|i| match (&rows[i], rows.get(i + 1)) {
-            (Row::Track { .. }, Some(Row::Track { file, .. })) if !history_tab => Some(file.clone()),
+            (Row::Track { .. }, Some(Row::Track { file, .. })) if !history_tab && crate::xfade::SUPPORTED => Some(file.clone()),
             _ => None,
         })
         .collect();

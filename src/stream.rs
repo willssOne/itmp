@@ -7,7 +7,7 @@
 //! times as long, is the fallback. Resolved URLs are shared, so a song is only ever resolved
 //! once while its URL is valid. Once a song plays, three workers pull the whole file into
 //! memory, and mpv is fed from there at full speed.
-use crate::{cache, devstats, proc};
+use crate::{cache, devstats, net, proc};
 use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -285,25 +285,6 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Splits curl's stdout into `(body, Some((http_code, header_json)))`, handling curl's
-/// multi-line `--write-out "\n%{http_code} %{header_json}"` trailer.
-fn split_writeout(data: &[u8]) -> (&[u8], Option<(u16, &[u8])>) {
-    for i in (0..data.len()).rev() {
-        if data[i] != b'\n' || i + 5 >= data.len() {
-            continue;
-        }
-        let digits = &data[i + 1..i + 4];
-        if !digits.iter().all(u8::is_ascii_digit) || data[i + 4] != b' ' || data[i + 5] != b'{' {
-            continue;
-        }
-        let code = std::str::from_utf8(digits).ok().and_then(|s| s.parse::<u16>().ok());
-        if let Some(code) = code {
-            return (&data[..i], Some((code, &data[i + 5..])));
-        }
-    }
-    (data, None)
-}
-
 fn url_expire(url: &str) -> Option<u64> {
     url.split(['?', '&', '/'])
         .find_map(|part| part.strip_prefix("expire="))
@@ -418,20 +399,15 @@ impl Media {
             "contentCheckOk": true,
             "racyCheckOk": true,
         });
-        let out = proc::cmd("curl")
-            .args([
-                "-q", "-fsS", "--max-time", "5",
-                "-H", "Content-Type: application/json",
-                "-H", "Origin: https://www.youtube.com",
-                "-H", "X-YouTube-Client-Name: 92",
-                "-H", "X-YouTube-Client-Version: 0.147.945",
-                "-A", IOS_PRODUCER_AGENT,
-                "--data-raw", &body.to_string(),
-                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-            ])
-            .output()
-            .map_err(|e| format!("Cannot run curl: {e}"))?;
-        let doc = serde_json::from_slice(&out.stdout).map_err(|_| "YouTube did not answer")?;
+        let doc = net::post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", body.to_string())
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://www.youtube.com")
+            .header("X-YouTube-Client-Name", "92")
+            .header("X-YouTube-Client-Version", "0.147.945")
+            .agent(IOS_PRODUCER_AGENT)
+            .timeout(5)
+            .json()
+            .ok_or("YouTube did not answer")?;
         direct_info(&id, &doc)
     }
 
@@ -540,22 +516,13 @@ impl Media {
         Ok(media)
     }
 
-    fn request(&self, size: u64) -> std::process::Command {
-        let mut cmd = proc::cmd("curl");
-        cmd.args([
-            "-q",
-            "-fsSL",
-            "--proto",
-            "=https,http",
-            "--max-time",
-            "20",
-            "--max-filesize",
-            &size.to_string(),
-        ]);
-        for h in &self.headers {
-            cmd.arg("-H").arg(h);
+    fn request(&self, url: &str, size: u64) -> net::Request {
+        let mut req = net::get(url).timeout(20).limit(size);
+        for (k, v) in self.headers.iter().filter_map(|h| h.split_once(": ")) {
+            req = if k.eq_ignore_ascii_case("user-agent") { req.agent(v) } else { req.header(k, v) };
         }
-        cmd
+        // Audio is compressed already, and a range of a packed answer would be useless.
+        req.header("Accept-Encoding", "identity")
     }
 
     fn current_url(&self) -> String {
@@ -597,47 +564,27 @@ impl Media {
     }
 
     fn object(&self, url: &str) -> Result<Vec<u8>, String> {
-        let output = self
-            .request(8 * 1024 * 1024)
-            .args(["--", url])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() || output.stdout.is_empty() {
+        let reply = self.request(url, 8 * 1024 * 1024).send()?;
+        if !reply.ok() || reply.body.is_empty() {
             return Err("Failed to fetch audio segment".into());
         }
-        Ok(output.stdout)
+        Ok(reply.body)
     }
 
     /// One range request. The bool says whether retrying the same URL can help (transient
     /// throttling/network errors) rather than the URL having expired or ignoring ranges.
     fn fetch_once(&self, start: u64, end: u64, size: u64) -> Result<(u64, Vec<u8>), (String, bool)> {
         let url = self.current_url();
-        let mut cmd = self.request(size);
-        cmd.args([
-            "--range",
-            &format!("{start}-{end}"),
-            "--write-out",
-            "\n%{http_code} %{header_json}",
-        ]);
-        let out = cmd
-            .args(["--", &url])
-            .output()
-            .map_err(|e| (e.to_string(), true))?;
-        // curl writes `\n<code> <header_json>` after the body; header_json is multi-line, so
-        // find the status marker rather than assuming the last newline starts it.
-        let (body, status) = split_writeout(&out.stdout);
-        let code = status.map_or(0, |(code, _)| code);
-        if out.status.success() && code == 206 && body.len() == size as usize {
-            let raw_headers = status.map_or(&[][..], |(_, headers)| headers);
-            let headers: serde_json::Value =
-                serde_json::from_slice(raw_headers).map_err(|e| (e.to_string(), false))?;
-            let total = headers["content-range"][0]
-                .as_str()
+        let sent = self.request(&url, size).header("Range", &format!("bytes={start}-{end}")).send();
+        let code = sent.as_ref().map_or(0, |r| r.status);
+        if let Some(reply) = sent.ok().filter(|r| r.status == 206 && r.body.len() == size as usize) {
+            let total = reply
+                .header("content-range")
                 .and_then(|s| s.strip_prefix(&format!("bytes {start}-{end}/")))
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|&n| n > end && (self.length == 0 || n == self.length))
                 .ok_or(("Invalid audio range".to_string(), false))?;
-            return Ok((total, body.to_vec()));
+            return Ok((total, reply.body));
         }
         let expired = url_expire(&url).is_some_and(|expire| expire <= now_unix() + 2);
         let retryable = !expired
@@ -725,6 +672,9 @@ impl Media {
     fn serve(&self, mut socket: TcpStream, route: &str, stop: &AtomicBool) -> io::Result<()> {
         socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+        // Without this Windows holds back every packet until the last one is confirmed, which it
+        // does up to 200 ms late: a song took seconds to get going.
+        socket.set_nodelay(true)?;
         // Bound the kernel queue too, so pausing mpv stops upstream requests.
         socket2::SockRef::from(&socket).set_send_buffer_size(32768)?;
         let mut lines = BufReader::new((&socket).take(8192)).lines();
@@ -815,7 +765,7 @@ impl Media {
             let n = (block.len() as u64 - offset).min(end - pos + 1);
             let mut remaining = &block[offset as usize..(offset + n) as usize];
             while !remaining.is_empty() && !stop.load(Ordering::Relaxed) {
-                let packet = &remaining[..remaining.len().min(8192)];
+                let packet = &remaining[..remaining.len().min(32768)];
                 match socket.write(packet) {
                     Ok(0) => return Ok(()),
                     Ok(sent) => remaining = &remaining[sent..],
@@ -904,13 +854,13 @@ impl Stream {
         };
         let url = format!("http://{}{route}{suffix}", listener.local_addr()?);
         let stop = Arc::new(AtomicBool::new(false));
+        let media = Arc::new(media);
         let handle = Self {
             url: url.into(),
             stop: stop.clone(),
             limit: media.limit.clone(),
             paused: media.paused.clone(),
         };
-        let media = Arc::new(media);
         prefetch(media.clone(), stop.clone());
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
@@ -1225,19 +1175,6 @@ mod tests {
     }
 
     #[test]
-    fn writeout_trailer_splits_body_and_status_json() {
-        let mut data = b"audio\nbytes".to_vec();
-        data.extend_from_slice(b"\n206 {\n\"content-range\": [\"bytes 0-9/10\"]\n}");
-        let (body, status) = split_writeout(&data);
-        assert_eq!(body, b"audio\nbytes");
-        let (code, json) = status.expect("status trailer");
-        assert_eq!(code, 206);
-        let headers: serde_json::Value = serde_json::from_slice(json).unwrap();
-        assert_eq!(headers["content-range"][0], "bytes 0-9/10");
-        assert_eq!(split_writeout(b"no trailer here"), (b"no trailer here".as_slice(), None));
-    }
-
-    #[test]
     fn resolved_url_lifetime_follows_expiry_and_rejects_stale_urls() {
         assert_eq!(url_expire("https://host/videoplayback?expire=12345&id=x"), Some(12345));
         assert_eq!(url_expire("https://host/videoplayback"), None);
@@ -1349,7 +1286,7 @@ mod tests {
                     if line.is_empty() {
                         break;
                     }
-                    if let Some(value) = line.strip_prefix("Range: bytes=") {
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
                         let (start, end) = value.split_once('-').unwrap();
                         range = Some((
                             start.parse::<usize>().unwrap(),
@@ -1415,12 +1352,8 @@ mod tests {
 
         // Seeking in a loaded song asks for nothing new.
         let stream = Stream::listen(media()).unwrap();
-        let response = proc::cmd("curl")
-            .args(["-fsS", "--range", &format!("{at}-{}", at + 9)])
-            .arg(&stream.url)
-            .output()
-            .unwrap();
-        assert_eq!(response.stdout, b"seek check");
+        let response = net::get(stream.url.to_str().unwrap()).header("Range", &format!("bytes={at}-{}", at + 9)).send().unwrap();
+        assert_eq!(response.body, b"seek check");
         drop(stream);
         assert_eq!(sent.load(Ordering::SeqCst), played);
 

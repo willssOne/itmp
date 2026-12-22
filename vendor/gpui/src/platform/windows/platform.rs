@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use ::util::{ResultExt, paths::SanitizedPath};
@@ -26,9 +27,14 @@ use windows::{
     core::*,
 };
 
+use crate::platform::blade::BladeContext;
 use crate::*;
 
+/// How often a minimized window gets to run its frames.
+const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_millis(100);
+
 pub(crate) struct WindowsPlatform {
+    blade: Option<BladeContext>,
     inner: Rc<WindowsPlatformInner>,
     raw_window_handles: Arc<RwLock<SmallVec<[SafeHwnd; 4]>>>,
     // The below members will never change throughout the entire lifecycle of the app.
@@ -156,6 +162,7 @@ impl WindowsPlatform {
             foreground_executor,
             text_system,
             disable_direct_composition,
+            blade: blade_context(),
             windows_version,
             drop_target_helper,
         })
@@ -191,6 +198,7 @@ impl WindowsPlatform {
             platform_window_handle: self.handle,
             disable_direct_composition: self.disable_direct_composition,
             directx_devices: (*self.inner.state.borrow().directx_devices).clone(),
+            blade: self.blade.clone(),
         }
     }
 
@@ -247,8 +255,13 @@ impl WindowsPlatform {
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                let mut hidden_frame_at = Instant::now();
                 loop {
                     vsync_provider.wait_for_vsync();
+                    let hidden_frame = hidden_frame_at.elapsed() >= HIDDEN_FRAME_INTERVAL;
+                    if hidden_frame {
+                        hidden_frame_at = Instant::now();
+                    }
                     if check_device_lost(&directx_device.device) {
                         handle_gpu_device_lost(
                             &mut directx_device,
@@ -263,6 +276,18 @@ impl WindowsPlatform {
                     };
                     for hwnd in all_windows.read().iter() {
                         unsafe {
+                            // Minimized windows are never asked to paint.
+                            if IsIconic(hwnd.as_raw()).as_bool() {
+                                if hidden_frame {
+                                    let _ = PostMessageW(
+                                        Some(hwnd.as_raw()),
+                                        WM_GPUI_HIDDEN_FRAME,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                                continue;
+                            }
                             let _ = RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE);
                         }
                     }
@@ -826,6 +851,7 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) platform_window_handle: HWND,
     pub(crate) disable_direct_composition: bool,
     pub(crate) directx_devices: DirectXDevices,
+    pub(crate) blade: Option<BladeContext>,
 }
 
 struct PlatformWindowCreateContext {

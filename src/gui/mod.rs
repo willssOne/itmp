@@ -1347,6 +1347,11 @@ impl Player {
             "full" => self.open_full_player(true, cx),
             "unfull" => self.open_full_player(false, cx),
             "cinema" => self.act(ButtonAction::OpenCinema, cx),
+            "shot" => eprintln!(
+                "PEAR_SHOT {arg} stage={} playing={}",
+                gpui::stage::supported(),
+                self.eng.smooth_pos > 0.0,
+            ),
             // `cine:scene,3` / `cine:style,2` / `cine:look,1` / `cine:key,x` / `cine:move`
             "cine" => {
                 let (what, v) = arg.split_once(',').unwrap_or((arg, ""));
@@ -1761,7 +1766,7 @@ impl Player {
                 } else {
                     take_min(Duration::from_millis(250));
                 }
-            } else if !gpui::anim::SUPPORTED {
+            } else if !gpui::anim::supported() {
                 let moving = !reduced_motion()
                     && self.np_slots.borrow().iter().any(|s| matches!(s.1, Slot::Bars | Slot::BassLine));
                 take_min(Duration::from_millis(if moving { 50 } else { 250 }));
@@ -1782,7 +1787,7 @@ impl Player {
         }
 
         // Where shaders don't animate the Home glow, redraw when its 8-bit opacity changes.
-        if !gpui::anim::SUPPORTED
+        if !gpui::anim::supported()
             && !self.full_player
             && !reduced_motion()
             && self.np_slots.borrow().iter().any(|s| matches!(s.1, Slot::Glow(_)))
@@ -1893,7 +1898,7 @@ impl Player {
         let slots = self.np_slots.clone();
         let playing = self.is_playing();
         let moving = !reduced_motion();
-        let gpu = anim::SUPPORTED;
+        let gpu = anim::supported();
         let t = self.started.elapsed().as_secs_f32();
         let color = accent_h();
         let progress = self.progress();
@@ -2652,10 +2657,32 @@ pub(crate) fn pop_in<E: IntoElement + Styled + 'static>(el: E, id: impl Into<gpu
     )
 }
 
+/// Where launches are counted that haven't shown a window for a few seconds yet.
+#[cfg(windows)]
+fn launch_mark() -> std::path::PathBuf {
+    crate::deps::tools_dir().join(concat!(".launch-", env!("CARGO_PKG_VERSION")))
+}
+
+/// Vulkan drivers can crash the whole app. After two launches that ended that way, this
+/// version draws with DirectX (without Cinema's films) instead.
+#[cfg(windows)]
+fn guard_renderer() {
+    let mark = launch_mark();
+    let failed = std::fs::read_to_string(&mark).ok().and_then(|n| n.trim().parse::<u32>().ok()).unwrap_or(0);
+    if failed >= 2 {
+        gpui::prefer_directx(true);
+        return;
+    }
+    let _ = std::fs::create_dir_all(crate::deps::tools_dir());
+    let _ = std::fs::write(&mark, (failed + 1).to_string());
+}
+
 pub fn run(env_max_mb: Option<u64>) {
     // Motion the app drives itself tops out at 60 fps (input still follows the display).
     let fps = std::env::var("PEAR_MAX_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     gpui::anim::set_fps_cap(fps);
+    #[cfg(windows)]
+    guard_renderer();
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
         // Cinema's typefaces (bundled, OFL).
         let _ = cx.text_system().add_fonts(vec![
@@ -2736,6 +2763,15 @@ pub fn run(env_max_mb: Option<u64>) {
             KeyBinding::new(&k("0"), ZoomReset, player),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        #[cfg(windows)]
+        if !gpui::directx_preferred() {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs(6)).await;
+                let _ = std::fs::remove_file(launch_mark());
+            })
+            .detach();
+            cx.on_app_quit(|_| async { let _ = std::fs::remove_file(launch_mark()); }).detach();
+        }
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();

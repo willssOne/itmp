@@ -94,25 +94,7 @@ fn is_valid_binary(path: &Path) -> bool {
 
 /// Latest release JSON from the GitHub API.
 fn fetch_latest_release() -> Option<serde_json::Value> {
-    let out = crate::proc::cmd("curl")
-        .args([
-            "-sfL",
-            "--max-time",
-            "10",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-A",
-            "pear-music-updater",
-            RELEASES_URL,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&out.stdout).ok()
+    crate::net::get(RELEASES_URL).header("Accept", "application/vnd.github+json").json()
 }
 
 /// Browser download URL of the release asset called `name`.
@@ -134,16 +116,7 @@ fn download(url: &str, dest: &Path) -> bool {
 
 /// Downloads `url` to `dest`, keeping it only if `valid` accepts the finished file.
 fn download_checked(url: &str, dest: &Path, valid: fn(&Path) -> bool) -> bool {
-    let fetched = crate::proc::cmd("curl")
-        .args(["-sfL", "--max-time", "300", "-o"])
-        .arg(dest)
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let fetched = crate::net::get(url).timeout(300).tries(2).save(dest).is_ok();
     if fetched && valid(dest) {
         return true;
     }

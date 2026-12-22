@@ -16,21 +16,7 @@ pub struct GeniusSongAnnotations {
 }
 
 fn curl_json(url: &str) -> Option<Value> {
-    let out = crate::proc::cmd("curl")
-        .args([
-            "-sL",
-            "--max-time",
-            "8",
-            "-A",
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-            url,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&out.stdout).ok()
+    crate::net::get(url).agent(crate::net::BROWSER).timeout(8).json()
 }
 
 fn url_enc(s: &str) -> String {

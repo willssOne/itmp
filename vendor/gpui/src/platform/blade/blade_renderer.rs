@@ -456,10 +456,7 @@ impl BladeRenderer {
     /// Like `update_drawable_size` but skips the check that the size has changed. This is useful in
     /// cases like restoring a window from minimization where the size is the same but the
     /// renderer's swap chain needs to be recreated.
-    #[cfg_attr(
-        any(target_os = "macos", target_os = "linux", target_os = "freebsd"),
-        allow(dead_code)
-    )]
+    #[allow(dead_code)]
     pub fn update_drawable_size_even_if_unchanged(&mut self, size: Size<DevicePixels>) {
         self.update_drawable_size_impl(size, true);
     }
@@ -645,6 +642,24 @@ impl BladeRenderer {
         self.destroy_path_intermediate();
     }
 
+    fn acquire_frame(&mut self) -> Option<gpu::Frame> {
+        if cfg!(not(target_os = "windows")) {
+            return Some(self.surface.acquire_frame());
+        }
+        // Windows drops the swapchain when a window is minimized or changes its monitor.
+        for _ in 0..2 {
+            if self.surface.is_ready() {
+                let frame = self.surface.acquire_frame();
+                if frame.is_valid() {
+                    return Some(frame);
+                }
+            }
+            self.gpu
+                .reconfigure_surface(&mut self.surface, self.surface_config);
+        }
+        None
+    }
+
     pub fn draw(&mut self, scene: &Scene) {
         let surface = {
             let info = self.surface.info();
@@ -657,13 +672,13 @@ impl BladeRenderer {
             self.wait_for_gpu();
         }
 
-        self.command_encoder.start();
-        self.atlas.before_frame(&mut self.command_encoder);
-
         let frame = {
             profiling::scope!("acquire frame");
-            self.surface.acquire_frame()
+            self.acquire_frame()
         };
+        let Some(frame) = frame else { return };
+        self.command_encoder.start();
+        self.atlas.before_frame(&mut self.command_encoder);
         self.command_encoder.init_texture(frame.texture());
 
         let (anim_time, anim_bass) = crate::anim::frame_uniforms();

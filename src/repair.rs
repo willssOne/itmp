@@ -155,12 +155,7 @@ fn upgrade_covers(dir: &Path, lib: &crate::cache::Library) -> usize {
         });
         if let Some(url) = url {
             let temp = path.with_extension("cover.tmp");
-            let fetched = crate::proc::cmd("curl")
-                .args(["-sL", "--max-time", "10", "-o"])
-                .arg(&temp)
-                .arg(url)
-                .status()
-                .is_ok_and(|s| s.success());
+            let fetched = crate::net::get(url).save(&temp).is_ok();
             if fetched && width_of(&temp) > have && fs::rename(&temp, &path).is_ok() {
                 upgraded += 1;
             } else {

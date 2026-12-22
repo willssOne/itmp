@@ -742,14 +742,14 @@ impl Player {
         if !has_lyrics {
             footer = footer.child(soft_button("lyrics-wider", Some("search"), "Search more lyrics").on_click(cx.listener(
                 move |this, _, _, cx| {
-                    this.eng.manual_lyrics(&song, false);
+                    this.eng.wider_lyrics(&song);
                     cx.notify();
                 },
             )));
         }
         footer = footer.child(soft_button("lyrics-import", Some("plus"), "Import .lrc file…").on_click(cx.listener(
             move |this, _, _, cx| {
-                this.eng.manual_lyrics(&file, true);
+                this.pick_lyrics(&file, cx);
                 cx.notify();
             },
         )));

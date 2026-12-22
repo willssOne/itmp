@@ -156,12 +156,7 @@ fn download(dir: &Path, stem: &str, url: &str) -> Option<String> {
     if dest.is_file() {
         return Some(name);
     }
-    let ok = crate::proc::cmd("curl")
-        .args(["-sfL", "--max-time", "10", "-o"])
-        .arg(&temp)
-        .arg(url)
-        .status()
-        .is_ok_and(|s| s.success());
+    let ok = crate::net::get(url).save(&temp).is_ok();
     if ok && crate::repair::width_of(&temp) >= 150 && fs::rename(&temp, &dest).is_ok() {
         return Some(name);
     }

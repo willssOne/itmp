@@ -365,28 +365,11 @@ fn parse_query_params(path_and_query: &str) -> Vec<(String, String)> {
 }
 
 fn curl_token_request(form_fields: &[(&str, &str)]) -> Result<Value, String> {
-    let mut cmd = crate::proc::cmd("curl");
-    cmd.args([
-        "-sS",
-        "--max-time",
-        "15",
-        "-X",
-        "POST",
-        "https://accounts.spotify.com/api/token",
-        "-H",
-        "Content-Type: application/x-www-form-urlencoded",
-    ]);
-    for (k, v) in form_fields {
-        cmd.arg("--data-urlencode").arg(format!("{k}={v}"));
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run curl: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    let val: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("invalid token JSON from Spotify: {e}"))?;
+    let val = crate::net::form("https://accounts.spotify.com/api/token", form_fields)
+        .timeout(15)
+        .send()?
+        .json()
+        .ok_or("Spotify's sign-in answer was not readable")?;
     if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
         let desc = val
             .get("error_description")
@@ -398,27 +381,9 @@ fn curl_token_request(form_fields: &[(&str, &str)]) -> Result<Value, String> {
 }
 
 fn spotify_api_get(access_token: &str, url: &str) -> Result<Value, String> {
-    let out = crate::proc::cmd("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            "15",
-            "-w",
-            "\n%{http_code}",
-            "-H",
-            &format!("Authorization: Bearer {access_token}"),
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("failed to run curl: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let (body, status_code) = match raw.rsplit_once('\n') {
-        Some((b, code)) => (b.trim(), code.trim().parse::<u16>().unwrap_or(0)),
-        None => (raw.trim(), 0),
-    };
+    let reply = crate::net::get(url).header("Authorization", &format!("Bearer {access_token}")).timeout(15).send()?;
+    let (raw, status_code) = (reply.text(), reply.status);
+    let body = raw.trim();
 
     if status_code == 403 && body.to_ascii_lowercase().contains("premium") {
         return Err(

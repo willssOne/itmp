@@ -58,8 +58,6 @@ mod prompts;
 use crate::util::atomic_incr_if_not_zero;
 pub use prompts::*;
 
-/// Whether the sprite atlas keeps a transparent pixel around every glyph.
-const ATLAS_BORDER: bool = crate::stage::SUPPORTED;
 
 pub(crate) const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1536.), px(864.));
 
@@ -3101,7 +3099,7 @@ impl Window {
                 } + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            if transform.is_some() && ATLAS_BORDER {
+            if transform.is_some() && crate::stage::supported() {
                 // Include the empty border, so rotated and scaled edges stay smooth.
                 bounds = bounds.dilate(ScaledPixels(1.));
                 tile.bounds = tile.bounds.dilate(DevicePixels(1));
@@ -3313,7 +3311,7 @@ impl Window {
         stage: &crate::stage::Stage,
     ) {
         self.invalidator.debug_assert_paint();
-        if !crate::stage::SUPPORTED {
+        if !crate::stage::supported() {
             return;
         }
         let scale_factor = self.scale_factor();
@@ -3354,7 +3352,7 @@ impl Window {
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_lens(&mut self, lens: crate::stage::Lens) {
         self.invalidator.debug_assert_paint();
-        if !crate::stage::SUPPORTED {
+        if !crate::stage::supported() {
             return;
         }
         let window = Bounds {
@@ -3374,7 +3372,7 @@ impl Window {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
         self.invalidator.debug_assert_paint();
-        if !crate::film::SUPPORTED {
+        if !crate::film::supported() {
             return;
         }
         let around = std::mem::take(&mut self.next_frame.scene);

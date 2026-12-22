@@ -303,13 +303,7 @@ fn worker(reqs: &Stack, tx: Sender<(String, Option<Stat>)>) {
 }
 
 fn get_json(url: &str, params: &[(&str, &str)]) -> Option<Value> {
-    let mut cmd = crate::proc::cmd("curl");
-    cmd.args(["-sG", "--max-time", "8", "-A", UA]);
-    for (k, v) in params {
-        cmd.arg("--data-urlencode").arg(format!("{k}={v}"));
-    }
-    let out = cmd.arg(url).output().ok()?;
-    serde_json::from_slice(&out.stdout).ok()
+    crate::net::get(url).query(params).agent(UA).timeout(8).json()
 }
 
 fn num(v: Option<&Value>) -> Option<u64> {
@@ -409,14 +403,12 @@ fn youtube_hits(query: &str) -> Option<Vec<Hit>> {
         // Videos only: no channels, playlists or shorts shelves.
         "params": "EgIQAfABAQ==",
     });
-    let out = crate::proc::cmd("curl")
-        .args(["-s", "--compressed", "--max-time", "8", "-H", "Content-Type: application/json", "--data-raw"])
-        .arg(body.to_string())
-        .arg("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
-        .output()
-        .ok()?;
+    let found = crate::net::post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", body.to_string())
+        .header("Content-Type", "application/json")
+        .timeout(8)
+        .json()?;
     let mut hits = Vec::new();
-    collect_videos(&serde_json::from_slice(&out.stdout).ok()?, &mut hits);
+    collect_videos(&found, &mut hits);
     (!hits.is_empty()).then_some(hits)
 }
 

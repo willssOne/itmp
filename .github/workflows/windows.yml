@@ -1,12 +1,14 @@
-name: Windows build
+name: Windows verification
 
-# Builds, tests and launch-tests the Windows release binary. gpui compiles its
-# DirectX shaders with the Windows SDK, so this has to run on a Windows host.
+# Only disposable delivery branches carry the locally compiled executables.
+# A manual run on a source branch keeps the native MSVC build available.
 on:
   push:
-    branches: ["release/**"]
-    tags: ["v*"]
+    branches: ["windows-check/**"]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   windows:
@@ -14,18 +16,33 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run locally compiled Windows tests
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          Expand-Archive packaging/windows/prebuilt.zip target/release
+          # The harness inherits the app's GUI subsystem, so wait for its process explicitly.
+          $tests = Start-Process target\release\pear-tests.exe -NoNewWindow -Wait -PassThru
+          if ($tests.ExitCode -ne 0) { throw "Windows tests failed ($($tests.ExitCode))" }
+
       - uses: dtolnay/rust-toolchain@stable
+        if: github.event_name == 'workflow_dispatch'
       - uses: Swatinem/rust-cache@v2
-
-      - name: Test
-        run: cargo test --release --bin pear-music
-
-      - name: Build
-        run: cargo build --release --bin pear-music
+        if: github.event_name == 'workflow_dispatch'
+      - name: Native MSVC rebuild
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          cargo test --locked --release --bin pear-music
+          if ($LASTEXITCODE -ne 0) { throw "Windows tests failed" }
+          cargo build --locked --release --bin pear-music
 
       - name: Launch test
         shell: pwsh
         run: |
+          $env:GPUI_RENDERER = "dx"
           $env:PEAR_TEST = "wait:4000;home;wait:1500;quit"
           $env:APPDATA = "$env:RUNNER_TEMP\appdata"
           $env:LOCALAPPDATA = "$env:RUNNER_TEMP\localappdata"
@@ -53,11 +70,72 @@ jobs:
           & "$tools\ffmpeg\ffprobe.exe" -version | Select-Object -First 1; if ($LASTEXITCODE -ne 0) { throw "ffprobe does not run" }
           & "$tools\mpv\mpv.exe" --version | Select-Object -First 1; if ($LASTEXITCODE -ne 0) { throw "mpv does not run" }
 
+      - name: Cinema test
+        # Every film on Vulkan (Mesa's software driver: there is no graphics card here), with a
+        # song playing. The pictures are in the build's artifacts.
+        shell: pwsh
+        run: |
+          $t = "$env:RUNNER_TEMP\cinema"; New-Item -ItemType Directory -Force $t, "$t\shots" | Out-Null
+          Invoke-WebRequest https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime-components.zip -OutFile "$t\rt.zip"
+          Expand-Archive "$t\rt.zip" "$t\rt"
+          Copy-Item (Get-ChildItem "$t\rt" -Recurse -Filter vulkan-1.dll | Where-Object FullName -like '*x64*' | Select-Object -First 1).FullName target\release\
+          $mesa = (Invoke-RestMethod https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest -Headers @{ Authorization = "Bearer ${{ github.token }}" }).assets | Where-Object name -like '*release-msvc.7z' | Select-Object -First 1
+          Invoke-WebRequest $mesa.browser_download_url -OutFile "$t\mesa.7z"
+          7z x "$t\mesa.7z" "-o$t\mesa" -y | Out-Null
+          $icd = (Get-ChildItem "$t\mesa" -Recurse -Filter 'lvp_icd.x86_64.json' | Select-Object -First 1).FullName
+          New-Item -Force HKLM:\SOFTWARE\Khronos\Vulkan\Drivers | Out-Null
+          New-ItemProperty HKLM:\SOFTWARE\Khronos\Vulkan\Drivers -Name $icd -Value 0 -PropertyType DWord -Force | Out-Null
+
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\tools-test"; $env:APPDATA = "$t\appdata"; $env:XDG_DATA_HOME = "$t\data"
+          $env:PATH = "$env:LOCALAPPDATA\itmp-tools\ffmpeg;$env:LOCALAPPDATA\itmp-tools\mpv;$env:PATH"
+          New-Item -ItemType Directory -Force "$t\data\itmp" | Out-Null
+          ffmpeg -v error -f lavfi -i "sine=f=220:d=540,tremolo=f=2:d=0.9" -c:a libopus "$t\data\itmp\Test-Song.opus"
+          $lines = 0..179 | ForEach-Object { "[{0:00}:{1:00}.00]These are the words of line {2}" -f [Math]::Floor($_ / 20), (1 + 3 * ($_ % 20)), ($_ + 1) }
+          Set-Content "$t\data\itmp\Test-Song.lrc" $lines
+
+          $scenes = 1..9
+          $steps = "wait:3000;cinema;cine:scene,1;play:Test;wait:2500"
+          foreach ($i in $scenes) { $steps += ";cine:scene,$i;cine:ready;wait:3500;shot:s$i;wait:1500" }
+          $env:PEAR_TEST = "$steps;quit"; $env:PEAR_DEBUG = "1"; $env:PEAR_AO = "null"; $env:GPUI_RENDERER = "vulkan"; $env:PEAR_NO_UPDATE = "1"
+          $p = Start-Process target\release\pear-music.exe -PassThru -NoNewWindow -RedirectStandardError "$t\stderr.txt"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $size = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Size
+          $done = @{}; $until = (Get-Date).AddSeconds(510)
+          while (-not $p.HasExited -and (Get-Date) -lt $until) {
+            foreach ($m in (Select-String -Path "$t\stderr.txt" -Pattern 'PEAR_TEST shot:(\w+)' -ErrorAction SilentlyContinue)) {
+              $n = $m.Matches[0].Groups[1].Value
+              if ($done[$n]) { continue }
+              $done[$n] = $true
+              $b = [System.Drawing.Bitmap]::new($size.Width, $size.Height)
+              [System.Drawing.Graphics]::FromImage($b).CopyFromScreen(0, 0, 0, 0, $size)
+              $b.Save("$t\shots\$n.png")
+            }
+            Start-Sleep -Milliseconds 150
+          }
+          if (-not $p.HasExited) { $p.Kill(); throw "Cinema timed out" }
+          if ($p.ExitCode -ne 0) { throw "Cinema exited with $($p.ExitCode)" }
+          foreach ($i in $scenes) {
+            if (!$done["s$i"]) { throw "Missing screenshot for scene $i" }
+            if (!(Select-String -Path "$t\stderr.txt" -SimpleMatch "PEAR_SHOT s$i stage=true playing=true" -Quiet)) {
+              throw "Scene $i did not run with Vulkan and playback"
+            }
+          }
+          Get-Content "$t\stderr.txt" | Where-Object { $_ -notlike 'PEAR_RENDER*' } | Select-Object -Last 60
+          Remove-Item target\release\vulkan-1.dll
+          if (-not (Select-String -Path "$t\stderr.txt" -Pattern "PEAR_TEST quit" -Quiet)) { throw "Cinema did not run through" }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cinema-shots
+          path: ${{ runner.temp }}/cinema/shots
+
       - name: Build MSI
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 5.0.2
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([0-9]+\.[0-9]+\.[0-9]+)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if (!$version) { throw "Missing application version" }
           wix build packaging/windows/pear-music.wxs -arch x64 -d Version=$version -d Exe=target/release/pear-music.exe -o pear-music-windows-x86_64.msi
           if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 

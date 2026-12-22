@@ -209,35 +209,12 @@ fn curl_post_form(url: &str, params: &BTreeMap<String, String>) -> Result<Value,
         .collect::<Vec<_>>()
         .join("&");
 
-    let out = crate::proc::cmd("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            "15",
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/x-www-form-urlencoded",
-            "-H",
-            "User-Agent: itmp/0.4 (https://github.com/willssOne/itmp)",
-            "--data-raw",
-            &body,
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("curl failed: {e}"))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "Network request failed".into()
-        } else {
-            stderr
-        });
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str::<Value>(&text)
-        .map_err(|e| format!("Invalid JSON response: {e}"))
+    crate::net::post(url, body)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .timeout(15)
+        .send()?
+        .json()
+        .ok_or_else(|| "The scrobbling service sent an unreadable answer".into())
 }
 
 fn lastfm_call(
@@ -443,24 +420,13 @@ pub fn login_listenbrainz(token: &str) -> Result<ListenBrainzConfig, String> {
     if tok.is_empty() {
         return Err("Paste your ListenBrainz user token from listenbrainz.org/settings".into());
     }
-    let out = crate::proc::cmd("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            "15",
-            "-H",
-            &format!("Authorization: Token {tok}"),
-            "-H",
-            "User-Agent: itmp/0.4 (https://github.com/willssOne/itmp)",
-            &format!("{LISTENBRAINZ_API_URL}/validate-token"),
-        ])
-        .output()
-        .map_err(|e| format!("curl failed: {e}"))?;
-    if !out.status.success() {
-        return Err("Failed to reach ListenBrainz API".into());
-    }
-    let val: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("Invalid ListenBrainz response: {e}"))?;
+    let val = crate::net::get(&format!("{LISTENBRAINZ_API_URL}/validate-token"))
+        .header("Authorization", &format!("Token {tok}"))
+        .timeout(15)
+        .send()
+        .map_err(|_| "Failed to reach ListenBrainz API")?
+        .json()
+        .ok_or("ListenBrainz sent an unreadable answer")?;
     let valid = val.get("valid").and_then(|v| v.as_bool()).unwrap_or(false);
     if !valid {
         let msg = val
@@ -485,36 +451,13 @@ pub fn login_listenbrainz(token: &str) -> Result<ListenBrainzConfig, String> {
 
 fn lb_post_json(token: &str, payload: &Value) -> Result<(), String> {
     let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-    let out = crate::proc::cmd("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            "15",
-            "-w",
-            "\n%{http_code}",
-            "-X",
-            "POST",
-            "-H",
-            &format!("Authorization: Token {token}"),
-            "-H",
-            "Content-Type: application/json",
-            "-H",
-            "User-Agent: itmp/0.4 (https://github.com/willssOne/itmp)",
-            "--data-raw",
-            &body,
-            &format!("{LISTENBRAINZ_API_URL}/submit-listens"),
-        ])
-        .output()
-        .map_err(|e| format!("curl failed: {e}"))?;
-    if !out.status.success() {
-        return Err("ListenBrainz network error".into());
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let status_code = text
-        .lines()
-        .last()
-        .and_then(|l| l.trim().parse::<u16>().ok())
-        .unwrap_or(0);
+    let reply = crate::net::post(&format!("{LISTENBRAINZ_API_URL}/submit-listens"), body)
+        .header("Authorization", &format!("Token {token}"))
+        .header("Content-Type", "application/json")
+        .timeout(15)
+        .send()
+        .map_err(|_| "ListenBrainz network error")?;
+    let status_code = reply.status;
     if (200..300).contains(&status_code) {
         Ok(())
     } else {

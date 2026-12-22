@@ -15,9 +15,11 @@ static BASS_TARGET: AtomicU32 = AtomicU32::new(0);
 static FPS_CAP: AtomicU32 = AtomicU32::new(0);
 static BASS_SMOOTH: Mutex<(f32, Option<Instant>)> = Mutex::new((0.0, None));
 
-/// Whether this platform's shaders animate tagged primitives. Where they don't, tagged
+/// Whether the renderer's shaders animate tagged primitives. Where they don't, tagged
 /// primitives draw static and callers must redraw to move them.
-pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
+pub fn supported() -> bool {
+    crate::stage::supported()
+}
 
 /// Seconds on the shaders' animation clock.
 pub fn time() -> f32 {
@@ -51,7 +53,7 @@ pub(crate) fn frame_interval() -> Option<Duration> {
 }
 
 /// `(time, smoothed bass)` for the frame being rendered.
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn frame_uniforms() -> (f32, f32) {
     let target = f32::from_bits(BASS_TARGET.load(Ordering::Relaxed));
     let now = Instant::now();

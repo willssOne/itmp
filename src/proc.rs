@@ -9,11 +9,15 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn cmd(program: impl AsRef<OsStr>) -> Command {
     #[allow(unused_mut)]
-    let mut c = Command::new(program);
+    let mut c = Command::new(program.as_ref());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(CREATE_NO_WINDOW);
+        // Into a pipe these write the system's old 8-bit code page, which loses most letters.
+        if program.as_ref() == "yt-dlp" {
+            c.args(["--encoding", "utf-8"]);
+        }
     }
     c
 }

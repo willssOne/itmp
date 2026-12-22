@@ -6,15 +6,29 @@
 //! then films everything painted so far; whatever is painted after it (controls, menus) stays
 //! crisp. At most one stage and one lens per frame.
 //!
-//! Only the Blade renderer on Linux / FreeBSD draws them (see [`SUPPORTED`]); elsewhere both
+//! Only the Blade renderer draws them (see [`supported`]); elsewhere both
 //! calls do nothing and callers must draw a fallback.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::{AtlasTile, Bounds, Corners, DrawOrder, RenderImage, ScaledPixels};
 
-/// Whether this platform draws stages and lenses.
-pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
+static SUPPORTED: AtomicBool =
+    AtomicBool::new(cfg!(any(target_os = "linux", target_os = "freebsd")));
+
+/// Whether stages and lenses are drawn. On Windows this is known once the first window is
+/// open: Blade needs a Vulkan driver.
+pub fn supported() -> bool {
+    SUPPORTED.load(Ordering::Relaxed)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn set_supported(on: bool) {
+    SUPPORTED.store(on, Ordering::Relaxed);
+}
 
 /// Spectrum bands a stage can react to.
 pub const BANDS: usize = 24;
@@ -47,7 +61,7 @@ pub enum StageScene {
 impl StageScene {
     pub(crate) const COUNT: usize = 8;
 
-    #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn entry(self) -> &'static str {
         match self {
             Self::Footage => "fs_footage",
@@ -204,7 +218,7 @@ impl Default for Lens {
 }
 
 /// A [`StageLayer`] with its pictures in the atlas.
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Clone)]
 pub(crate) struct PlacedLayer {
     pub scene: StageScene,
@@ -216,7 +230,7 @@ pub(crate) struct PlacedLayer {
 }
 
 /// A [`Stage`] in the scene, at its z-index.
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Clone)]
 pub(crate) struct PlacedStage {
     /// Primitives of a lower order are below it.
