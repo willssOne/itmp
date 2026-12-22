@@ -1,4 +1,5 @@
 //! MPRIS (org.mpris.MediaPlayer2) on the Linux session bus: media keys, playerctl and bar widgets.
+//! On Windows the same goes to the system media controls (media keys, volume and lock screen card).
 //!
 //! The D-Bus service runs on its own thread and blocks on a channel while nothing changes, so it
 //! costs nothing when idle. The UI offers a `Snapshot` a few times a second and only real changes
@@ -8,7 +9,7 @@
 //! The bus name is `org.mpris.MediaPlayer2.<PEAR_MPRIS_NAME>` (default `pearmusic`). Tests set
 //! their own name so they never talk to the user's player. Under PEAR_TEST it stays off unless
 //! PEAR_MPRIS_NAME is set.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use std::{
     path::PathBuf,
@@ -203,7 +204,199 @@ fn start(ctl: std::sync::Arc<dyn Fn(Cmd) + Send + Sync>) -> Option<Sender<Msg>> 
     Some(tx)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn start(ctl: std::sync::Arc<dyn Fn(Cmd) + Send + Sync>) -> Option<Sender<Msg>> {
+    bus_suffix()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("pear-media-keys".into())
+        .spawn(move || {
+            if let Err(e) = keys::serve(ctl, rx) {
+                crate::devstats::event(format!("no media keys: {e}"));
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+/// The Windows system media controls of the app's window.
+#[cfg(windows)]
+mod keys {
+    use super::{Cmd, LoopStatus, Msg, PlayState, Receiver, Snapshot};
+    use std::{sync::Arc, time::Duration};
+    use windows::{
+        core::{factory, Interface, BOOL, HSTRING},
+        Foundation::{TimeSpan, TypedEventHandler},
+        Media::{
+            AutoRepeatModeChangeRequestedEventArgs, MediaPlaybackAutoRepeatMode, MediaPlaybackStatus, MediaPlaybackType,
+            PlaybackPositionChangeRequestedEventArgs, ShuffleEnabledChangeRequestedEventArgs, SystemMediaTransportControls,
+            SystemMediaTransportControlsButton as Button, SystemMediaTransportControlsButtonPressedEventArgs,
+            SystemMediaTransportControlsTimelineProperties,
+        },
+        Storage::{StorageFile, Streams::RandomAccessStreamReference},
+        Win32::{
+            Foundation::{HWND, LPARAM},
+            System::{
+                Com::{CoInitializeEx, COINIT_MULTITHREADED},
+                WinRT::ISystemMediaTransportControlsInterop,
+            },
+            UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible},
+        },
+    };
+
+    type Ctl = Arc<dyn Fn(Cmd) + Send + Sync>;
+
+    fn own_window() -> Option<HWND> {
+        unsafe extern "system" fn look(hwnd: HWND, found: LPARAM) -> BOOL {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let ours = pid == std::process::id() && IsWindowVisible(hwnd).as_bool();
+            if ours {
+                *(found.0 as *mut HWND) = hwnd;
+            }
+            BOOL::from(!ours)
+        }
+        let mut found = HWND::default();
+        // Stopping early counts as an error.
+        let _ = unsafe { EnumWindows(Some(look), LPARAM(&mut found as *mut HWND as isize)) };
+        (!found.is_invalid()).then_some(found)
+    }
+
+    fn span(secs: f64) -> TimeSpan {
+        TimeSpan { Duration: (secs.max(0.0) * 1e7) as i64 }
+    }
+
+    fn connect(controls: &SystemMediaTransportControls, ctl: Ctl) -> windows::core::Result<()> {
+        controls.SetIsEnabled(true)?;
+        controls.SetIsPlayEnabled(true)?;
+        controls.SetIsPauseEnabled(true)?;
+        controls.SetIsStopEnabled(true)?;
+        controls.SetIsNextEnabled(true)?;
+        controls.SetIsPreviousEnabled(true)?;
+        let c = ctl.clone();
+        controls.ButtonPressed(&TypedEventHandler::<_, SystemMediaTransportControlsButtonPressedEventArgs>::new(
+            move |_, e| {
+                let Some(e) = e.as_ref() else { return Ok(()) };
+                match e.Button()? {
+                    Button::Play => c(Cmd::Play),
+                    Button::Pause => c(Cmd::Pause),
+                    Button::Stop => c(Cmd::Stop),
+                    Button::Next => c(Cmd::Next),
+                    Button::Previous => c(Cmd::Previous),
+                    _ => {}
+                }
+                Ok(())
+            },
+        ))?;
+        let c = ctl.clone();
+        controls.PlaybackPositionChangeRequested(&TypedEventHandler::<_, PlaybackPositionChangeRequestedEventArgs>::new(
+            move |_, e| {
+                if let Some(e) = e.as_ref() {
+                    c(Cmd::SeekTo(e.RequestedPlaybackPosition()?.Duration as f64 / 1e7));
+                }
+                Ok(())
+            },
+        ))?;
+        let c = ctl.clone();
+        controls.ShuffleEnabledChangeRequested(&TypedEventHandler::<_, ShuffleEnabledChangeRequestedEventArgs>::new(
+            move |_, e| {
+                if let Some(e) = e.as_ref() {
+                    c(Cmd::Shuffle(e.RequestedShuffleEnabled()?));
+                }
+                Ok(())
+            },
+        ))?;
+        controls.AutoRepeatModeChangeRequested(&TypedEventHandler::<_, AutoRepeatModeChangeRequestedEventArgs>::new(
+            move |_, e| {
+                if let Some(e) = e.as_ref() {
+                    ctl(Cmd::Loop(match e.RequestedAutoRepeatMode()? {
+                        MediaPlaybackAutoRepeatMode::Track => LoopStatus::Track,
+                        MediaPlaybackAutoRepeatMode::List => LoopStatus::Playlist,
+                        _ => LoopStatus::Off,
+                    }));
+                }
+                Ok(())
+            },
+        ))?;
+        Ok(())
+    }
+
+    fn song(controls: &SystemMediaTransportControls, s: &Snapshot) -> windows::core::Result<()> {
+        let card = controls.DisplayUpdater()?;
+        card.ClearAll()?;
+        card.SetType(MediaPlaybackType::Music)?;
+        let music = card.MusicProperties()?;
+        music.SetTitle(&HSTRING::from(&s.title))?;
+        music.SetArtist(&HSTRING::from(&s.artist))?;
+        music.SetAlbumTitle(&HSTRING::from(&s.album))?;
+        // Forward slashes and relative parts are refused here.
+        let cover = s.cover.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
+        if let Some(path) = cover {
+            let path = path.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+            let picture = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))
+                .and_then(|f| f.get())
+                .and_then(|f| RandomAccessStreamReference::CreateFromFile(&f));
+            if let Ok(picture) = picture {
+                card.SetThumbnail(&picture)?;
+            }
+        }
+        card.Update()
+    }
+
+    fn state(controls: &SystemMediaTransportControls, s: &Snapshot) -> windows::core::Result<()> {
+        controls.SetPlaybackStatus(match s.state {
+            PlayState::Playing => MediaPlaybackStatus::Playing,
+            PlayState::Paused => MediaPlaybackStatus::Paused,
+            PlayState::Stopped => MediaPlaybackStatus::Stopped,
+        })?;
+        controls.SetShuffleEnabled(s.shuffle)?;
+        controls.SetAutoRepeatMode(match s.loop_status {
+            LoopStatus::Off => MediaPlaybackAutoRepeatMode::None,
+            LoopStatus::Track => MediaPlaybackAutoRepeatMode::Track,
+            LoopStatus::Playlist => MediaPlaybackAutoRepeatMode::List,
+        })?;
+        let line = SystemMediaTransportControlsTimelineProperties::new()?;
+        line.SetStartTime(span(0.0))?;
+        line.SetMinSeekTime(span(0.0))?;
+        line.SetEndTime(span(s.length))?;
+        line.SetMaxSeekTime(span(s.length))?;
+        line.SetPosition(span(s.position.min(s.length)))?;
+        controls.UpdateTimelineProperties(&line)
+    }
+
+    pub(super) fn serve(ctl: Ctl, rx: Receiver<Msg>) -> windows::core::Result<()> {
+        // The first news comes from the window's first frames.
+        let Ok(mut msg) = rx.recv() else { return Ok(()) };
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let mut window = own_window();
+        for _ in 0..40 {
+            if window.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            window = own_window();
+        }
+        let Some(window) = window else { return Ok(()) };
+        let interop = factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()?;
+        let controls: SystemMediaTransportControls = unsafe { interop.GetForWindow(window) }?;
+        connect(&controls, ctl)?;
+        let mut shown = Snapshot::default();
+        loop {
+            let Msg::Update(s, _) = msg;
+            if (&s.file, &s.title, &s.artist, &s.album, &s.cover)
+                != (&shown.file, &shown.title, &shown.artist, &shown.album, &shown.cover)
+            {
+                let _ = song(&controls, &s);
+            }
+            let _ = state(&controls, &s);
+            shown = s;
+            let Ok(next) = rx.recv() else { return Ok(()) };
+            msg = next;
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn start(_ctl: std::sync::Arc<dyn Fn(Cmd) + Send + Sync>) -> Option<Sender<Msg>> {
     None
 }

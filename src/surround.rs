@@ -577,7 +577,47 @@ fn query_output_layout() -> Option<Layout> {
     sink_layout(&run(&["-f", "json", "list", "sinks"])?, &default)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The speakers set up for the default output in Windows' sound settings.
+#[cfg(windows)]
+fn query_output_layout() -> Option<Layout> {
+    use windows::Win32::{
+        Media::{
+            Audio::{eConsole, eRender, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEXTENSIBLE},
+            KernelStreaming::WAVE_FORMAT_EXTENSIBLE,
+        },
+        System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED},
+    };
+    /// In the order of the channel mask's bits.
+    const SPEAKERS: [Pos; 18] = [
+        Pos::FrontLeft, Pos::FrontRight, Pos::FrontCenter, Pos::Lfe, Pos::RearLeft, Pos::RearRight,
+        Pos::FrontLeftOfCenter, Pos::FrontRightOfCenter, Pos::RearCenter, Pos::SideLeft, Pos::SideRight,
+        Pos::TopCenter, Pos::TopFrontLeft, Pos::TopFrontCenter, Pos::TopFrontRight,
+        Pos::TopRearLeft, Pos::TopRearCenter, Pos::TopRearRight,
+    ];
+    let (channels, mask) = unsafe {
+        // Fine if this thread has COM already.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let client: IAudioClient = all.GetDefaultAudioEndpoint(eRender, eConsole).ok()?.Activate(CLSCTX_ALL, None).ok()?;
+        let format = client.GetMixFormat().ok()?;
+        let plain = format.read_unaligned();
+        let mask = if u32::from(plain.wFormatTag) == WAVE_FORMAT_EXTENSIBLE {
+            format.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned().dwChannelMask
+        } else {
+            0
+        };
+        CoTaskMemFree(Some(format as *const _));
+        (usize::from(plain.nChannels), mask)
+    };
+    let positions: Vec<Pos> = SPEAKERS.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).map(|(_, p)| *p).collect();
+    Some(match channels {
+        6 => Layout::default_51(),
+        n if positions.len() == n => Layout { positions },
+        n => Layout { positions: vec![Pos::Aux; n.max(1)] },
+    })
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn query_output_layout() -> Option<Layout> {
     None
 }
@@ -679,7 +719,7 @@ pub fn encode_file(input: &Path, output: &Path, layout: &Layout) -> Result<Encod
     let guard = crate::jobs::Guard::new(crate::jobs::Kind::Surround, title);
 
     let mut cmd = crate::proc::cmd(python());
-    cmd.arg("-I")
+    cmd.args(["-I", "-X", "utf8"])
         .arg(&script)
         .arg(input)
         .arg(output)
@@ -802,7 +842,7 @@ pub fn encode_batch(dir: &Path, filenames: &[String], layout: &Layout) -> Result
     let mut cmd = crate::proc::cmd(python());
     apply_gpu_env(&mut cmd);
     let status = cmd
-        .arg("-I")
+        .args(["-I", "-X", "utf8"])
         .arg(&script)
         .arg("--batch")
         .arg(&manifest)
@@ -1003,7 +1043,7 @@ pub fn setup() -> Result<(), String> {
     let script = home.join("surround51.py");
     fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
     let mut warmup = crate::proc::cmd(python());
-    warmup.arg("-I").arg(&script).arg("--warmup");
+    warmup.args(["-I", "-X", "utf8"]).arg(&script).arg("--warmup");
     apply_gpu_env(&mut warmup);
     run(&mut warmup)?;
 

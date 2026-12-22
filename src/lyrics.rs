@@ -1410,9 +1410,10 @@ fn apply_alignment(lines: &mut [LrcLine], path: &Path) {
         let stamp = line.time_sec;
         let hit = measured
             .iter()
-            .find(|m| (m["t"].as_f64().unwrap_or(-9.0) - stamp).abs() < 0.005)
-            .and_then(|m| m["words"].as_array())
-            .filter(|w| w.len() == line.words.len());
+            .filter(|m| (m["t"].as_f64().unwrap_or(-9.0) - stamp).abs() < 0.005)
+            .filter_map(|m| m["words"].as_array())
+            // Backing vocals can share the lead line's stamp.
+            .find(|w| w.len() == line.words.len());
         if let Some(times) = hit {
             for (word, t) in line.words.iter_mut().zip(times) {
                 word.start = t[0].as_f64().unwrap_or(word.start);
@@ -1651,4 +1652,64 @@ fn import_validates_before_replacing() {
     assert_eq!(lines.len(), 2);
     fs::remove_file(dir.join("a.b.lrc")).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+/// Developer check: how far estimated word times are from the measured ones. `LYRIC_LIB` holds songs
+/// with `.words.json`, `LYRIC_BARE` the same songs without them.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn accuracy_against_measured_words() {
+    let (Ok(real), Ok(bare)) = (std::env::var("LYRIC_LIB"), std::env::var("LYRIC_BARE")) else { return };
+    let (real, bare) = (std::path::PathBuf::from(real), std::path::PathBuf::from(bare));
+    let mut songs: Vec<String> = fs::read_dir(&bare).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".lrc") && !n.ends_with(".json")).collect();
+    songs.sort();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let rows = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(f) = songs.get(i) else { break };
+                let Some(env) = AudioEnvelope::extract(&bare.join(f)) else { continue };
+                let truth = load_lrc(&real, f, Some(&env));
+                if let Ok(to) = std::env::var("LYRIC_DUMP") {
+                    let lines: Vec<_> = truth.iter().map(|l| serde_json::json!({"a": l.aligned, "w": l.words.iter().map(|w| (w.text.clone(), w.start, w.end)).collect::<Vec<_>>()})).collect();
+                    let raw: Vec<_> = load_lrc(&bare, f, None).iter().map(|l| l.time_sec).collect();
+                    let _ = fs::write(std::path::Path::new(&to).join(format!("{f}.dump")), serde_json::json!({"vox": env.vox, "ons": env.onset, "adl": env.adlib_vox, "lines": lines, "raw": raw}).to_string());
+                }
+                let mut row = vec![];
+                for est in [load_lrc(&bare, f, None), load_lrc(&bare, f, Some(&env))] {
+                    let mut words = vec![];
+                    let mut starts = vec![];
+                    if est.len() != truth.len() { continue; }
+                    for (a, b) in est.iter().zip(&truth) {
+                        if !b.aligned || a.words.len() != b.words.len() { continue; }
+                        starts.push(a.words[0].start - b.words[0].start);
+                        for (x, y) in a.words.iter().zip(&b.words) { words.push(x.start - y.start); }
+                    }
+                    row.push((words, starts));
+                }
+                rows.lock().unwrap().push((f.clone(), row));
+            });
+        }
+    });
+    let rows = rows.into_inner().unwrap();
+    for (k, name) in ["no audio check", "audio check"].iter().enumerate() {
+        for (what, pick) in [("words", 0usize), ("line starts", 1)] {
+            let mut all: Vec<f64> = rows.iter().filter(|r| r.1.len() > k).flat_map(|r| if pick == 0 { r.1[k].0.clone() } else { r.1[k].1.clone() }).collect();
+            let within = |t: f64| 100. * all.iter().filter(|e| e.abs() <= t).count() as f64 / all.len() as f64;
+            let (a, b, c) = (within(0.15), within(0.3), within(0.6));
+            let signed = { all.sort_by(f64::total_cmp); all[all.len() / 2] };
+            all.iter_mut().for_each(|e| *e = e.abs());
+            all.sort_by(f64::total_cmp);
+            println!("{name:>15} {what:>12}: median {:.3}s p90 {:.3}s bias {signed:+.3}  within .15: {a:.0}% .3: {b:.0}% .6: {c:.0}%  n={}", all[all.len() / 2], all[all.len() * 9 / 10], all.len());
+        }
+    }
+    let mut out = String::new();
+    for (f, r) in &rows {
+        out.push_str(&serde_json::json!({"song": f, "rows": r}).to_string());
+        out.push('\n');
+    }
+    let _ = fs::write(bare.join("accuracy.json"), out);
 }

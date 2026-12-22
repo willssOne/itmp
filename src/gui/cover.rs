@@ -318,6 +318,28 @@ impl Player {
         cx.notify();
     }
 
+    /// Asks for an .lrc file and gives it to `file`.
+    pub(super) fn pick_lyrics(&mut self, file: &str, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import Lyrics".into()),
+        });
+        let file = file.to_string();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(p) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.eng.import_lyrics(&file, &p);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     fn cover_pick_file(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,

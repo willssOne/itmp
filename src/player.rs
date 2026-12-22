@@ -486,6 +486,10 @@ impl MpvPlayer {
             "--input-default-bindings=no",
             "--ytdl=no",
         ]);
+        // For tests on machines without a sound card.
+        if let Ok(ao) = std::env::var("PEAR_AO") {
+            cmd.arg(format!("--ao={ao}"));
+        }
         if !self.plain_mpv {
             // Built-in scripts added in newer mpv; an older mpv refuses to start with them,
             // and then it's started again without (see below).
@@ -517,7 +521,13 @@ impl MpvPlayer {
 
         let child = cmd
             .spawn()
-            .map_err(|e| format!("failed to launch mpv: {e}"))?;
+            .map_err(|e| {
+                if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound {
+                    "The player is still being set up, try again in a moment".into()
+                } else {
+                    format!("failed to launch mpv: {e}")
+                }
+            })?;
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.assign(&child);
@@ -533,7 +543,7 @@ impl MpvPlayer {
             Some(ch) => ch,
             None => self.spawn_mpv()?,
         };
-        let give_up = Instant::now() + Duration::from_secs(3);
+        let give_up = Instant::now() + Duration::from_secs(10);
         while Instant::now() < give_up {
             #[cfg(unix)]
             let ready = self.sock_path.exists();
@@ -1147,8 +1157,8 @@ impl IpcPoller {
     /// One round trip for idle/pause/position/duration; None if the connection broke.
     fn poll(&mut self) -> Option<PlaybackState> {
         let base = self.next_id;
-        self.next_id += 4;
-        let props = ["idle-active", "pause", "playback-time", "duration"];
+        self.next_id += 5;
+        let props = ["idle-active", "pause", "playback-time", "duration", "audio-pts"];
         let mut batch = String::new();
         for (i, p) in props.iter().enumerate() {
             batch.push_str(&format!("{{\"command\":[\"get_property\",\"{p}\"],\"request_id\":{}}}\n", base + i as i64));
@@ -1160,9 +1170,11 @@ impl IpcPoller {
         let mut paused = true;
         let mut pos = 0.0f64;
         let mut dur = 0.0f64;
+        // What the speakers play right now. `playback-time` trails it by up to 50 ms.
+        let mut heard = None;
         let mut seen = 0u8;
         for _ in 0..24 {
-            if seen == 0b1111 {
+            if seen == 0b11111 {
                 break;
             }
             buf.clear();
@@ -1199,11 +1211,21 @@ impl IpcPoller {
                         dur = data.and_then(|d| d.as_f64()).unwrap_or(0.0);
                     }
                 }
+                4 => {
+                    seen |= 0b10000;
+                    if ok {
+                        heard = data.and_then(|d| d.as_f64());
+                    }
+                }
                 _ => {}
             }
         }
-        if seen != 0b1111 {
+        if seen != 0b11111 {
             return None;
+        }
+        // Right after a seek it still belongs to the old place.
+        if let Some(t) = heard.filter(|t| *t >= 0.0 && (t - pos).abs() < 0.25) {
+            pos = t;
         }
         Some(PlaybackState { active: !idle, paused, pos, dur, idle })
     }

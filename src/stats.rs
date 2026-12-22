@@ -17,8 +17,6 @@ use std::{
     sync::OnceLock,
     time::Instant,
 };
-#[cfg(not(unix))]
-use std::process::Command;
 
 const STATS_VERSION: u32 = 1;
 /// Maximum number of individual play events retained in the rolling event log.
@@ -497,16 +495,19 @@ pub fn local_utc_offset_secs() -> i64 {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let out = crate::proc::cmd("date").arg("+%z").output().ok();
-            if let Some(o) = out.filter(|o| o.status.success()) {
-                let s = String::from_utf8_lossy(&o.stdout);
-                if let Some(secs) = parse_tz_offset(s.trim()) {
-                    return secs;
-                }
-            }
+            use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+            let mut tz = TIME_ZONE_INFORMATION::default();
+            // Minutes to add to local time to get UTC; 2 = daylight saving time is on.
+            let extra = match unsafe { GetTimeZoneInformation(&mut tz) } {
+                u32::MAX => return 0,
+                2 => tz.DaylightBias,
+                _ => tz.StandardBias,
+            };
+            return -60 * i64::from(tz.Bias + extra);
         }
+        #[cfg(unix)]
         0
     })
 }

@@ -203,24 +203,32 @@ pub fn ensure(mut notify: impl FnMut(String)) {
         return;
     }
     let dir = tools_dir();
-    for tool in TOOLS.iter().filter(|t| !t.on_demand) {
-        if !needs_install(tool, &dir) {
-            refresh(tool, &dir);
-            continue;
+    let (missing, present): (Vec<_>, Vec<_>) =
+        TOOLS.iter().filter(|t| !t.on_demand).partition(|t| needs_install(t, &dir));
+    // All at once: nothing plays before the player and the downloader are both here.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        for tool in missing {
+            let (tx, dir) = (tx.clone(), &dir);
+            s.spawn(move || {
+                let t0 = std::time::Instant::now();
+                let _ = tx.send(format!("Setting up {}…", tool.name));
+                let _ = tx.send(match install(tool, dir) {
+                    Ok(()) => {
+                        crate::devstats::event(format!("installed {} in {:.1}s", tool.name, t0.elapsed().as_secs_f64()));
+                        format!("{} is ready", tool.name)
+                    }
+                    Err(e) => {
+                        crate::devstats::event(format!("could not install {}: {e}", tool.name));
+                        format!("Could not set up {}: {e}. Pear Music will try again next launch.", tool.name)
+                    }
+                });
+            });
         }
-        let t0 = std::time::Instant::now();
-        notify(format!("Setting up {}…", tool.name));
-        match install(tool, &dir) {
-            Ok(()) => {
-                crate::devstats::event(format!("installed {} in {:.1}s", tool.name, t0.elapsed().as_secs_f64()));
-                notify(format!("{} is ready", tool.name))
-            }
-            Err(e) => {
-                crate::devstats::event(format!("could not install {}: {e}", tool.name));
-                notify(format!("Could not set up {}: {e}. Pear Music will try again next launch.", tool.name))
-            }
-        }
-    }
+        drop(tx);
+        rx.iter().for_each(&mut notify);
+    });
+    present.into_iter().for_each(|tool| refresh(tool, &dir));
 }
 
 /// The path of tool `name` (an on-demand one such as uv included), installing it first if
@@ -321,8 +329,18 @@ fn install(tool: &Tool, dir: &Path) -> Result<(), String> {
     let res = fill(tool, &stage).and_then(|()| {
         check(tool, &stage)?;
         let dest = dir.join(tool.name);
-        let _ = fs::remove_dir_all(&dest);
-        fs::rename(&stage, &dest).map_err(|e| e.to_string())
+        // Moved aside first: Windows can't delete a program that is running, and would leave half.
+        let old = dir.join(format!(".old-{}-{}", tool.name, std::process::id()));
+        let _ = fs::remove_dir_all(&old);
+        if dest.exists() {
+            fs::rename(&dest, &old).map_err(|e| format!("it is in use ({e})"))?;
+        }
+        let moved = fs::rename(&stage, &dest).map_err(|e| e.to_string());
+        if moved.is_err() {
+            let _ = fs::rename(&old, &dest);
+        }
+        let _ = fs::remove_dir_all(&old);
+        moved
     });
     let _ = fs::remove_dir_all(&stage);
     res
@@ -398,17 +416,9 @@ fn check(tool: &Tool, stage: &Path) -> Result<(), String> {
 }
 
 fn download(url: &str, dest: &Path) -> Result<(), String> {
-    let fetched = crate::proc::cmd("curl")
-        .args(["-sfL", "--retry", "2", "--connect-timeout", "20", "--max-time", "1800", "-A", "pear-music", "-o"])
-        .arg(dest)
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("curl is not available ({e})"))?;
-    let size = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-    if fetched.success() && size > MIN_DOWNLOAD_BYTES {
+    // A broken connection is retried from the start: these files come from fast mirrors.
+    let fetched = crate::net::get(url).timeout(1800).tries(3).save(dest);
+    if fetched.is_ok_and(|size| size > MIN_DOWNLOAD_BYTES) {
         Ok(())
     } else {
         let _ = fs::remove_file(dest);
@@ -418,15 +428,12 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
 
 /// The latest release of `repo`, from the GitHub API.
 fn latest_release(repo: &str) -> Result<serde_json::Value, String> {
-    let out = crate::proc::cmd("curl")
-        .args(["-sfL", "--connect-timeout", "20", "--max-time", "30", "-A", "pear-music"])
-        .args(["-H", "Accept: application/vnd.github+json"])
-        .arg(format!("https://api.github.com/repos/{repo}/releases/latest"))
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("curl is not available ({e})"))?;
-    serde_json::from_slice(&out.stdout).map_err(|_| "could not look up the latest version".to_string())
+    crate::net::get(&format!("https://api.github.com/repos/{repo}/releases/latest"))
+        .header("Accept", "application/vnd.github+json")
+        .timeout(30)
+        .tries(2)
+        .json()
+        .ok_or_else(|| "could not look up the latest version".to_string())
 }
 
 fn latest_tag(repo: &str) -> Result<String, String> {

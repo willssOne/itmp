@@ -1,6 +1,6 @@
 [package]
 name = "itmp"
-version = "1.7.0"
+version = "1.7.1"
 edition = "2021"
 description = "Pear Music — fast GPU-rendered Rust music player (GPUI) with word-by-word synced lyrics, album art, Spotify import & 500 MB LRU cache"
 license = "MIT"
@@ -34,11 +34,32 @@ url = "2"
 tiny-skia = "0.11.4"
 rustybuzz = "0.20.1"
 fontdb = "0.23"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
 
 # MPRIS on the Linux session bus (media keys, playerctl, bar widgets). Both are already in Cargo.lock.
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"
 async-io = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Media",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Time",
+    "Win32_System_WinRT",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
 
 [profile.release]
 # Keep hot app code (DSP, FFT, UI layout) at -O3 while optimizing heavy dependencies for size

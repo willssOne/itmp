@@ -25,6 +25,7 @@ mod metacache;
 mod mpris;
 mod lyric_index;
 mod names;
+mod net;
 mod notify;
 #[cfg(target_os = "linux")]
 mod native_audio;
@@ -46,6 +47,7 @@ mod theme;
 mod ui;
 mod update;
 mod visualizer;
+mod wordtimes;
 mod xfade;
 
 use artist::{
@@ -849,6 +851,11 @@ impl App {
                 })
             });
         }
+        let mut player = MpvPlayer::new();
+        // Everything plays through mpv there, and starting it takes Windows a good second.
+        if cfg!(windows) {
+            player.prestart();
+        }
         let base_theme = theme::Theme::for_preset(lib.theme_preset);
         let mut effects_state = ListState::default();
         effects_state.select(Some(0));
@@ -870,7 +877,7 @@ impl App {
             max_bytes: max_mb * 1_048_576,
             gui_mode: false,
             lib,
-            player: MpvPlayer::new(),
+            player,
             pb: PlaybackState::default(),
             smooth_pos: 0.0,
             last_frame: now,
@@ -1268,30 +1275,22 @@ impl App {
         }
     }
 
-    /// Throws away this song's lyrics and timing and fetches them again.
-    fn manual_lyrics(&mut self, file: &str, import: bool) {
+    /// Looks further for lyrics of a song that has none.
+    fn wider_lyrics(&mut self, file: &str) {
         let Some(e) = self.lib.entries.get(file).cloned() else { return };
         let tx = self.tx.clone();
-        if !import { self.set_notice("Searching more lyric matches…"); }
+        self.set_notice("Searching more lyric matches…");
         thread::spawn(move || {
-            let result = if import {
-                let picker = crate::proc::cmd("zenity")
-                    .args(["--file-selection", "--title=Import synced lyrics", "--file-filter=Lyrics | *.lrc *.LRC"])
-                    .output();
-                match picker {
-                    Ok(out) if out.status.success() => {
-                        let path = String::from_utf8_lossy(&out.stdout);
-                        fs::read_to_string(path.trim_end()).map_err(|err| err.to_string())
-                    }
-                    Ok(_) => return,
-                    Err(err) => Err(format!("Could not open Zenity: {err}")),
-                }
-            } else {
-                downloader::wider_lyrics(&e.title, &e.artist, &e.album, e.duration_sec)
-                    .ok_or_else(|| "No further synced matches. Try importing an LRC file.".to_string())
-            };
-            let _ = tx.send(WorkerMsg::ManualLyrics(e.filename, result, import));
+            let result = downloader::wider_lyrics(&e.title, &e.artist, &e.album, e.duration_sec)
+                .ok_or_else(|| "No further synced matches. Try importing an LRC file.".to_string());
+            let _ = tx.send(WorkerMsg::ManualLyrics(e.filename, result, false));
         });
+    }
+
+    /// Installs the synced lyrics in `path` for `file`.
+    fn import_lyrics(&mut self, file: &str, path: &std::path::Path) {
+        let result = fs::read(path).map(|raw| String::from_utf8_lossy(&raw).into_owned()).map_err(|e| e.to_string());
+        let _ = self.tx.send(WorkerMsg::ManualLyrics(file.to_string(), result, true));
     }
 
     /// Starts an LRCLIB lyric search; the reply arrives as `WorkerMsg::LyricSearchDone`.
@@ -3047,11 +3046,22 @@ impl App {
             }
             return;
         }
-        if fname.ends_with(".stream") { return; }
-        let already_aligned = self.lrc_lines.iter().any(|l| l.aligned);
-        if !already_aligned && sync::available() {
-            self.aligner.request(fname);
+        let online = fname.ends_with(".stream");
+        if !self.lrc_lines.iter().any(|l| l.aligned) {
+            if !online && sync::available() {
+                self.aligner.request(fname);
+            } else if let Some(e) = self.lib.entries.get(fname).cloned() {
+                // Times measured by others beat guessing the words from the line times. The
+                // loudness check below doesn't help these: it moves lines off the voice.
+                thread::spawn(move || {
+                    if wordtimes::upgrade(&dir, &file, &e.title, &e.artist, e.duration_sec) {
+                        let _ = tx.send(WorkerMsg::LyricsFetched(file, true));
+                    }
+                });
+            }
+            return;
         }
+        if online { return; }
         // Analyze real audio vocal envelope in background (in-process on Linux, zero subprocesses):
         let gen = self.envelope_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let gen_flag = std::sync::Arc::clone(&self.envelope_gen);
@@ -4151,7 +4161,12 @@ impl App {
                         self.refresh_cover_accent(current.as_deref());
                     }
                 }
-                WorkerMsg::Progress(p) => self.set_notice(p),
+                WorkerMsg::Progress(p) => {
+                    if p == "mpv is ready" && cfg!(windows) {
+                        self.player.prestart();
+                    }
+                    self.set_notice(p)
+                }
                 WorkerMsg::Remote(cmd) => self.remote_control(cmd),
                 WorkerMsg::Mpris(cmd) => self.mpris_control(cmd),
                 WorkerMsg::LyricIndexReady(index) => {

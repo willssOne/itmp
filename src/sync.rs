@@ -96,7 +96,7 @@ pub fn align(dir: &Path, filename: &str) -> Result<(u64, u64), String> {
     let script = align_home().join("align.py");
     fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
     let mut cmd = crate::proc::cmd(python());
-    cmd.arg("-I")
+    cmd.args(["-I", "-X", "utf8"])
         .arg(&script)
         .arg(dir.join(filename))
         .arg(&lrc)
@@ -250,7 +250,7 @@ pub fn align_batch(dir: &Path, filenames: &[String]) -> Result<(), String> {
     fs::write(&manifest, body).map_err(|e| e.to_string())?;
 
     let mut cmd = crate::proc::cmd(python());
-    cmd.arg("-I")
+    cmd.args(["-I", "-X", "utf8"])
         .arg(&script)
         .arg("--batch")
         .arg(&manifest)

@@ -5,4 +5,11 @@ fn main() {
     if target.contains("windows") && target.contains("msvc") {
         println!("cargo:rustc-link-arg-bins=/STACK:16777216");
     }
+    // The program's icon, also shown by its window and in the taskbar.
+    #[cfg(windows)]
+    {
+        println!("cargo:rerun-if-changed=packaging/windows/icon.rc");
+        println!("cargo:rerun-if-changed=packaging/windows/pear-music.ico");
+        embed_resource::compile("packaging/windows/icon.rc", embed_resource::NONE).manifest_optional().unwrap();
+    }
 }

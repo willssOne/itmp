@@ -1108,11 +1108,11 @@ impl Player {
             if this.eng.player.current_file.as_deref() == Some(&f) {
                 this.eng.resync_lyrics();
             } else {
-                this.eng.manual_lyrics(&f, false);
+                this.eng.wider_lyrics(&f);
             }
         }));
         m = m.child(item!("m-import-lrc", "plus", "Import Lyrics…", false, |this, f, cx| {
-            this.eng.manual_lyrics(&f, true);
+            this.pick_lyrics(&f, cx);
         }));
         // Written out rather than with `item!`, which has no window to focus the search box with.
         let song = file.clone();
@@ -1143,7 +1143,7 @@ impl Player {
                 cx.notify();
             })));
         }
-        if let Some(next) = self.next_in_context(&file).filter(|n| e.stream.is_none() && !n.ends_with(".stream")) {
+        if let Some(next) = self.next_in_context(&file).filter(|n| crate::xfade::SUPPORTED && e.stream.is_none() && !n.ends_with(".stream")) {
             let f = file.clone();
             m = m.child(Self::menu_item("m-mix", "wave", "Edit transition to next song", false).on_click(cx.listener(move |this, _, _, cx| {
                 this.open_mix(f.clone(), next.clone(), cx);

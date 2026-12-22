@@ -457,33 +457,14 @@ pub(crate) fn ytm_page(query: &str, token: Option<&str>) -> Result<(Vec<SearchRe
     }
     let body = body.to_string();
 
-    let out = crate::proc::cmd("curl")
-        .args([
-            "-sL",
-            "--max-time",
-            "10",
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-H",
-            "Origin: https://music.youtube.com",
-            "-H",
-            "Referer: https://music.youtube.com/",
-            "-A",
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-            "--data-raw",
-            &body,
-            &url,
-        ])
-        .output()
+    let reply = crate::net::post(&url, body)
+        .header("Content-Type", "application/json")
+        .header("Origin", "https://music.youtube.com")
+        .header("Referer", "https://music.youtube.com/")
+        .agent(crate::net::BROWSER)
+        .send()
         .map_err(|e| format!("failed to query YouTube Music: {e}"))?;
-
-    if !out.status.success() {
-        return Err("YouTube Music search request failed".into());
-    }
-    let doc: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("invalid YouTube Music JSON: {e}"))?;
+    let doc = reply.json().filter(|_| reply.ok()).ok_or("YouTube Music did not answer the search")?;
 
     let mut renderers = Vec::new();
     collect_ytm_song_renderers(&doc, &mut renderers);
@@ -946,22 +927,12 @@ pub fn fetch_spotify_metadata(input: &str) -> Result<SpotifyImportBundle, String
         .map(|_| " Your Spotify login can't help: Spotify now blocks the Web API unless the developer app's owner has Premium.")
         .unwrap_or("");
     let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
-    let out = crate::proc::cmd("curl")
-        .args([
-            "-sL",
-            "--max-time",
-            "12",
-            "-A",
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-            &embed_url,
-        ])
-        .output()
-        .map_err(|e| format!("curl failed: {e}"))?;
-
-    if !out.status.success() {
-        return Err("Failed to fetch Spotify embed page".into());
-    }
-    let html = String::from_utf8_lossy(&out.stdout);
+    let html = crate::net::get(&embed_url)
+        .agent(crate::net::BROWSER)
+        .timeout(12)
+        .send()
+        .map_err(|_| "Failed to fetch Spotify embed page")?
+        .text();
     if html.contains("\"status\":404") || html.contains("Page not found") {
         return Err(format!(
             "Spotify says this {kind} is private or doesn't exist. Make it public in Spotify (… → Make public), \
@@ -1062,11 +1033,7 @@ fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
     if dest.is_file() {
         return Some(fname);
     }
-    let status = crate::proc::cmd("curl")
-        .args(["-sL", "--max-time", "10", "-o", dest.to_str()?, url])
-        .status()
-        .ok()?;
-    if status.success() && fs::metadata(&dest).map(|m| m.len() > 512).unwrap_or(false) {
+    if crate::net::get(url).save(&dest).is_ok_and(|size| size > 512) {
         Some(fname)
     } else {
         let _ = fs::remove_file(&dest);
@@ -1075,17 +1042,11 @@ fn download_cover_image(dir: &Path, stem: &str, url: &str) -> Option<String> {
 }
 
 fn lrclib(endpoint: &str, params: &[(&str, &str)]) -> Option<Value> {
-    let mut cmd = crate::proc::cmd("curl");
-    cmd.args(["-sG", "--max-time", "8", "-A", "pear-music/0.5"]);
-    for (key, value) in params {
-        cmd.arg("--data-urlencode").arg(format!("{key}={value}"));
-    }
-    let out = cmd.arg(format!("https://lrclib.net/api/{endpoint}")).output().ok()?;
-    serde_json::from_slice(&out.stdout).ok()
+    crate::net::get(&format!("https://lrclib.net/api/{endpoint}")).query(params).timeout(8).json()
 }
 
 /// Title with every bracketed group removed ("Endless Fashion [OG] (No … feature)" -> "Endless Fashion").
-fn bare_title(title: &str) -> String {
+pub(crate) fn bare_title(title: &str) -> String {
     let mut out = String::new();
     let mut depth = 0usize;
     for c in title.chars() {
@@ -1107,14 +1068,14 @@ fn bare_title(title: &str) -> String {
 }
 
 /// Slowed / sped-up edits: lyrics from the original can be rescaled to the edit's length.
-fn is_speed_edit(title: &str) -> bool {
+pub(crate) fn is_speed_edit(title: &str) -> bool {
     let t = names::fold_str(title);
     ["slowed", "sped up", "speed up", "nightcore", "reverb"].iter().any(|k| t.contains(k))
 }
 
 /// How well a lyric record matches (lower is better); `None` if it is another song.
 /// Returns (penalty, record duration).
-fn lyric_match_score(name: &str, by: &str, length: u64, title: &str, artist: &str, dur: u64) -> Option<(u64, u64)> {
+pub(crate) fn lyric_match_score(name: &str, by: &str, length: u64, title: &str, artist: &str, dur: u64) -> Option<(u64, u64)> {
     let exact = names::title_key(name, by) == names::title_key(title, artist);
     let bare = !exact && {
         let (a, b) = (names::norm(&bare_title(name)), names::norm(&bare_title(title)));
@@ -1142,62 +1103,6 @@ fn lyrics_if_match(item: &Value, title: &str, artist: &str, dur: u64) -> Option<
     let length = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as u64;
     let (score, len) = lyric_match_score(name, by, length, title, artist, dur)?;
     Some((score, len, text.to_string()))
-}
-
-/// NetEase Cloud Music: a big public catalogue with synced LRC for a lot of rap / non-English
-/// music LRCLIB lacks. No account needed.
-fn netease_lyrics(title: &str, artist: &str, dur: u64) -> Option<(u64, u64, String)> {
-    let first_artist = artist.split(',').next().unwrap_or(artist).trim();
-    let mut best: Option<(u64, u64, String)> = None;
-    for q in [format!("{first_artist} {}", bare_title(title)), format!("{first_artist} {}", names::fold_str(&bare_title(title)))] {
-        let out = crate::proc::cmd("curl")
-            .args(["-sG", "--max-time", "8", "-A", "Mozilla/5.0"])
-            .arg("--data-urlencode").arg(format!("s={q}"))
-            .args(["--data-urlencode", "type=1", "--data-urlencode", "limit=8"])
-            .arg("https://music.163.com/api/search/get")
-            .output()
-            .ok()?;
-        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-        let songs = v.pointer("/result/songs").and_then(|s| s.as_array()).cloned().unwrap_or_default();
-        let mut cands: Vec<(u64, u64, u64)> = songs
-            .iter()
-            .filter_map(|s| {
-                let name = s.get("name")?.as_str()?;
-                let by = s
-                    .get("artists")
-                    .and_then(|a| a.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.get("name").and_then(|n| n.as_str())).collect::<Vec<_>>().join(", "))
-                    .unwrap_or_default();
-                let len = s.get("duration").and_then(|d| d.as_u64()).unwrap_or(0) / 1000;
-                let (score, len) = lyric_match_score(name, &by, len, title, artist, dur)?;
-                Some((score, len, s.get("id")?.as_u64()?))
-            })
-            .collect();
-        cands.sort();
-        for (score, len, id) in cands.into_iter().take(3) {
-            if best.as_ref().is_some_and(|b| b.0 <= score) {
-                continue;
-            }
-            let out = crate::proc::cmd("curl")
-                .args(["-s", "--max-time", "8", "-A", "Mozilla/5.0"])
-                .arg(format!("https://music.163.com/api/song/lyric?id={id}&lv=1&kv=1&tv=-1"))
-                .output()
-                .ok()?;
-            let lv: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-            let lrc = lv.pointer("/lrc/lyric").and_then(|l| l.as_str()).unwrap_or("");
-            // Needs real timestamps on most lines (some entries are a single credits line).
-            let timed = lrc.lines().filter(|l| l.starts_with('[') && l.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())).count();
-            let credit = |l: &str| l.contains("作词") || l.contains("作曲") || l.contains("编曲") || l.contains("制作人");
-            if timed >= 6 {
-                let cleaned: String = lrc.lines().filter(|l| !credit(l)).collect::<Vec<_>>().join("\n");
-                best = Some((score + 1, len, cleaned));
-            }
-        }
-        if best.is_some() {
-            break;
-        }
-    }
-    best
 }
 
 /// Rescales every `[mm:ss.xx]` stamp by `k` (lyrics of the original on a slowed / sped edit).
@@ -1228,25 +1133,43 @@ pub fn fetch_synced_lrc(dir: &Path, stem: &str, title: &str, artist: &str, targe
 }
 
 /// Looks hard for time-synced lyrics: LRCLIB's exact lookup, LRCLIB searches over several
-/// spellings of the title (cleaned, bracket-free, diacritics folded), then NetEase.
+/// spellings of the title (cleaned, bracket-free, diacritics folded), and NetEase, whose word
+/// times are fitted to whichever text was picked.
 pub fn fetch_synced_lrc_with_album(dir: &Path, stem: &str, title: &str, artist: &str, album: &str, target_dur_sec: u64) -> bool {
     let lrc_path = dir.join(format!("{stem}.lrc"));
     if lrc_path.is_file() {
         return true;
     }
+    let (text, timed) = std::thread::scope(|s| {
+        let timed = s.spawn(|| crate::wordtimes::search(title, artist, target_dur_sec));
+        (lrclib_lyrics(title, artist, album, target_dur_sec), timed.join().ok().flatten())
+    });
+    // NetEase's text only when LRCLIB has nothing, or a much looser match.
+    let theirs = timed.as_ref().map(|t| (t.score + 1, t.length, crate::wordtimes::lrc_of(t)));
+    let best = match (text, theirs) {
+        (Some(a), Some(b)) if a.0 > 4 && b.0 < a.0 => Some(b),
+        (a, b) => a.or(b),
+    };
+    let Some((_, len, lrc)) = best else { return false };
+    let lrc = if is_speed_edit(title) && len > 0 && target_dur_sec > 0 && len.abs_diff(target_dur_sec) > 3 {
+        rescale_lrc(&lrc, target_dur_sec as f64 / len as f64)
+    } else {
+        lrc
+    };
+    // An import may have completed while automatic lookup was in flight.
+    use std::io::Write;
+    let saved = fs::File::create_new(&lrc_path).and_then(|mut f| f.write_all(lrc.as_bytes())).is_ok();
+    if let Some(timed) = timed.filter(|_| saved) {
+        crate::wordtimes::store(dir, stem, title, target_dur_sec, &timed);
+    }
+    saved
+}
+
+/// The best fitting lyrics on LRCLIB: (penalty, length of the recording, LRC text).
+fn lrclib_lyrics(title: &str, artist: &str, album: &str, target_dur_sec: u64) -> Option<(u64, u64, String)> {
     let q_title = names::clean_title(title, artist);
     let q_artist = crate::cache::clean_artist_name(artist);
     let first_artist = q_artist.split(',').next().unwrap_or("").trim().to_string();
-    let save = |(_, len, lrc): (u64, u64, String)| -> bool {
-        let lrc = if is_speed_edit(title) && len > 0 && target_dur_sec > 0 && len.abs_diff(target_dur_sec) > 3 {
-            rescale_lrc(&lrc, target_dur_sec as f64 / len as f64)
-        } else {
-            lrc
-        };
-        // An import may have completed while automatic lookup was in flight.
-        use std::io::Write;
-        fs::File::create_new(&lrc_path).and_then(|mut f| f.write_all(lrc.as_bytes())).is_ok()
-    };
 
     // 1. Exact signature lookup (track + artist + album + duration).
     let dur_s = target_dur_sec.to_string();
@@ -1258,7 +1181,7 @@ pub fn fetch_synced_lrc_with_album(dir: &Path, stem: &str, title: &str, artist: 
         exact.push(("duration", &dur_s));
     }
     if let Some(hit) = lrclib("get", &exact).and_then(|v| lyrics_if_match(&v, title, artist, target_dur_sec)) {
-        return save(hit);
+        return Some(hit);
     }
 
     // 2. Searches over title variants.
@@ -1301,15 +1224,7 @@ pub fn fetch_synced_lrc_with_album(dir: &Path, stem: &str, title: &str, artist: 
                 .min_by_key(|h| h.0);
         }
     }
-    // 3. NetEase when LRCLIB has nothing (or only a loose match).
-    if best.as_ref().is_none_or(|b| b.0 > 4) {
-        if let Some(n) = netease_lyrics(title, artist, target_dur_sec) {
-            if best.as_ref().is_none_or(|b| n.0 < b.0) {
-                best = Some(n);
-            }
-        }
-    }
-    best.is_some_and(save)
+    best
 }
 
 /// Higher is better; `None` means the track is not this song at all.
