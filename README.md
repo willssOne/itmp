@@ -71,7 +71,7 @@ Windows and Linux check for updates automatically.
   - Per-track sync nudge (`[` / `]` / `\`), saved automatically.
   - Genius annotations: ask what a lyric means with `?`.
   - Lyrics search & pick: when the match is wrong, search for synced lyrics and pick the right one.
-- **Cinema mode**: a lyric video for whatever's playing, drawn by shaders on Linux. A director picks scenes that suit the song and cuts between them with the music, or you hold one (`1`–`9` for the first nine, `N` / `P` to step through all seventeen, `0` for the director). Lyric styles (`V`), looks (`B`), widescreen bars (`X`) and the rest are in its settings (`C`). Windows and macOS get a simpler version.
+- **Cinema mode**: a lyric video for whatever's playing, drawn by shaders. A director picks scenes that suit the song and cuts between them with the music, or you hold one (`1`–`9` for the first nine, `N` / `P` to step through all seventeen, `0` for the director). Lyric styles (`V`), looks (`B`), widescreen bars (`X`) and the rest are in its settings (`C`). It needs a graphics driver with Vulkan (any from the last few years); without one, and on macOS, you get a simpler version.
 - **Playlists**: covers from your own pictures, GIFs or video clips, chosen when you create the playlist or later (or drop a file on the cover). Select several songs with `Ctrl`/`Shift`+click, drag to reorder, rename, duplicate, undo a delete, and import or export M3U.
 - **Smart playlists**: rules on rating, plays, love, length and when a song was added or last played, with ready-made ones like Most Played.
 - **Song Radio, Get Info & ratings**: right-click a song to queue similar ones, edit its title, artist and album, or rate it 1–5.
@@ -100,7 +100,6 @@ Windows and Linux check for updates automatically.
   - [`mpv`](https://mpv.io/) 0.40+ (playback on macOS and Windows; on Linux for streaming, unlinked speed / pitch and formats the built-in engine can't play)
   - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (song search & download)
   - [`ffmpeg`](https://ffmpeg.org/) (lyric envelope extraction & visualizer)
-  - `curl` (lyrics, cover art, Spotify API; built into Windows 10/11)
 
 </details>
 
