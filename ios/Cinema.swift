@@ -504,7 +504,8 @@ struct CinemaView: View {
         }.frame(width: f.vw)
     }
 
-    @ViewBuilder func cell(_ word: CineWord, accented: Bool, base: Double, _ f: CineFrame) -> some View {
+    @ViewBuilder private func cell(_ word: CineWord, accented: Bool, base: Double, _ f: CineFrame,
+                           _ scene: CinemaScene, _ type: CineType) -> some View {
         let shown = min(1, max(0, (f.pos - (word.start - 0.06)) / 0.16))
         let pop = still ? shown : Cine.easeOutBack(shown)
         let dy = still ? 0 : (1 - pop) * base * 0.22
