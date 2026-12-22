@@ -3,7 +3,28 @@
 
 use gpui::stage::{Lens, StageMotion, StageScene, BANDS};
 
+use super::films::{self, Reel};
+use super::tempo;
 use super::words::{Part, Section};
+
+/// What a scene in the picker is made with.
+#[derive(Clone, Copy)]
+pub enum Picture {
+    /// A film, with the words in the scene.
+    Reel(&'static Reel),
+    /// The first Cinema's scenes, with the words on top.
+    Stage(StageScene),
+}
+
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Picture::Reel(a), Picture::Reel(b)) => a.key() == b.key(),
+            (Picture::Stage(a), Picture::Stage(b)) => a == b,
+            _ => false,
+        }
+    }
+}
 
 /// One choice in Cinema's pickers.
 pub struct Choice {
@@ -11,35 +32,55 @@ pub struct Choice {
     pub key: &'static str,
     pub name: &'static str,
     pub icon: &'static str,
+    pub picture: Option<Picture>,
+}
+
+impl Choice {
+    #[cfg(test)]
+    pub fn reel(&self) -> Option<&'static Reel> {
+        match self.picture {
+            Some(Picture::Reel(reel)) => Some(reel),
+            _ => None,
+        }
+    }
 }
 
 const fn choice(key: &'static str, name: &'static str, icon: &'static str) -> Choice {
-    Choice { key, name, icon }
+    Choice { key, name, icon, picture: None }
 }
 
-/// "auto" first; the others in the order of `SCENE_ORDER`.
-pub const SCENES: [Choice; 9] = [
+const fn film(reel: &'static Reel, name: &'static str, icon: &'static str) -> Choice {
+    Choice { key: reel.scene.name, name, icon, picture: Some(Picture::Reel(reel)) }
+}
+
+const fn stage(key: &'static str, scene: StageScene, name: &'static str, icon: &'static str) -> Choice {
+    Choice { key, name, icon, picture: Some(Picture::Stage(scene)) }
+}
+
+/// "auto" first, then the films, then the scenes from before them.
+pub static SCENES: [Choice; 18] = [
     choice("auto", "Auto", "sparkles"),
-    choice("footage", "Footage", "film"),
-    choice("liquid", "Liquid", "wave"),
-    choice("aurora", "Aurora", "moon"),
-    choice("warp", "Warp", "zap"),
-    choice("halo", "Halo", "disc"),
-    choice("neon", "Neon", "theme-sunset"),
-    choice("rain", "Rain", "theme-city"),
-    choice("kaleido", "Kaleido", "theme-gem"),
+    film(&films::STORM, "Storm", "zap"),
+    film(&films::TIDE, "Tide", "wave"),
+    film(&films::NIGHT_DRIVE, "Night Drive", "gauge"),
+    film(&films::MERCURY, "Mercury", "theme-chip"),
+    film(&films::BROADCAST, "Broadcast", "radio"),
+    film(&films::SWARM, "Swarm", "viz-stars"),
+    film(&films::XEROX, "Xerox", "copy"),
+    film(&films::WET_PAINT, "Wet Paint", "palette"),
+    film(&films::FLY_POSTER, "Fly Poster", "album"),
+    stage("footage", StageScene::Footage, "Footage", "film"),
+    stage("liquid", StageScene::Liquid, "Liquid", "theme-rose"),
+    stage("aurora", StageScene::Aurora, "Aurora", "moon"),
+    stage("warp", StageScene::Warp, "Warp", "sparkles"),
+    stage("halo", StageScene::Halo, "Halo", "disc"),
+    stage("neon", StageScene::Neon, "Neon", "theme-sunset"),
+    stage("rain", StageScene::Rain, "Rain", "theme-city"),
+    stage("kaleido", StageScene::Kaleido, "Kaleido", "theme-gem"),
 ];
 
-const SCENE_ORDER: [StageScene; 8] = [
-    StageScene::Footage,
-    StageScene::Liquid,
-    StageScene::Aurora,
-    StageScene::Warp,
-    StageScene::Halo,
-    StageScene::Neon,
-    StageScene::Rain,
-    StageScene::Kaleido,
-];
+/// Where the older scenes start in [`SCENES`].
+pub const OLDER: usize = 10;
 
 pub const STYLES: [Choice; 6] = [
     choice("auto", "Auto", "sparkles"),
@@ -62,11 +103,14 @@ pub enum Style {
     Float,
     /// Typed out like a caption.
     Type,
+    /// Just there, for scenes that move the words themselves. Not in the picker.
+    Still,
 }
 
 const STYLE_ORDER: [Style; 5] = [Style::Pop, Style::Slam, Style::Flow, Style::Float, Style::Type];
 
-pub const LOOKS: [Choice; 5] = [
+pub const LOOKS: [Choice; 6] = [
+    choice("auto", "Auto", "sparkles"),
     choice("film", "Film", "film"),
     choice("clean", "Clean", "eye"),
     choice("dream", "Dream", "moon"),
@@ -80,8 +124,8 @@ pub fn index(choices: &[Choice], key: &str) -> usize {
 }
 
 /// The scene picked by hand, or `None` for Auto.
-pub fn fixed_scene(key: &str) -> Option<StageScene> {
-    index(&SCENES, key).checked_sub(1).map(|i| SCENE_ORDER[i])
+pub fn fixed_scene(key: &str) -> Option<Picture> {
+    SCENES[index(&SCENES, key)].picture
 }
 
 pub fn fixed_style(key: &str) -> Option<Style> {
@@ -98,39 +142,45 @@ pub fn quality(scene: StageScene) -> f32 {
     }
 }
 
-/// How long Auto stays on one scene when the song's parts don't say otherwise.
-const STAY: f64 = 26.;
+/// How long Auto stays on one scene when the song's parts don't say otherwise, and the least it
+/// stays on one at all.
+const STAY: f64 = 42.;
+pub const LEAST: f32 = 10.;
 
-/// The scenes Auto casts a song with: two for verses, one for hooks, one for breaks.
-fn cast(seed: u64) -> [StageScene; 4] {
-    use StageScene::*;
-    const CASTS: [[StageScene; 4]; 7] = [
-        [Footage, Liquid, Warp, Halo],
-        [Footage, Rain, Kaleido, Aurora],
-        [Liquid, Footage, Neon, Halo],
-        [Footage, Aurora, Warp, Liquid],
-        [Rain, Footage, Neon, Halo],
-        [Footage, Halo, Kaleido, Rain],
-        [Aurora, Footage, Warp, Halo],
+/// The scenes Auto films a song in: one for the verses, one for the hooks, and one for the later
+/// verses. A ballad is one long shot of a single scene.
+pub fn cast(seed: u64, heat: f32) -> [&'static Reel; 3] {
+    use films::*;
+    static CALMER: [&Reel; 4] = [&TIDE, &STORM, &NIGHT_DRIVE, &WET_PAINT];
+    static CASTS: [[&Reel; 3]; 9] = [
+        [&STORM, &BROADCAST, &NIGHT_DRIVE],
+        [&NIGHT_DRIVE, &SWARM, &MERCURY],
+        [&XEROX, &WET_PAINT, &STORM],
+        [&MERCURY, &STORM, &FLY_POSTER],
+        [&BROADCAST, &MERCURY, &WET_PAINT],
+        [&WET_PAINT, &XEROX, &BROADCAST],
+        [&FLY_POSTER, &SWARM, &XEROX],
+        [&SWARM, &MERCURY, &FLY_POSTER],
+        [&NIGHT_DRIVE, &FLY_POSTER, &SWARM],
     ];
-    CASTS[(seed % CASTS.len() as u64) as usize]
+    let pick = |n: usize| ((seed >> 5) % n as u64) as usize;
+    if heat < tempo::CALM {
+        return [CALMER[pick(CALMER.len())]; 3];
+    }
+    CASTS[pick(CASTS.len())]
 }
 
-/// Auto's scene at `pos`. Songs without lyrics move on every `STAY` seconds.
-pub fn auto_scene(seed: u64, section: Option<(usize, Section)>, pos: f64) -> StageScene {
-    let cast = cast(seed);
-    let turn = |from: f64| ((pos - from).max(0.) / STAY) as u64;
-    match section {
-        Some((_, s)) => match s.part {
-            Part::Hook => cast[2],
-            Part::Break | Part::Intro | Part::Outro => cast[3],
-            Part::Verse => cast[(turn(s.start) % 2) as usize],
-        },
-        None => {
-            let order = [cast[3], cast[0], cast[2], cast[1]];
-            order[(turn(0.) % 4) as usize]
-        }
+/// Which of the [`cast`] films the song at `pos`. Songs without lyrics move on every `STAY` seconds.
+pub fn auto_scene(section: Option<(usize, Section)>, sections: &[Section], pos: f64) -> usize {
+    let Some((at, now)) = section else {
+        return ((pos.max(0.) / STAY) as usize) % 3;
+    };
+    if now.part == Part::Hook {
+        return 1;
     }
+    // A verse and what is around it stay together; the scene changes after a hook.
+    let hooks = sections[..at.min(sections.len())].iter().filter(|s| s.part == Part::Hook).count();
+    if hooks % 2 == 0 { 0 } else { 2 }
 }
 
 /// Auto's lyric style: hooks slam, verses keep one look for the whole song.
@@ -163,10 +213,19 @@ pub struct Pulse {
     pub punch: f32,
     pub flash: f32,
     pub rush: f32,
+    /// Beats so far, and the snare's envelope.
+    pub beats: u32,
+    pub snare: f32,
+    /// Where the beat and the punch are heading: a hit swells in over a few frames, because a
+    /// snap reads as a dropped frame.
+    beat_to: f32,
+    punch_to: f32,
     slow_bass: f32,
+    slow_mid: Option<f32>,
     loudest: f32,
     peak: f32,
     since_beat: f32,
+    since_snare: f32,
 }
 
 impl Default for Pulse {
@@ -177,10 +236,16 @@ impl Default for Pulse {
             punch: 0.,
             flash: 0.,
             rush: 0.,
+            beats: 0,
+            snare: 0.,
+            beat_to: 0.,
+            punch_to: 0.,
             slow_bass: 0.,
+            slow_mid: None,
             loudest: 0.25,
             peak: 0.4,
             since_beat: 1.,
+            since_snare: 1.,
         }
     }
 }
@@ -215,33 +280,51 @@ impl Pulse {
         self.loudest = (self.loudest - dt * 0.006).max(loud).max(0.12);
         ease(&mut m.energy, (loud / self.loudest).clamp(0., 1.).powf(1.3), dt, 0.9);
 
+        // A snare is a jump of the middle against its own average.
+        let crack = levels.get(11..20).map_or(0., |l| l.iter().sum::<f32>() / 9.);
+        let slow = self.slow_mid.get_or_insert(crack);
+        let up = crack - *slow;
+        ease(slow, crack, dt, 6.);
+        self.since_snare += dt;
+        self.snare *= (-dt * 11.).exp();
+        if playing && up > 0.16 && crack > 0.42 && self.since_snare > 0.3 {
+            (self.since_snare, self.snare) = (0., 1.);
+        }
+
         let rise = bass - self.slow_bass;
         ease(&mut self.slow_bass, bass, dt, 3.5);
         self.since_beat += dt;
-        m.beat *= (-dt * 5.2).exp();
-        self.punch *= (-dt * 8.).exp();
+        self.beat_to *= (-dt * 5.2).exp();
+        self.punch_to *= (-dt * 8.).exp();
         self.flash *= (-dt * 9.).exp();
         self.rush *= (-dt * 4.5).exp();
         if playing && rise > 0.12 && bass > 0.34 && self.since_beat > 0.26 {
             self.since_beat = 0.;
-            m.beat = if calm { 0.25 } else { 1. };
-            self.punch = self.punch.max(0.35 + 0.65 * m.energy);
+            self.beats += 1;
+            self.beat_to = if calm { 0.25 } else { 1. };
+            self.punch_to = self.punch_to.max(0.35 + 0.65 * m.energy);
         }
         if calm {
-            (self.punch, self.flash, self.rush) = (0., 0., 0.);
+            (self.punch, self.punch_to, self.flash, self.rush, self.snare) = (0., 0., 0., 0., 0.);
         }
+        let rate = |up: bool, fast: f32| if up { fast } else { 60. };
+        let (beat, punch) = (rate(self.beat_to > m.beat, 38.), rate(self.punch_to > self.punch, 30.));
+        ease(&mut m.beat, self.beat_to, dt, beat);
+        ease(&mut self.punch, self.punch_to, dt, punch);
         let rate = self.flow * if calm { 0.4 } else { 1. };
         m.rate = rate;
         m.time += dt * rate;
         m.travel += dt * rate * if calm { 0.6 } else { 0.55 + 0.9 * m.energy + 1.1 * m.bass * m.energy + 1.3 * m.beat * m.energy };
     }
 
-    /// A new line or scene: `hard` cuts land with a flash and a rush toward the middle.
-    pub fn cut(&mut self, hard: bool) {
-        self.punch = self.punch.max(if hard { 1. } else { 0.45 });
+    /// A new line or scene: `hard` cuts land with a flash and a rush toward the middle, the more
+    /// the hotter the song is.
+    pub fn cut(&mut self, hard: bool, heat: f32) {
+        let k = (heat * 1.3).min(1.);
+        self.punch_to = self.punch_to.max(if hard { 1. } else { 0.45 } * k);
         if hard {
-            self.flash = self.flash.max(0.32);
-            self.rush = 1.;
+            self.flash = self.flash.max(0.22 * k * k);
+            self.rush = self.rush.max(k * k);
         }
     }
 }
@@ -277,21 +360,34 @@ mod tests {
 
     #[test]
     fn unknown_choices_fall_back() {
-        assert_eq!(fixed_scene("auto"), None);
-        assert_eq!(fixed_scene("from-the-future"), None);
-        assert_eq!(fixed_scene("rain"), Some(StageScene::Rain));
-        assert_eq!(fixed_scene("kaleido"), Some(StageScene::Kaleido));
+        assert!(fixed_scene("auto").is_none() && fixed_scene("from-the-future").is_none() && fixed_scene("arena").is_none());
+        assert!(fixed_scene("rain") == Some(Picture::Stage(StageScene::Rain)));
+        assert!(fixed_scene("kaleido") == Some(Picture::Stage(StageScene::Kaleido)));
+        assert!(fixed_scene("poster") == Some(Picture::Reel(&films::FLY_POSTER)));
         assert_eq!(fixed_style("type"), Some(Style::Type));
         assert_eq!(index(&LOOKS, ""), 0);
     }
 
     #[test]
-    fn auto_changes_scene_for_the_hook_and_without_lyrics() {
-        for seed in 0..14 {
-            let at = |part, start, pos| auto_scene(seed, Some((0, Section { start, part })), pos);
-            assert_ne!(at(Part::Verse, 0., 1.), at(Part::Hook, 0., 1.));
-            assert_ne!(at(Part::Verse, 0., 1.), at(Part::Verse, 0., STAY + 1.));
-            assert_ne!(auto_scene(seed, None, 1.), auto_scene(seed, None, STAY + 1.));
+    fn every_scene_is_in_the_picker_once() {
+        let mut keys: Vec<_> = SCENES.iter().map(|c| c.key).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), SCENES.len());
+        assert!(SCENES[1..OLDER].iter().all(|c| c.reel().is_some()) && SCENES[OLDER..].iter().all(|c| c.reel().is_none()));
+    }
+
+    #[test]
+    fn auto_changes_scene_for_the_hook_but_leaves_ballads_alone() {
+        let part = |start, part| Section { start, part };
+        let song = [part(0., Part::Intro), part(5., Part::Verse), part(30., Part::Hook), part(50., Part::Verse), part(80., Part::Hook)];
+        let at = |i: usize| auto_scene(Some((i, song[i])), &song, song[i].start + 1.);
+        assert_eq!([0, 1, 2, 3, 4].map(at), [0, 0, 1, 2, 1]);
+        assert_ne!(auto_scene(None, &[], 1.), auto_scene(None, &[], STAY + 1.));
+        for seed in (0..40).map(|s| s << 5) {
+            let hot = cast(seed, 0.9);
+            assert!(hot[0].key() != hot[1].key() && hot[1].key() != hot[2].key() && hot[0].key() != hot[2].key());
+            assert!(cast(seed, 0.1).iter().all(|r| r.key() == cast(seed, 0.1)[0].key()));
         }
     }
 
@@ -313,9 +409,9 @@ mod tests {
             let mut beats = 0;
             for i in 0..240 {
                 let kick = if i % 30 < 5 { 0.9 } else { 0.1 };
-                let before = p.motion.beat;
+                let before = p.beats;
                 p.step(1. / 60., true, kick, &[kick; BANDS], calm);
-                beats += (p.motion.beat > before) as i32;
+                beats += p.beats - before;
             }
             (beats, lens("film", &p, true, calm))
         };

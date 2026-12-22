@@ -1649,7 +1649,8 @@ impl Player {
             (
                 "Cinema",
                 vec![
-                    ("1 – 8 / 0".into(), "Pick a scene / let the director choose"),
+                    ("1 – 9 / 0".into(), "Pick a scene / let the director choose"),
+                    ("N / P".into(), "Next / previous scene"),
                     ("V".into(), "Next lyric style"),
                     ("B".into(), "Next look"),
                     ("X".into(), "Widescreen bars"),

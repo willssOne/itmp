@@ -3365,6 +3365,54 @@ impl Window {
         self.next_frame.scene.insert_lens(lens, bounds);
     }
 
+    /// Show a [`crate::film::Film`] over the whole window at the current z-index. What `words`
+    /// paints isn't shown itself: it is given to the film's scene, in window coordinates.
+    /// Does nothing where films aren't supported.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_film(&mut self, film: crate::film::Film, words: impl FnOnce(&mut Self)) {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+        self.invalidator.debug_assert_paint();
+        if !crate::film::SUPPORTED {
+            return;
+        }
+        let around = std::mem::take(&mut self.next_frame.scene);
+        words(self);
+        let mut words = std::mem::replace(&mut self.next_frame.scene, around);
+        words.finish();
+        let opacity = self.element_opacity() * film.opacity;
+        let placed = crate::film::PlacedFilm {
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            words,
+            image: film.image.as_ref().and_then(|data| self.image_tile(data)),
+            soft: film.soft.as_ref().and_then(|data| self.image_tile(data)),
+            cards: film
+                .cards
+                .iter()
+                .filter_map(|card| {
+                    Some(crate::film::PlacedCard {
+                        tile: self.image_tile(&card.image)?,
+                        place: card.place,
+                        turn: card.turn,
+                        alpha: card.alpha,
+                    })
+                })
+                .collect(),
+            film: crate::film::Film {
+                opacity,
+                cards: Vec::new(),
+                ..film
+            },
+        };
+        let window = Bounds {
+            origin: Point::default(),
+            size: self.viewport_size,
+        };
+        let bounds = window.scale(self.scale_factor());
+        self.next_frame.scene.insert_film(Arc::new(placed), bounds);
+    }
+
     /// The first frame of a picture in the atlas, uploading it if needed.
     fn image_tile(&self, data: &Arc<RenderImage>) -> Option<crate::AtlasTile> {
         let params = RenderImageParams {

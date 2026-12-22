@@ -61,6 +61,10 @@ pub struct SongDna {
     /// the energy changes.
     #[serde(default)]
     pub phrases: Vec<f64>,
+    /// How far the beats stand out: the change in sound on them against the song's mean. About
+    /// 1 without drums, 3 and more with hard ones. Songs analyzed before this was kept lack it.
+    #[serde(default)]
+    pub drive: Option<f32>,
 }
 
 impl SongDna {
@@ -131,6 +135,16 @@ pub fn load_or_analyze(dir: &Path, filename: &str) -> Option<SongDna> {
         let _ = std::fs::write(&path, raw);
     }
     Some(dna)
+}
+
+/// [`load_or_analyze`], but with [`SongDna::drive`], which older caches lack.
+pub fn load_with_drive(dir: &Path, filename: &str) -> Option<SongDna> {
+    let known = load_or_analyze(dir, filename)?;
+    if known.drive.is_some() || known.beats.is_empty() {
+        return Some(known);
+    }
+    let _ = std::fs::remove_file(dna_path(dir, filename)?);
+    load_or_analyze(dir, filename)
 }
 
 /// Streams the song as mono at `SR`, so a whole song is never held in memory.
@@ -376,6 +390,7 @@ impl Analyzer {
             *e = (*e / loud).min(1.5);
         }
         let phrases = phrase_points(&beats, downbeat_offset, &energy);
+        let drive = drive(flux, &beats);
 
         Some(SongDna {
             version: DNA_VERSION,
@@ -392,6 +407,7 @@ impl Analyzer {
             energy,
             vocal,
             phrases,
+            drive,
         })
     }
 
@@ -441,6 +457,17 @@ fn p90(v: &[f32]) -> f32 {
     }
     s.sort_by(f32::total_cmp);
     s[s.len() * 9 / 10]
+}
+
+/// See [`SongDna::drive`].
+fn drive(flux: &[f32], beats: &[f64]) -> Option<f32> {
+    let on = |t: f64| {
+        let i = ((t - ONSET_DELAY) / HOP_SEC).round() as usize;
+        flux.get(i.saturating_sub(1)..(i + 2).min(flux.len())).map(|near| near.iter().copied().fold(0.0, f32::max))
+    };
+    let mean = flux.iter().sum::<f32>() / flux.len().max(1) as f32;
+    let hits: Vec<f32> = beats.iter().filter_map(|t| on(*t)).collect();
+    (mean > 1e-6 && !hits.is_empty()).then(|| hits.iter().sum::<f32>() / hits.len() as f32 / mean)
 }
 
 /// Phrase starts: every 8 bars from the first downbeat, each moved by up to a bar to the bar
@@ -1263,6 +1290,7 @@ mod tests {
             energy: vec![1.0; segs],
             vocal: vec![0.0; segs],
             phrases: Vec::new(),
+            drive: None,
         };
         s.phrases = phrase_points(&s.beats, s.downbeat_offset, &s.energy);
         s
@@ -1431,8 +1459,8 @@ mod tests {
             let new = an.finish().unwrap();
             let shift = new.beats.iter().zip(&old.beats).map(|(a, b)| (a - b).abs()).sum::<f64>() / new.beats.len().max(1) as f64;
             println!(
-                "{:4} ms  bpm {:.2}/{:.2} conf {:.2}/{:.2} beats off {:.0} ms  lead {:.2}/{:.2} end {:.1}/{:.1} of {:.1} key {:?}/{:?}  {name}",
-                t.elapsed().as_millis(), new.bpm.unwrap_or(0.), old.bpm.unwrap_or(0.), new.beat_conf, old.beat_conf, shift * 1000.,
+                "{:4} ms  drive {:.2}  bpm {:.2}/{:.2} conf {:.2}/{:.2} beats off {:.0} ms  lead {:.2}/{:.2} end {:.1}/{:.1} of {:.1} key {:?}/{:?}  {name}",
+                t.elapsed().as_millis(), new.drive.unwrap_or(0.), new.bpm.unwrap_or(0.), old.bpm.unwrap_or(0.), new.beat_conf, old.beat_conf, shift * 1000.,
                 new.lead_in, old.lead_in, new.music_end, old.music_end, new.dur, new.key, old.key
             );
         }

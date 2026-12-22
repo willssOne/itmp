@@ -8,6 +8,7 @@ use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Pixels,
     Point, Radians, ScaledPixels, Size,
     bounds_tree::BoundsTree,
+    film::FilmAt,
     point,
     stage::{Lens, PlacedStage},
 };
@@ -39,6 +40,8 @@ pub(crate) struct Scene {
     pub(crate) stage: Option<PlacedStage>,
     /// The lens and the order of the last thing it films.
     pub(crate) lens: Option<(Lens, DrawOrder)>,
+    /// See [`crate::film`].
+    pub(crate) film: Option<FilmAt>,
 }
 
 impl Scene {
@@ -55,6 +58,7 @@ impl Scene {
         self.surfaces.clear();
         self.stage = None;
         self.lens = None;
+        self.film = None;
     }
 
     /// Puts the frame's stage above everything painted inside its bounds so far.
@@ -71,6 +75,14 @@ impl Scene {
         self.paint_operations
             .push(PaintOperation::Lens(lens, bounds));
         self.lens = Some((lens, order));
+    }
+
+    /// Puts the frame's film above everything painted so far; `bounds` is the whole window.
+    pub fn insert_film(&mut self, film: std::sync::Arc<crate::film::PlacedFilm>, bounds: Bounds<ScaledPixels>) {
+        let order = self.primitive_bounds.insert(bounds);
+        self.paint_operations
+            .push(PaintOperation::Film(film.clone(), bounds));
+        self.film = Some((film, order));
     }
 
     pub fn len(&self) -> usize {
@@ -148,6 +160,7 @@ impl Scene {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
                 PaintOperation::Stage(stage) => self.insert_stage((**stage).clone()),
                 PaintOperation::Lens(lens, bounds) => self.insert_lens(*lens, *bounds),
+                PaintOperation::Film(film, bounds) => self.insert_film(film.clone(), *bounds),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
             }
@@ -248,6 +261,7 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     Stage(Box<PlacedStage>),
     Lens(Lens, Bounds<ScaledPixels>),
+    Film(std::sync::Arc<crate::film::PlacedFilm>, Bounds<ScaledPixels>),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
 }
