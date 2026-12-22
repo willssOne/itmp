@@ -132,7 +132,9 @@ impl Player {
                     this.open_popover(PopKind::Jobs, pos, cx);
                 }
             }))
-            .child(progress_track(average_frac(&list), t, 3.).w(px(28.)));
+            .gap(px(6.))
+            .child(icon("download").size(px(13.)).flex_none().text_color(text2()))
+            .child(progress_track(average_frac(&list), t, 3.).w(px(18.)));
         Some(chip.into_any_element())
     }
 

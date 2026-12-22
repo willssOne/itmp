@@ -165,6 +165,11 @@ impl Cine {
         *self = Self { arts, speed, ..Self::new() };
     }
 
+    /// Height of the controls on screen, from the bottom of the window.
+    pub fn controls_h(&self) -> f32 {
+        self.dock.shown * (dock::DOCK_H + dock::PANEL_H * self.dock.panel)
+    }
+
     /// Whether the Full Player's backdrop has anything to animate.
     pub fn plate_flows(&self) -> bool {
         self.plate.art.is_some() && self.plate.rate > 0.
@@ -247,6 +252,8 @@ struct Show {
     count: Option<(f32, f32)>,
     /// Darkness behind the words.
     shade: f32,
+    /// How far down words may go before they'd be behind the controls, in pixels.
+    floor: f32,
 }
 
 fn middle(style: Style) -> f32 {
@@ -265,6 +272,9 @@ impl Show {
         let cx0 = x0 + w / 2.;
         let y_of = |share: f32| top + self.room.h * share;
         let leads = &self.script.leads;
+        let floor = y0 + self.floor;
+        // Words make way for the controls.
+        let mid = |style: Style, block: &Block| y_of(middle(style)).min(floor - block.h / 2.);
         for (style, block, fade) in self
             .leaving
             .iter()
@@ -272,12 +282,12 @@ impl Show {
             .chain(self.line.iter().map(|(_, s, b)| (*s, b, 1.)))
         {
             if style != Style::Flow {
-                kinetic::shade((cx0, y_of(middle(style))), block.w * 1.15 + 80., block.h * 1.3 + 60., self.shade * fade, window);
+                kinetic::shade((cx0, mid(style, block)), block.w * 1.15 + 80., block.h * 1.3 + 60., self.shade * fade, window);
             }
         }
         if let Some((i, style, block, age)) = &self.leaving {
             let beat = Beat { leaving: Some(*age), ..self.beat };
-            kinetic::paint_line(block, &leads[*i].words, *i, *style, (cx0, y_of(middle(*style))), beat, window, cx);
+            kinetic::paint_line(block, &leads[*i].words, *i, *style, (cx0, mid(*style, block)), beat, window, cx);
         }
         let left = x0 + (w - (w * 0.8).min(1500. * self.room.scale)) / 2.;
         let column = self.flow.iter().map(|f| f.4).fold(0., f32::max);
@@ -287,15 +297,23 @@ impl Show {
             kinetic::flow_line(block, &leads[*i].words, left, y_of(0.47) + dy, *near, *fade, self.beat, window, cx);
         }
         if let Some((i, style, block)) = &self.line {
-            kinetic::paint_line(block, &leads[*i].words, *i, *style, (cx0, y_of(middle(*style))), self.beat, window, cx);
+            kinetic::paint_line(block, &leads[*i].words, *i, *style, (cx0, mid(*style, block)), self.beat, window, cx);
         }
+        // Backing vocals move up together, and fade where that would put them in the lead's way.
+        let lead_ends = self.line.iter().map(|(_, s, b)| mid(*s, b) + b.h / 2.).fold(if self.flow.is_empty() { y0 } else { y_of(0.71) }, f32::max);
+        let size = self.backing.iter().map(|b| b.0.size).fold(1., f32::max);
+        let lowest = self.backing.iter().map(|b| y_of(b.1)).fold(f32::MIN, f32::max) + size * 0.35;
+        let highest = self.backing.iter().map(|b| y_of(b.1)).fold(f32::MAX, f32::min) - size * 0.8;
+        let lift = (lowest - floor).max(0.);
+        let clear = smooth((highest - lift - lead_ends) / (size * 0.5) + 0.5);
+        let show = 1. - smooth(lift / size) * (1. - clear);
         for (row, y, fade) in &self.backing {
-            kinetic::rise(row, cx0 - row.w / 2., y_of(*y), self.beat.tint, *fade, self.beat, window, cx);
+            kinetic::rise(row, cx0 - row.w / 2., y_of(*y) - lift, self.beat.tint, *fade * show, self.beat, window, cx);
         }
         if let Some((title, large, clock, fade)) = &self.title {
             let beat = Beat { pos: *clock as f64, ..self.beat };
             if *large {
-                let y = y_of(0.5);
+                let y = y_of(0.5).min(floor - title.block.h / 2.);
                 kinetic::shade((cx0, y), title.block.w * 1.1 + 80., title.block.h * 1.3 + 100., 0.3 * fade, window);
                 let beat = Beat { white: beat.white.opacity(*fade), ..beat };
                 kinetic::paint_line(&title.block, &title.lead.words, 7, Style::Float, (cx0, y), beat, window, cx);
@@ -546,6 +564,8 @@ impl Player {
         }
 
         let next = script.next_after(pos);
+        let controls = cine.controls_h();
+        let below = ((vh - controls - 14. - (vh - room.h) / 2.) / room.h - 0.47).max(0.);
         let mut show = Show {
             script: script.clone(),
             beat: Beat {
@@ -566,6 +586,7 @@ impl Player {
             title: None,
             count: None,
             shade: 0.34,
+            floor: vh - controls - 14.,
         };
         if let Some((i, s)) = lead.map(|i| (i, style_of(i))).filter(|l| l.1 != Style::Flow) {
             show.line = Some((i, s, cine.block(window, i, s)));
@@ -609,8 +630,9 @@ impl Player {
                     -1 => 1. - turn,
                     _ => 0.,
                 };
-                let reach = if y > 0. { 0.3 - 0.13 * cine.flow.duck } else { 0.3 };
-                let edge = 1. - smooth((y.abs() / room.h - reach) / (0.16 - 0.06 * cine.flow.duck));
+                let melt = 0.16 - 0.06 * cine.flow.duck;
+                let reach = if y > 0. { (0.3 - 0.13 * cine.flow.duck).min(below - melt).max(0.02) } else { 0.3 };
+                let edge = 1. - smooth((y.abs() / room.h - reach) / melt);
                 let fade = edge * cine.flow.alpha * if d < 0 { (0.75 + 0.25 * near) * (1. - 0.4 * (d + 1).abs() as f32) } else { 1. };
                 show.flow.push((j, b, y, near, fade.max(0.)));
             }
@@ -645,9 +667,9 @@ impl Player {
                 })
             });
             cine.title = Some((file.clone(), made.clone()));
-            // The dock names the song when Cinema opens; the corner title waits until it's gone.
+            // The dock names the song too, so the corner title is only there without it.
             let (large, clock) = (opening, if opening { cine.song_age.min(cine.age) } else { cine.song_age.min(cine.age - 3.2) });
-            let out = if large { smooth(until as f32 / 0.5).min(smooth((TITLE - clock) / 0.7)) } else { smooth((5.5 - clock) / 0.6) };
+            let out = if large { smooth(until as f32 / 0.5).min(smooth((TITLE - clock) / 0.7)) } else { smooth((5.5 - clock) / 0.6) * (1. - cine.dock.shown) };
             if out > 0. && clock > 0. && !(large && lead.is_some()) {
                 show.title = Some((made, large, clock, out));
             }

@@ -746,6 +746,8 @@ struct App {
 
     status: String,
     status_at: Instant,
+    /// Optional button at the right end of the notice (see gui::toast).
+    status_action: Option<gui::toast::ToastAction>,
     busy: bool,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -966,6 +968,7 @@ impl App {
             last_scrobble_note: String::new(),
             status: String::new(),
             status_at: now - Duration::from_secs(10),
+            status_action: None,
             busy: false,
             tx,
             rx,
@@ -2431,6 +2434,7 @@ impl App {
     fn set_notice(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
         self.status_at = Instant::now();
+        self.status_action = None;
     }
 
     fn recent_downloaded_tracks(&self, limit: usize) -> Vec<(String, String, String, u64)> {

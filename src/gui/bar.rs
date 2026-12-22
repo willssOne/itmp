@@ -161,7 +161,8 @@ impl Player {
         let frac = self.progress();
         let cell = if full { self.full_seek_bounds.clone() } else { self.seek_bounds.clone() };
         let cell2 = cell.clone();
-        let fill_c = if full { hsla(0., 0., 1., 0.9) } else { hsla(0., 0., 1., 0.62) };
+        // The top bar's progress takes the accent colour, the full player's stays white.
+        let fill_c = if full { hsla(0., 0., 1., 0.9) } else { accent_h() };
         let dragging = self.seek_drag.is_some() && self.full_player == full;
         div()
             .id(id)
@@ -224,17 +225,36 @@ impl Player {
         if self.eng.muted_volume.is_some() {
             out.push(("Muted".into(), danger()));
         }
-        div().flex().gap(px(5.)).children(out.into_iter().take(4).map(|(label, c)| {
-            div()
-                .px(px(7.))
-                .py(px(1.))
-                .rounded_full()
-                .bg(c.opacity(0.16))
-                .text_size(px(10.5))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(c)
-                .child(SharedString::from(label))
-        }))
+        // At most three capsules; the rest collapse into "+N" so the bar keeps room for the LCD.
+        let extra = out.len().saturating_sub(3);
+        div()
+            .flex()
+            .flex_none()
+            .gap(px(5.))
+            .children(out.into_iter().take(3).map(|(label, c)| {
+                div()
+                    .px(px(7.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(c.opacity(0.16))
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c)
+                    .child(SharedString::from(label))
+            }))
+            .when(extra > 0, |d| {
+                d.child(
+                    div()
+                        .px(px(7.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(hsla(0., 0., 1., 0.08))
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(text2())
+                        .child(SharedString::from(format!("+{extra}"))),
+                )
+            })
     }
 
     pub(super) fn render_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -341,7 +361,7 @@ impl Player {
         let lcd = div()
             .flex()
             .flex_1()
-            .min_w_0()
+            .min_w(px(180.))
             .justify_center()
             .child(
                 div()
@@ -358,9 +378,24 @@ impl Player {
                     .child(
                         div()
                             .id("lcd-art")
+                            .relative()
                             .flex_none()
                             .cursor_pointer()
                             .child(art)
+                            // An animated equalizer on the art while the song plays (drawn by the root, see `Slot::Bars`).
+                            .when(self.is_playing(), |d| d.child(
+                                div()
+                                    .absolute()
+                                    .right(px(3.))
+                                    .bottom(px(3.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(17.))
+                                    .rounded(px(5.))
+                                    .bg(hsla(0., 0., 0., 0.55))
+                                    .child(self.now_playing_icon().text_color(hsla(0., 0., 1., 0.95))),
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| this.open_full_player(true, cx))),
                     )
                     .child(lcd_inner),

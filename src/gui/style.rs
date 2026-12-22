@@ -34,10 +34,11 @@ pub fn text() -> Hsla {
     hsla(0., 0., 0.96, 1.)
 }
 pub fn text2() -> Hsla {
-    hsla(0., 0., 1., 0.55)
+    hsla(0., 0., 1., 0.62)
 }
+/// Hints and captions. About 4.5:1 on the window background (WCAG AA for small text).
 pub fn text3() -> Hsla {
-    hsla(0., 0., 1., 0.32)
+    hsla(0., 0., 1., 0.47)
 }
 pub fn separator() -> Hsla {
     hsla(0., 0., 1., 0.08)
@@ -111,12 +112,26 @@ const FONT_PREF: &str = ".SystemUIFont";
 const FONT_DISPLAY_PREF: &str = ".SystemUIFont";
 #[cfg(target_os = "macos")]
 const FONT_MONO_PREF: &str = "Menlo";
+// Linux draws the bundled static Inter weights (see glyphs::register_inter), so every weight is real.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-const FONT_PREF: &str = "Inter";
+const FONT_PREF: &str = "Pear Inter";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-const FONT_DISPLAY_PREF: &str = "Inter";
+const FONT_DISPLAY_PREF: &str = "Pear Inter Display";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const FONT_MONO_PREF: &str = "DejaVu Sans Mono";
+/// Tried in order when the preferred monospace family isn't installed.
+const FONT_MONO_MORE: [&str; 10] = [
+    "JetBrains Mono",
+    "JetBrainsMono Nerd Font",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Fira Code",
+    "Hack",
+    "Ubuntu Mono",
+    "Adwaita Mono",
+    "Consolas",
+    "Courier New",
+];
 
 /// UI font families actually used, resolved once at startup (see `init_fonts`).
 static FONTS: std::sync::OnceLock<[SharedString; 3]> = std::sync::OnceLock::new();
@@ -130,7 +145,8 @@ pub fn init_fonts(cx: &gpui::App) {
         let id = ts.resolve_font(&gpui::font(name));
         ts.get_font_for_id(id).map(|f| f.family).unwrap_or_else(|| name.into())
     };
-    let _ = FONTS.set([pick(FONT_PREF), pick(FONT_DISPLAY_PREF), pick(FONT_MONO_PREF)]);
+    let mono = std::iter::once(FONT_MONO_PREF).chain(FONT_MONO_MORE).find(|name| pick(name) == *name);
+    let _ = FONTS.set([pick(FONT_PREF), pick(FONT_DISPLAY_PREF), pick(mono.unwrap_or(FONT_MONO_PREF))]);
 }
 
 fn fonts() -> &'static [SharedString; 3] {
@@ -145,14 +161,6 @@ pub fn font() -> SharedString {
 /// Headline family.
 pub fn font_display() -> SharedString {
     fonts()[1].clone()
-}
-
-/// Family of Home's big titles: a true bold everywhere (bundled on Linux, see `glyphs.rs`).
-pub fn font_title() -> SharedString {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    return font_display();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    return SharedString::new_static("Inter Display");
 }
 
 /// Monospace family.
@@ -171,7 +179,7 @@ macro_rules! with_icon_names {
             "link", "external", "refresh", "info", "gauge", "wave", "inbox", "play-next", "eye",
             "zap", "minus", "grid", "mic", "palette", "grip", "home", "clock-plus", "album",
             "mic-artist", "more-h", "eye-off", "radio", "save", "chevron-up", "arrow-up-top", "mini", "share",
-            "copy", "headphones",
+            "copy", "headphones", "broom", "link-off", "alert",
             "theme-pear", "theme-midnight", "theme-cat", "theme-city", "theme-rose", "theme-chip",
             "theme-tree", "theme-sunset", "theme-snow", "theme-gem", "theme-cover", "theme-mono",
             "viz-bars", "viz-mirror", "viz-wave", "viz-pulse", "viz-waterfall", "viz-stars",
@@ -315,7 +323,8 @@ pub fn segment(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, o
     div()
         .id(id)
         .flex()
-        .flex_1()
+        .flex_none()
+        .whitespace_nowrap()
         .items_center()
         .justify_center()
         .h(px(24.))
@@ -329,10 +338,14 @@ pub fn segment(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, o
         .child(label.into())
 }
 
+/// Segmented control. It never grows past its parent: on a narrow page its segments wrap onto
+/// a second row rather than clipping their labels.
 pub fn segmented() -> Div {
     div()
         .flex()
+        .flex_wrap()
         .flex_none()
+        .max_w_full()
         .items_center()
         .gap(px(2.))
         .p(px(2.))
@@ -374,9 +387,11 @@ pub fn group_card() -> Div {
 }
 
 /// A row inside `group_card()`: title (+ optional detail) on the left, control on the right.
+/// Controls added after it wrap onto their own line when the row is too narrow for both.
 pub fn group_row(title: impl Into<SharedString>, detail: Option<String>) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(12.))
         .min_h(px(46.))
@@ -389,7 +404,8 @@ pub fn group_row(title: impl Into<SharedString>, detail: Option<String>) -> Div 
                 .flex()
                 .flex_col()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(200.))
+                .overflow_hidden()
                 .child(div().text_size(px(13.)).child(title.into()))
                 .when_some(detail, |d, s| {
                     d.child(div().text_size(px(11.5)).text_color(text2()).child(SharedString::from(s)))
@@ -414,6 +430,64 @@ pub fn page_title(label: impl Into<SharedString>) -> Div {
         .text_size(px(30.))
         .font_weight(gpui::FontWeight::BOLD)
         .child(label.into())
+}
+
+/// Page body width (the measured page, padding included) below which pages use their compact
+/// layout: stacked heroes, one column, fewer table columns. One rule for every page.
+pub const COMPACT_PAGE_W: f32 = 600.;
+
+/// True when a page measured `page_w` px wide should use its compact layout. Before the first
+/// measurement (0) a page counts as wide.
+pub fn compact(page_w: f32) -> bool {
+    page_w > 1. && page_w < COMPACT_PAGE_W
+}
+
+/// Deeper drop shadow for popovers and sheets, so they lift off the dimmed page.
+pub fn raised_shadow() -> Vec<gpui::BoxShadow> {
+    vec![
+        gpui::BoxShadow { color: hsla(0., 0., 0., 0.50), offset: gpui::point(px(0.), px(14.)), blur_radius: px(36.), spread_radius: px(-6.) },
+        gpui::BoxShadow { color: hsla(0., 0., 0., 0.28), offset: gpui::point(px(0.), px(2.)), blur_radius: px(8.), spread_radius: px(0.) },
+    ]
+}
+
+/// A 1px light line along the top edge of a raised surface (add as the first child).
+pub fn edge_highlight() -> Div {
+    div().absolute().top_0().left(px(12.)).right(px(12.)).h(px(1.)).bg(hsla(0., 0., 1., 0.16))
+}
+
+/// A soft coloured halo behind a playing row or artwork. Painted once, so it costs nothing idle.
+pub fn glow(color: Hsla, strength: f32) -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow {
+        color: color.opacity(0.42 * strength),
+        offset: gpui::point(px(0.), px(2.)),
+        blur_radius: px(20. * strength),
+        spread_radius: px(0.),
+    }]
+}
+
+/// Centred empty state: an icon in a soft disc, a title and a hint on what to do next.
+pub fn empty_state(icon_name: &'static str, title: impl Into<SharedString>, hint: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .py(px(44.))
+        .px(px(24.))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(52.))
+                .rounded_full()
+                .bg(hsla(0., 0., 1., 0.06))
+                .child(icon(icon_name).size(px(22.)).text_color(text2())),
+        )
+        .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text()).child(title.into()))
+        .child(div().text_size(px(12.5)).text_color(text3()).text_align(gpui::TextAlign::Center).child(hint.into()))
 }
 
 /// Rounded artwork placeholder (a soft gradient square with a music note).
@@ -574,4 +648,17 @@ pub fn sole_hover(el: Stateful<Div>, key: impl Into<SharedString>, bg: Hsla, fg:
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact;
+
+    #[test]
+    fn compact_only_below_the_threshold() {
+        assert!(!compact(0.), "an unmeasured page counts as wide");
+        assert!(compact(380.), "a page beside the open side panel at 900px is compact");
+        assert!(!compact(668.), "a page at 900px with the panel closed is not compact");
+        assert!(!compact(600.));
+    }
 }

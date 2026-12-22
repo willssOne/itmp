@@ -15,6 +15,9 @@ use crate::{ButtonAction, View};
 
 /// How long the dock stays after the pointer stops.
 const HOLD: Duration = Duration::from_millis(2600);
+/// What the dock covers from the bottom of the window, and what the panel adds to it.
+pub(super) const DOCK_H: f32 = 118.;
+pub(super) const PANEL_H: f32 = 224.;
 /// Seconds before the end that the next song is announced.
 const NEXT_UP: f64 = 20.;
 
@@ -23,10 +26,10 @@ pub struct Dock {
     seen: Instant,
     at: Point<Pixels>,
     /// 0 hidden, 1 shown.
-    shown: f32,
+    pub(super) shown: f32,
     /// The scene and style picker.
     open: bool,
-    panel: f32,
+    pub(super) panel: f32,
     next: f32,
     /// Wheel travel not yet turned into volume.
     wheel: f32,

@@ -28,6 +28,7 @@ mod stats;
 mod studio;
 mod style;
 mod thumbs;
+pub(crate) mod toast;
 mod transitions;
 
 use std::{
@@ -1215,6 +1216,8 @@ impl Player {
                 self.test_cinema(what, v, window, cx);
             }
             "settings" => self.act(ButtonAction::Settings, cx),
+            // Headless screenshots only: shows a notice (toast) with the given text.
+            "toast" => self.eng.set_notice(arg.to_string()),
             "studio" => self.act(ButtonAction::OpenVisualizer, cx),
             "effects" => self.act(ButtonAction::SettingsTab(crate::SettingsTab::Effects), cx),
             // Devices is the first group on the General tab: open Settings back at the top.
@@ -2321,7 +2324,7 @@ impl Render for Player {
             .child(self.cover_painter(covered || cinema, window, cx))
             .child(self.render_overlays(window, cx))
             .when(self.show_stats, |d| d.child(self.stats_panel(cx)))
-            .child(self.render_toast())
+            .child(self.render_toast(cx))
             .child(ticker.clone());
         if self.live.root || self.anim_used.get() {
             // Next frame redraws the root only; cached panes stay as they are.
@@ -2387,35 +2390,22 @@ impl Player {
         }
     }
 
-    fn render_toast(&self) -> impl IntoElement {
+    fn render_toast(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let age = self.eng.status_at.elapsed().as_secs_f32();
         let visible = age < 4.2 && !self.eng.status.trim().is_empty();
         let alpha = if age < 3.6 { 1. } else { ((4.2 - age) / 0.6).clamp(0., 1.) };
         let rise = ((age / 0.25).min(1.) * std::f32::consts::FRAC_PI_2).sin();
+        // Cinema's controls keep the bottom of the window to themselves.
+        let above = if self.in_cinema() && !self.full_player { self.cine.controls_h() } else { 0. };
         div()
             .absolute()
-            .bottom(px(18. + 10. * rise))
+            .bottom(px(18. + 10. * rise + above))
             .left_0()
             .right_0()
             .flex()
             .justify_center()
             .when(visible, |d| {
-                d.child(
-                    div()
-                        .max_w(px(620.))
-                        .px(px(16.))
-                        .py(px(8.))
-                        .rounded_full()
-                        .bg(gpui::hsla(0., 0., 0.17, 0.96))
-                        .border_1()
-                        .border_color(separator())
-                        .shadow_lg()
-                        .opacity(alpha * rise.max(0.2))
-                        .text_size(px(12.5))
-                        .text_color(text())
-                        .truncate()
-                        .child(SharedString::from(self.eng.status.clone())),
-                )
+                d.child(toast::pill(&self.eng.status, toast::is_error(&self.eng.status), self.eng.status_action.as_ref(), alpha * rise.max(0.2), cx))
             })
     }
 }
@@ -2468,14 +2458,13 @@ pub fn run(env_max_mb: Option<u64>) {
     let fps = std::env::var("PEAR_MAX_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     gpui::anim::set_fps_cap(fps);
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
-        // Cinema "Edit" typefaces and the headline face (bundled, OFL).
-        let faces = [
+        // Cinema's typefaces (bundled, OFL).
+        let _ = cx.text_system().add_fonts(vec![
             std::borrow::Cow::Borrowed(glyphs::POPPINS_XB),
             std::borrow::Cow::Borrowed(glyphs::SERIF_ITALIC),
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            std::borrow::Cow::Borrowed(glyphs::INTER_DISPLAY_BOLD),
-        ];
-        let _ = cx.text_system().add_fonts(faces.into());
+        ]);
+        #[cfg(target_os = "linux")]
+        glyphs::register_inter(cx);
         style::init_fonts(cx);
         input::bind_keys(cx);
         let keys = Some("Player && !TextInput");

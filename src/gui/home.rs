@@ -450,7 +450,7 @@ impl Player {
                     .min_w_0()
                     .child(
                         div()
-                            .font_family(font_title())
+                            .font_family(font_display())
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_size(px(title_px))
                             .line_height(px((title_px * 1.12_f32).round()))
@@ -499,7 +499,7 @@ impl Player {
 
     fn home_title(title: &'static str) -> Div {
         div().flex().items_center().justify_between().h(px(30.)).child(
-            div().font_family(font_title()).text_size(px(20.)).font_weight(gpui::FontWeight::BOLD).child(title),
+            div().font_family(font_display()).text_size(px(20.)).font_weight(gpui::FontWeight::BOLD).child(title),
         )
     }
 
@@ -869,7 +869,7 @@ impl Player {
             .child(
                 div()
                     .mt(px(26.))
-                    .font_family(font_title())
+                    .font_family(font_display())
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_size(px(38.))
                     .line_height(px(44.))

@@ -411,7 +411,8 @@ impl Player {
                 let key = SharedString::from(format!("{id}-a{k}"));
                 row = row.child(
                     self.linked(div().id(key.clone()), key, cx)
-                        .flex_none()
+                        .min_w_0()
+                        .truncate()
                         .cursor_pointer()
                         .hover(|s| s.text_color(text()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -422,7 +423,7 @@ impl Player {
                         .child(SharedString::from(part)),
                 );
             } else {
-                row = row.child(div().flex_none().child(SharedString::from(part.replace(' ', "\u{a0}"))));
+                row = row.child(div().min_w_0().truncate().child(SharedString::from(part.replace(' ', "\u{a0}"))));
             }
         }
         row
@@ -677,6 +678,7 @@ impl Player {
         };
         let streams = self.stream_cell(&e.artist, &e.title);
         let hidden = self.eng.lib.ui.hidden.contains(&e.filename);
+        let narrow = compact(self.page_w.get());
         div()
             .id(SharedString::from(format!("{id}-{ix}")))
             .group(group.clone())
@@ -687,6 +689,7 @@ impl Player {
             .mb(px(2.))
             .px(px(12.))
             .rounded(px(8.))
+            .when(playing, |d| d.bg(accent_h().opacity(0.09)).shadow(glow(accent_h(), 0.5)))
             .cursor_pointer()
             .hover(|s| s.bg(hover()))
             .when(e.stream.is_some(), |d| {
@@ -718,7 +721,7 @@ impl Player {
                     )
                     .child(self.artist_links(format!("{id}-ar{ix}"), &e.artist, 12., text2(), cx)),
             )
-            .when(show_album, |d| {
+            .when(show_album && !narrow, |d| {
                 d.child(div().w(gpui::relative(0.28)).flex_none().pr(px(10.)).child(self.album_link(format!("{id}-al{ix}"), &e.artist, &e.album, 12.5, text2(), cx)))
             })
             .when(e.stream.is_some(), |d| d.child(div().text_size(px(11.)).text_color(text3()).child("Online")))
@@ -740,7 +743,7 @@ impl Player {
     }
 
     /// Apple Music-style colour wash behind a page header, taken from the artwork.
-    fn tint_wash(tint: Hsla, h: f32) -> Div {
+    pub(super) fn tint_wash(tint: Hsla, h: f32) -> Div {
         div()
             .absolute()
             .top_0()
@@ -763,6 +766,7 @@ impl Player {
         let (s1, s2) = (src.clone(), src);
         div()
             .flex()
+            .flex_wrap()
             .gap(px(10.))
             .pt(px(10.))
             .child(pill_button((prefix, 0usize), "play", "Play", true).on_click(cx.listener(move |this, _, _, cx| this.play_list(c1.clone(), false, s1.clone(), cx))))
@@ -849,20 +853,22 @@ impl Player {
         page = page.child(
             div()
                 .flex()
+                .flex_wrap()
+                .gap(px(14.))
                 .items_end()
                 .justify_between()
                 .child(Self::page_header("Albums", format!("{} albums", self.index.albums.len())))
                 .child(seg),
         );
         if ix.is_empty() {
-            page = page.child(div().py(px(30.)).text_color(text3()).child("Songs with album info show up here."));
+            page = page.child(empty_state("disc", "No albums yet", "Albums show up here once your songs have album info."));
         } else {
             // Virtualized grid: only construct & decode album cards in the visible viewport (+1 buffer row).
             const TILE_W: f32 = 168.;
             const GAP: f32 = 22.;
             const CARD_H: f32 = 214.;
             const ROW_H: f32 = CARD_H + GAP;
-            let avail_w = (self.page_w.get().max(800.) - 64.).max(TILE_W);
+            let avail_w = grid_avail_w(self.page_w.get()).max(TILE_W);
             let cols = ((avail_w + GAP) / (TILE_W + GAP)).floor().max(1.) as usize;
             let n_rows = (ix.len() + cols - 1) / cols;
             let off = (self.list.offset - 108.).max(0.);
@@ -909,7 +915,7 @@ impl Player {
             const GAP: f32 = 26.;
             const CARD_H: f32 = 186.;
             const ROW_H: f32 = CARD_H + GAP;
-            let avail_w = (self.page_w.get().max(800.) - 64.).max(TILE_W);
+            let avail_w = grid_avail_w(self.page_w.get()).max(TILE_W);
             let cols = ((avail_w + GAP) / (TILE_W + GAP)).floor().max(1.) as usize;
             let n_rows = (ix.len() + cols - 1) / cols;
             let off = (self.list.offset - 108.).max(0.);
@@ -957,14 +963,17 @@ impl Player {
         }
         let src = PlayContextSource::Album { id: None, title: title.clone(), artist: artist.clone() };
         let (a2, t2) = (artist.clone(), title.clone());
+        let narrow = compact(self.page_w.get());
+        let art_s = if narrow { 168. } else { 230. };
         let hero = div()
             .flex()
-            .items_end()
-            .gap(px(28.))
+            .when(narrow, |d| d.flex_col().items_start())
+            .when(!narrow, |d| d.items_end())
+            .gap(px(if narrow { 18. } else { 28. }))
             .child(
-                div().size(px(230.)).flex_none().rounded(px(10.)).overflow_hidden().shadow_lg().child(match cover {
+                div().size(px(art_s)).flex_none().rounded(px(10.)).overflow_hidden().shadow_lg().child(match cover {
                     Some(p) => img(p).size_full().rounded(px(10.)).object_fit(ObjectFit::Cover).into_any_element(),
-                    None => art_placeholder_icon(230., 10., "album").into_any_element(),
+                    None => art_placeholder_icon(art_s, 10., "album").into_any_element(),
                 }),
             )
             .child(
@@ -975,7 +984,7 @@ impl Player {
                     .min_w_0()
                     .gap(px(6.))
                     .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(text3()).child(if files.len() <= 3 { "SINGLE / EP" } else { "ALBUM" }))
-                    .child(div().font_family(font_display()).text_size(px(34.)).line_height(px(40.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(title.clone())))
+                    .child(div().font_family(font_display()).text_size(px(if narrow { 28. } else { 34. })).line_height(px(40.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(title.clone())))
                     .child(self.artist_links("la-artist", &artist, 18., accent_h(), cx))
                     .child(div().text_size(px(12.5)).text_color(text2()).child(SharedString::from(meta.join("  ·  "))))
                     .when_some(streams, |d, s| d.child(super::pages::streams_badge(s)))
@@ -1652,7 +1661,7 @@ impl Player {
             .text_color(text3())
             .child(div().w(px(36.)).flex_none())
             .child(div().flex_1().min_w_0().child("Title"))
-            .child(div().w(gpui::relative(0.28)).flex_none().child("Album"))
+            .when(!compact(self.page_w.get()), |d| d.child(div().w(gpui::relative(0.28)).flex_none().child("Album")))
             .child(streams_header())
             .child(div().w(px(20.)).flex_none())
             .child(div().w(px(42.)).flex_none().flex().justify_end().child(icon("clock").size(px(12.)).text_color(text3())));
@@ -1694,8 +1703,9 @@ impl Player {
                 list = list.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .child(div().flex_1().min_w_0().child(self.song_row(&format!("dup{gi}"), i, f, ctx.clone(), PlayContextSource::SpotifyCollection("Duplicates".into()), true, true, cx)))
+                        .child(div().flex_1().min_w(px(240.)).min_w_0().child(self.song_row(&format!("dup{gi}"), i, f, ctx.clone(), PlayContextSource::SpotifyCollection("Duplicates".into()), true, true, cx)))
                         .child(div().w(px(150.)).flex_none().truncate().text_size(px(11.)).text_color(text3()).child(format!("{:.1} MB · {}", size as f64 / 1e6, f.rsplit('.').next().unwrap_or("").to_uppercase()))),
                 );
             }
@@ -1704,19 +1714,22 @@ impl Player {
         self.scroll_page("dups", page, cx).into_any_element()
     }
 
-    fn missing_page(&mut self, msg: &'static str, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn missing_page(&mut self, msg: &'static str, cx: &mut Context<Self>) -> AnyElement {
         let page = div()
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(10.))
-            .pt(px(120.))
-            .text_color(text2())
-            .child(icon("note").size(px(36.)).text_color(text3()))
-            .child(msg)
+            .gap(px(12.))
+            .pt(px(96.))
+            .child(empty_state("note", msg, "Go back to keep browsing."))
             .child(soft_button("missing-back", Some("chevron-left"), "Back").on_click(cx.listener(|this, _, _, cx| this.nav_back(cx))));
         self.scroll_page("missing", page, cx).into_any_element()
     }
+}
+
+/// Width a grid can use inside a page measured `page_w` wide (assumes 800 before the first measurement).
+fn grid_avail_w(page_w: f32) -> f32 {
+    (if page_w > 1. { page_w } else { 800. }) - 64.
 }
 
 /// Size of the "Latest Release" card on artist pages.

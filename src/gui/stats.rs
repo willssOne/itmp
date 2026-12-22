@@ -183,11 +183,12 @@ impl Player {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_end()
                     .justify_between()
                     .gap(px(16.))
                     .child(page_title("Listening Stats"))
-                    .child(div().flex().gap(px(10.)).child(range_seg).child(sort_seg)),
+                    .child(div().flex().flex_wrap().gap(px(10.)).child(range_seg).child(sort_seg)),
             )
             .child(tab_seg);
 
@@ -402,12 +403,18 @@ impl Player {
             );
         }
 
+        // Two panels side by side, or stacked on a compact page.
+        let narrow = compact(self.page_w.get());
+        let pair = |a: Div, b: Div| {
+            let (a, b) = if narrow { (a.w_full(), b.w_full()) } else { (a.flex_1(), b.flex_1()) };
+            div().flex().when(narrow, |d| d.flex_col()).gap(px(16.)).child(a.min_w_0()).child(b.min_w_0())
+        };
         div()
             .flex()
             .flex_col()
             .gap(px(16.))
             .child(cards)
-            .child(div().flex().gap(px(16.)).child(daily.flex_1()).child(hourly.flex_1()))
-            .child(div().flex().gap(px(16.)).child(top_ar.flex_1().min_w_0()).child(top_tr.flex_1().min_w_0()))
+            .child(pair(daily, hourly))
+            .child(pair(top_ar, top_tr))
     }
 }

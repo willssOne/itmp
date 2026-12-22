@@ -193,7 +193,7 @@ impl Player {
 
     pub(super) fn album_grid(&self, prefix: &'static str, albums: &[AlbumSummary], cx: &mut Context<Self>) -> Div {
         if albums.is_empty() {
-            return div().py(px(30.)).text_color(text3()).child("Nothing here");
+            return empty_state("disc", "Nothing here yet", "Try another tab, or search for something else.");
         }
         let mut grid = div().flex().flex_wrap().gap(px(22.));
         for (i, a) in albums.iter().enumerate() {
@@ -264,6 +264,7 @@ impl Player {
         let job = Job::from_spec(tr, None);
         let warm = job.clone();
         let picked = self.selected_download(&job).is_some();
+        let narrow = compact(self.page_w.get());
         div()
             .id(("spec", ix))
             .on_mouse_down(gpui::MouseButton::Right, self.remote_click(Job::from_spec(tr, None), cx))
@@ -314,7 +315,7 @@ impl Player {
                     .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).text_color(if playing_now { accent_h() } else { text() }).child(SharedString::from(tr.title.clone())))
                     .child(self.artist_links(format!("spec-artist-{ix}"), performers, 12., text2(), cx)),
             )
-            .when(show_art, |d| d.child(self.album_link(format!("spec-album-{ix}"), &tr.artist, &tr.album, 12.5, text2(), cx).w(gpui::relative(0.28)).flex_none()))
+            .when(show_art && !narrow, |d| d.child(self.album_link(format!("spec-album-{ix}"), &tr.artist, &tr.album, 12.5, text2(), cx).w(gpui::relative(0.28)).flex_none()))
             .child(streams)
             .child(icon_button(("spec-add", ix), "plus", 14., text2())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -371,6 +372,7 @@ impl Player {
         let group = SharedString::from(format!("sr-g{ix}-{compact}"));
         let key = if compact { "sr-top" } else { "sr" };
         let picked = self.selected_download(&row).is_some();
+        let slim = compact || super::style::compact(self.page_w.get());
         div()
             .id((key, ix))
             .group(group.clone())
@@ -461,14 +463,14 @@ impl Player {
                     )
                     .child(self.artist_links(format!("{key}-artist-{ix}"), &artist, 12., text2(), cx)),
             )
-            .when(!compact, |d| d.child(self.album_link(format!("search-album-{ix}"), &artist, &r.album, 12.5, text2(), cx).w(gpui::relative(0.26)).flex_none()))
+            .when(!slim, |d| d.child(self.album_link(format!("search-album-{ix}"), &artist, &r.album, 12.5, text2(), cx).w(gpui::relative(0.26)).flex_none()))
             .child(streams)
             .child(icon_button((if compact { "top-add" } else { "sr-add" }, ix), "plus", 14., text2())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.pick_tracks(vec![add_job.clone()], vec![], cx);
                 })))
-            .when(!compact, |d| d.child(div().w(px(70.)).flex_none().flex().justify_center().child(status)))
+            .when(!slim, |d| d.child(div().w(px(70.)).flex_none().flex().justify_center().child(status)))
             .child(div().w(px(44.)).flex_none().flex().justify_end().text_size(px(12.)).text_color(text2()).child(SharedString::from(r.duration.clone())))
             .into_any_element()
     }
@@ -823,7 +825,7 @@ impl Player {
                 list = list.child(self.search_row(ix, &r, false, cx));
             }
             if n_songs == 0 && !busy && !self.eng.more_pending {
-                list = list.child(div().px(px(12.)).py(px(24.)).text_color(text3()).child("No matching songs loaded"));
+                list = list.child(empty_state("search", "No matching songs", "Try another search, or pick a different filter above."));
             }
             page = page.child(self.selection_bar(cx)).child(list);
             if self.eng.more_pending {
@@ -875,14 +877,17 @@ impl Player {
             meta.push(format!("You: {} plays · {}", plays, crate::stats::fmt_listen_duration(secs)));
         }
 
+        let narrow = compact(self.page_w.get());
+        let art_s = if narrow { 140. } else { 190. };
         let hero = div()
             .flex()
-            .items_end()
-            .gap(px(28.))
+            .when(narrow, |d| d.flex_col().items_start())
+            .when(!narrow, |d| d.items_end())
+            .gap(px(if narrow { 16. } else { 28. }))
             .child(
-                div().size(px(190.)).flex_none().rounded_full().overflow_hidden().shadow_lg().child(match avatar {
+                div().size(px(art_s)).flex_none().rounded_full().overflow_hidden().shadow_lg().child(match avatar {
                     Some(p) => img(p).size_full().rounded_full().object_fit(ObjectFit::Cover).into_any_element(),
-                    None => art_placeholder_icon(190., 95., "user").into_any_element(),
+                    None => art_placeholder_icon(art_s, art_s / 2., "user").into_any_element(),
                 }),
             )
             .child(
@@ -894,11 +899,12 @@ impl Player {
                     .gap(px(6.))
                     .pb(px(8.))
                     .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(text3()).child("ARTIST"))
-                    .child(div().truncate().font_family(font_display()).text_size(px(42.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(prof.name.clone())))
+                    .child(div().truncate().font_family(font_display()).text_size(px(if narrow { 32. } else { 42. })).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(prof.name.clone())))
                     .child(div().text_size(px(13.)).text_color(text2()).child(SharedString::from(meta.join("  ·  "))))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap(px(10.))
                             .pt(px(12.))
                             .when(!prof.top_tracks.is_empty(), |d| {
@@ -946,12 +952,14 @@ impl Player {
         };
 
         let page = div()
+            .relative()
             .flex()
             .flex_col()
             .gap(px(22.))
             .px(px(32.))
             .pt(px(34.))
             .pb(px(40.))
+            .child(Self::tint_wash(accent_h(), 380.))
             .child(hero)
             .child(div().flex().items_center().gap(px(12.)).child(seg).when(loading_more, |d| d.child(self.dots(text2()))))
             .when(tab == ArtistTab::TopTracks, |d| d.child(self.selection_bar(cx)))
@@ -971,7 +979,7 @@ impl Player {
                         return self.render_local_album(&key, cx);
                     }
                 }
-                return self.loading_page("Album unavailable. Go back and try again.".to_string()).into_any_element();
+                return self.missing_page("Album unavailable. Go back and try again.", cx);
             }
             let name = self.eng.album_loading_name.clone().unwrap_or_default();
             return self.loading_page(format!("Loading {name}…")).into_any_element();
@@ -992,14 +1000,17 @@ impl Player {
         let streams = self.album_streams(det.tracks.iter().map(|t| (t.artist.as_str(), t.title.as_str())));
         let can_back = !matches!(self.eng.album_return_view, View::Album);
 
+        let narrow = compact(self.page_w.get());
+        let art_s = if narrow { 150. } else { 220. };
         let hero = div()
             .flex()
-            .items_end()
-            .gap(px(28.))
+            .when(narrow, |d| d.flex_col().items_start())
+            .when(!narrow, |d| d.items_end())
+            .gap(px(if narrow { 18. } else { 28. }))
             .child(
-                div().size(px(220.)).flex_none().rounded(px(10.)).overflow_hidden().shadow_lg().child(match cover {
+                div().size(px(art_s)).flex_none().rounded(px(10.)).overflow_hidden().shadow_lg().child(match cover {
                     Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
-                    None => art_placeholder_icon(220., 10., "disc").into_any_element(),
+                    None => art_placeholder_icon(art_s, 10., "disc").into_any_element(),
                 }),
             )
             .child(
@@ -1011,7 +1022,7 @@ impl Player {
                     .gap(px(6.))
                     .pb(px(6.))
                     .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(text3()).child(det.type_badge()))
-                    .child(div().font_family(font_display()).text_size(px(34.)).line_height(px(40.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(det.title.clone())))
+                    .child(div().font_family(font_display()).text_size(px(if narrow { 28. } else { 34. })).line_height(px(40.)).font_weight(gpui::FontWeight::BOLD).child(SharedString::from(det.title.clone())))
                     .child(self.artist_links("al-artist", if det.credits.artists.is_empty() {
                         &det.artist
                     } else { &det.credits.artists }, 18., accent_h(), cx))
@@ -1020,6 +1031,7 @@ impl Player {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap(px(10.))
                             .pt(px(12.))
                             .when(!det.tracks.is_empty(), |d| {
@@ -1055,7 +1067,7 @@ impl Player {
         for (i, tr) in det.tracks.iter().enumerate() {
             list = list.child(self.spec_row(SpecSource::Album, i, tr, false, cx));
         }
-        let page = div().flex().flex_col().gap(px(26.)).px(px(32.)).pt(px(34.)).pb(px(40.)).child(hero).child(self.selection_bar(cx)).child(list);
+        let page = div().relative().flex().flex_col().gap(px(26.)).px(px(32.)).pt(px(34.)).pb(px(40.)).child(Self::tint_wash(accent_h(), 380.)).child(hero).child(self.selection_bar(cx)).child(list);
         self.scroll_page("album", page, cx).into_any_element()
     }
 }
