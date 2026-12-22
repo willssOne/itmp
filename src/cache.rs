@@ -59,6 +59,16 @@ pub struct Playlist {
     pub smart: Option<crate::smart::SmartRules>,
 }
 
+impl Playlist {
+    /// Its songs: the ones put in it, or the ones a smart playlist's rules pick right now.
+    pub fn songs(&self, lib: &Library) -> Vec<String> {
+        match &self.smart {
+            Some(rules) => crate::smart::evaluate(&lib.entries, rules, now_ts()),
+            None => self.tracks.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LikedArtist {
     pub name: String,
@@ -573,6 +583,15 @@ pub fn prune_lru(dir: &Path, lib: &mut Library, max_bytes: u64) -> (usize, u64) 
         freed += sz;
     }
     (removed, freed)
+}
+
+/// `name`, or a numbered one if a smart playlist has it: those can't be given songs.
+pub fn hand_made_name(lib: &Library, name: &str) -> String {
+    let smart = |n: &str| lib.playlists.iter().any(|p| p.smart.is_some() && p.name.eq_ignore_ascii_case(n));
+    if !smart(name) {
+        return name.to_string();
+    }
+    (2..).map(|k| format!("{name} {k}")).find(|n| !smart(n)).unwrap_or_default()
 }
 
 pub fn add_track_to_playlist(lib: &mut Library, playlist_name: &str, filename: &str) {

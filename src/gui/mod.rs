@@ -9,6 +9,7 @@ mod activity;
 mod bar;
 mod browse;
 mod cover;
+mod playlists;
 mod listens;
 mod lyric_find;
 mod cinema;
@@ -323,6 +324,10 @@ pub struct Player {
     cover_slot: cover::CoverSlot,
     cover_wake: Cell<Option<Instant>>,
     cine: cinema::Cine,
+    /// Playlist UI state (picker filter, pending cover, undo, marked songs), see `playlists.rs`.
+    pl_ui: playlists::PlUi,
+    /// The Add to Playlist picker's filter field; it keeps focus so arrows and Enter work.
+    pick_q: Entity<TextInput>,
     /// Lyric lines with a Genius annotation: (lyrics file, annotations loaded, per line).
     genius_marks: Option<(String, bool, Vec<bool>)>,
     genius_requested: std::collections::HashSet<String>,
@@ -419,6 +424,7 @@ impl Player {
         let prompt = cx.new(|cx| TextInput::new("", cx));
         let palette_q = cx.new(|cx| TextInput::new("Search actions, views, effects, themes…", cx));
         let filter_q = cx.new(|cx| TextInput::new("Filter", cx));
+        let pick_q = cx.new(|cx| TextInput::new("Filter playlists", cx));
         let lyrics_q = cx.new(|cx| TextInput::new("Artist and song name", cx));
         let smart_name = cx.new(|cx| TextInput::new("Playlist name", cx));
         let info_title = cx.new(|cx| TextInput::new("Title", cx));
@@ -490,6 +496,19 @@ impl Player {
                 let sel = this.eng.palette_state.selected().unwrap_or(0);
                 window.focus(&this.focus);
                 this.palette_run(sel, cx);
+            }
+            InputEvent::Cancel => {
+                this.close_modal(cx);
+                window.focus(&this.focus);
+            }
+        }));
+        subs.push(cx.subscribe_in(&pick_q, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Changed(q) => this.picker_text(q.clone(), cx),
+            InputEvent::Up => this.picker_move(-1, cx),
+            InputEvent::Down => this.picker_move(1, cx),
+            InputEvent::Submit(_) => {
+                let sel = this.eng.playlist_pick_state.selected().unwrap_or(0);
+                this.picker_choose(sel, window, cx);
             }
             InputEvent::Cancel => {
                 this.close_modal(cx);
@@ -641,6 +660,8 @@ impl Player {
             cover_slot: Default::default(),
             cover_wake: Cell::new(None),
             cine: cinema::Cine::new(),
+            pl_ui: Default::default(),
+            pick_q,
             genius_marks: None,
             genius_requested: Default::default(),
             queue_drop_at: None,
@@ -936,23 +957,49 @@ impl Player {
         self.popover_pending_file = None;
         self.smart_draft = None;
         self.info_dna = None;
+        self.leave_playlist_sheet();
         cx.notify();
     }
 
     /// Enter in one of the modal prompts: same handling as the terminal UI's Enter key.
     fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) {
-        let mode = std::mem::replace(&mut self.eng.input_mode, InputMode::Normal);
+        // A cover still being made holds the playlist back until it's ready.
+        if matches!(self.eng.input_mode, InputMode::NewPlaylist) && self.new_cover_busy() {
+            self.eng.set_notice("Still making the cover…");
+            cx.notify();
+            return;
+        }
         let raw = text.trim().to_string();
+        // A name that's taken keeps the sheet open, with its cover.
+        if matches!(self.eng.input_mode, InputMode::NewPlaylist) && (self.pl_ui.rename.is_some() || !self.new_pl_spotify) {
+            let renaming = self.pl_ui.rename;
+            if self.eng.lib.playlists.iter().enumerate().any(|(i, p)| Some(i) != renaming && p.name.eq_ignore_ascii_case(&raw)) {
+                self.eng.set_notice(format!("A playlist called '{raw}' already exists"));
+                cx.notify();
+                return;
+            }
+        }
+        let mode = std::mem::replace(&mut self.eng.input_mode, InputMode::Normal);
         self.eng.input_buf.clear();
+        let rename = self.pl_ui.rename.take();
         if !raw.is_empty() {
             match mode {
+                InputMode::Import if playlists::is_m3u_path(&raw) => {
+                    self.import_m3u(&std::path::PathBuf::from(crate::downloader::expand_local_path(&raw)));
+                }
                 InputMode::Import => self.eng.start_smart_import(raw),
                 InputMode::SpotifyClientId => self.eng.start_spotify_login(raw),
                 InputMode::SpotifyAddUrl => self.eng.start_spotify_add_public_url(raw),
                 InputMode::LastFmCreds => self.eng.start_lastfm_login(raw),
                 InputMode::ListenBrainzToken => self.eng.start_listenbrainz_login(raw),
+                InputMode::NewPlaylist if rename.is_some() => {
+                    if let Some(pi) = rename {
+                        self.finish_rename(pi, raw);
+                    }
+                }
                 InputMode::NewPlaylist if self.new_pl_spotify => self.import_spotify_playlist(raw),
                 InputMode::NewPlaylist => {
+                    let cover_err = self.hand_over_new_cover();
                     if self.eng.create_playlist(&raw) {
                         // "New Playlist…" from a song's menu or a selection also adds those songs.
                         let ix = self.eng.lib.playlists.len() - 1;
@@ -960,6 +1007,9 @@ impl Player {
                             self.finish_playlist(ix, &f);
                         } else if !self.pending_jobs.is_empty() || !self.pending_files.is_empty() {
                             self.finish_playlist(ix, "");
+                        }
+                        if let Some(e) = cover_err {
+                            self.eng.set_notice(format!("Created '{raw}' without its cover: {e}"));
                         }
                     }
                 }
@@ -1058,6 +1108,8 @@ impl Player {
     /// Esc: close the top-most thing that is open, else step back a page.
     fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
         if self.ctx_menu.take().is_some() || self.popover.take().is_some() {
+        } else if self.cover_ed.is_some() {
+            self.close_cover_editor(cx);
         } else if self.mix.take().is_some() {
         } else if self.eng.show_help {
             self.eng.show_help = false;
@@ -1073,6 +1125,8 @@ impl Player {
             if !self.close_cine_panel() {
                 self.leave_cinema(cx);
             }
+        } else if !self.pl_ui.marked.is_empty() && self.pl_ui.marks_epoch == self.view_epoch {
+            self.marks_clear();
         } else {
             return false;
         }
@@ -1159,6 +1213,34 @@ impl Player {
                     self.eng.play_filename(&f, true);
                 }
             }
+            // Playlist UI: `addpl:<title>` opens the picker for one song, `addplm:<n>` for the first n rows.
+            "addpl" => {
+                let f = self.eng.lib.entries.values().find(|e| e.title.to_lowercase().contains(&arg.to_lowercase())).map(|e| e.filename.clone());
+                if let Some(f) = f {
+                    self.eng.playlist_pick_state.select(Some(0));
+                    self.eng.input_mode = InputMode::AddToPlaylist(f);
+                }
+            }
+            "addplm" => {
+                self.pending_files = self.eng.track_list.iter().take(arg.parse().unwrap_or(3)).cloned().collect();
+                self.eng.playlist_pick_state.select(Some(0));
+                self.eng.input_mode = InputMode::AddToPlaylist(String::new());
+            }
+            "mark" => {
+                for r in arg.split(',').filter_map(|r| r.parse::<usize>().ok()) {
+                    if let Some(f) = self.eng.track_list.get(r).cloned() {
+                        self.mark_toggle(&f, r);
+                    }
+                }
+            }
+            "markr" => {
+                let (a, b) = arg.split_once(',').unwrap_or((arg, arg));
+                self.eng.track_state.select(a.parse().ok());
+                self.mark_range(b.parse().unwrap_or(0));
+            }
+            "undo" => self.run_undo(cx),
+            "rename" => self.start_rename(arg.parse().unwrap_or(0), cx),
+            "newcover" => self.new_cover_set(arg.into(), cx),
             "plmenu" => self.open_popover(overlays::PopKind::Playlists, gpui::point(px(120.), px(420.)), cx),
             "newpl" if arg == "spotify" => self.new_playlist_from_spotify(cx),
             "newpl" => self.new_playlist(None, cx),
@@ -1317,7 +1399,7 @@ impl Player {
             }
             // Opens the lyric finder (type after it with `typ:`).
             "lyricfind" => {
-                self.eng.ensure_lyric_index();
+                self.eng.refresh_lyric_index();
                 self.eng.input_mode = InputMode::LyricFind;
             }
             // Get Info for the playing song; `rate:4` rates it.
@@ -1604,7 +1686,7 @@ impl Player {
                 el
             }
             panes::PaneKind::Panel => self.render_panel(cx).into_any_element(),
-            panes::PaneKind::Bar => self.render_bar(cx).into_any_element(),
+            panes::PaneKind::Bar => self.render_bar(window, cx).into_any_element(),
         };
         let extra_live = self.anim_used.get() && !self.live.get(kind);
         self.cur_pane.set(0);
@@ -1951,7 +2033,14 @@ impl Player {
             self.ctx_menu = None;
             if is_prompt(&self.eng.input_mode) {
                 let buf = self.eng.input_buf.clone();
-                self.prompt.update(cx, |i, cx| i.set_text(buf, cx));
+                let (new_pl, spotify, rename) = (matches!(self.eng.input_mode, InputMode::NewPlaylist), self.new_pl_spotify, self.pl_ui.rename.is_some());
+                self.prompt.update(cx, |i, cx| {
+                    i.set_placeholder(if new_pl { overlays::new_playlist_hint(spotify) } else { "" });
+                    i.set_text(buf, cx);
+                    if rename {
+                        i.select_whole(cx);
+                    }
+                });
                 window.focus(&self.prompt.focus_handle(cx));
             } else {
                 match self.eng.input_mode {
@@ -1981,6 +2070,11 @@ impl Player {
                         self.last_mode = 0;
                         self.full_player = false;
                         window.focus(&self.search.focus_handle(cx));
+                    }
+                    InputMode::AddToPlaylist(_) => {
+                        self.pl_ui.pick_top = 0;
+                        self.pick_q.update(cx, |i, cx| i.set_text("", cx));
+                        window.focus(&self.pick_q.focus_handle(cx));
                     }
                     InputMode::LibraryFilter => {
                         let f = self.eng.library_filter.clone();
@@ -2510,7 +2604,7 @@ impl Player {
             .flex()
             .justify_center()
             .when(visible, |d| {
-                d.child(toast::pill(&self.eng.status, toast::is_error(&self.eng.status), self.eng.status_action.as_ref(), alpha * rise.max(0.2), cx))
+                d.child(toast::pill(&self.eng.status, toast::tone(&self.eng.status), self.eng.status_action.as_ref(), alpha * rise.max(0.2), cx))
             })
     }
 }

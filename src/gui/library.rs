@@ -8,7 +8,7 @@ use gpui::{
     ObjectFit, ScrollWheelEvent, SharedString, Window,
 };
 
-use super::{bar::bounds_probe_h, fade_up, overlays::PopKind, style::*, CompletionKind, Player};
+use super::{bar::bounds_probe_h, fade_up, overlays::PopKind, playlists::PlaylistDrag, style::*, CompletionKind, Player};
 use crate::{ButtonAction, View};
 
 pub(super) const ROW_H: f32 = 54.;
@@ -35,7 +35,7 @@ impl Player {
     }
 
     fn side_item_with_cover(&self, id: impl Into<gpui::ElementId>, key: &'static str, icon_name: &'static str,
-        label: String, active: bool, cover: Option<std::path::PathBuf>) -> gpui::Stateful<Div> {
+        label: String, active: bool, lead: Option<AnyElement>) -> gpui::Stateful<Div> {
         let ic = if active { accent_h() } else { accent_h().opacity(0.9) };
         let probe = self.pill_target.clone();
         let top = self.side_top.clone();
@@ -63,8 +63,8 @@ impl Player {
                 .left_0()
                 .size_full(),
             )
-            .child(match cover {
-                Some(path) => img(path).size(px(21.)).flex_none().rounded(px(4.)).object_fit(ObjectFit::Cover).into_any_element(),
+            .child(match lead {
+                Some(el) => el,
                 None => icon(icon_name).size(px(15.)).text_color(ic).into_any_element(),
             })
             .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(SharedString::from(label)))
@@ -313,17 +313,18 @@ impl Player {
                     ),
                 ),
         );
-        for (i, pl) in self.eng.lib.playlists.iter().enumerate() {
+        for i in 0..n_pl {
             let active = eng_view(View::Playlist(i));
             let key = PL_KEYS.get(i).copied().unwrap_or("pl-x");
-            let first = pl.tracks.iter().find(|f| self.eng.lib.entries.get(*f).is_some_and(|e| e.cover.is_some()));
-            let cover = self.playlist_poster(i).or_else(|| first.and_then(|f| self.thumbs.get(&self.eng, f)));
+            let Some(pl) = self.eng.lib.playlists.get(i) else { break };
+            let name = pl.name.clone();
             // Older album imports were stored as playlists named after the release.
             let album = pl.tracks.iter().filter_map(|f| self.eng.lib.entries.get(f))
                 .find(|e| !e.album.is_empty() && e.album == pl.name)
                 .map(|e| (super::browse::first_artist(&e.artist), e.album.clone()));
+            let lead = self.playlist_tile(i, 21., 4.);
             section = section.child(
-                self.side_item_with_cover(("nav-pl", i), key, if album.is_some() { "album" } else if pl.smart.is_some() { "sparkles" } else { "playlist" }, pl.name.clone(), active, cover)
+                self.side_item_with_cover(("nav-pl", i), key, if album.is_some() { "album" } else { "playlist" }, name, active, Some(lead))
                     .when(album.is_some(), |d| self.linked(d, format!("sidebar-{i}").into(), cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some((artist, title)) = &album {
@@ -470,12 +471,12 @@ impl Player {
             .flex()
             .gap(px(2.))
             .child(
-                icon_button("nav-back", "chevron-left", 14., if can_back { text() } else { text3().opacity(0.5) })
+                icon_button("nav-back", "chevron-left", 14., if can_back { text() } else { text3() })
                     .bg(hsla(0., 0., 0., 0.25))
                     .on_click(cx.listener(|this, _, _, cx| this.nav_back(cx))),
             )
             .child(
-                icon_button("nav-fwd", "chevron-right", 14., if can_fwd { text() } else { text3().opacity(0.5) })
+                icon_button("nav-fwd", "chevron-right", 14., if can_fwd { text() } else { text3() })
                     .bg(hsla(0., 0., 0., 0.25))
                     .on_click(cx.listener(|this, _, _, cx| this.nav_forward(cx))),
             );
@@ -565,13 +566,7 @@ impl Player {
             .child(div().flex_1().min_w_0().text_size(px(12.5)).child(self.filter_q.clone()));
         // Playlists show their cover beside the title (a custom one, else the first song's art).
         let pl_cover = match self.eng.view {
-            View::Playlist(i) if !compact && self.page == super::browse::Page::Engine => {
-                let auto = self.eng.lib.playlists.get(i).and_then(|p| {
-                    let first = p.tracks.iter().find(|f| self.eng.lib.entries.get(*f).is_some_and(|e| e.cover.is_some()))?.clone();
-                    self.thumbs.get_large(&self.eng, &first)
-                });
-                Some(self.playlist_cover_tile(i, HEADER_H - 46., auto, cx))
-            }
+            View::Playlist(i) if !compact && self.page == super::browse::Page::Engine => Some(self.playlist_cover_tile(i, HEADER_H - 46., cx)),
             _ => None,
         };
         let has_cover = pl_cover.is_some();
@@ -602,8 +597,10 @@ impl Player {
                     .when(is_queue && queued > 0, |d| {
                         d.child(soft_button("clear-q", Some("trash"), "Clear Queue").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ClearQueue, cx))))
                     })
-                    .when(!is_queue, |d| {
-                        d.child(filter_box).child(
+                    .when(!is_queue, |d| d.child(filter_box))
+                    // Playlists keep the order they were put in, or the one their rules set.
+                    .when(!is_queue && !matches!(self.eng.view, View::Playlist(_)), |d| {
+                        d.child(
                             soft_button("sort", Some("sliders"), if compact { "Sort".to_string() } else { sort_label })
                                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
@@ -638,6 +635,12 @@ impl Player {
         let last = ((((off + vh) - HEADER_H - COLS_H) / ROW_H).ceil().max(0.) as usize + 1).min(n);
         let playing = self.eng.player.current_file.clone();
         let selected = if self.row_picked { self.eng.track_state.selected() } else { None };
+        if self.pl_ui.marks_epoch != self.view_epoch {
+            self.marks_clear();
+            self.pl_ui.marks_epoch = self.view_epoch;
+        }
+        // Rows of a playlist (unfiltered, so row == position in the playlist) can be dragged.
+        let drag_pl = self.own_playlist().filter(|_| self.eng.library_filter.is_empty());
 
         let mut rows: Vec<AnyElement> = Vec::with_capacity(last.saturating_sub(first));
         for ix in first..last {
@@ -645,6 +648,7 @@ impl Player {
             let Some(e) = self.eng.lib.entries.get(&fname).cloned() else { continue };
             let thumb = self.thumbs.get(&self.eng, &fname);
             let is_cur = playing.as_deref() == Some(fname.as_str());
+            let marked = self.pl_ui.marked.contains(&fname);
             let y = HEADER_H + COLS_H + ix as f32 * ROW_H - off;
 
             let art: AnyElement = match thumb {
@@ -653,6 +657,16 @@ impl Player {
             };
             let indicator: AnyElement = if is_cur {
                 self.now_playing_icon().into_any_element()
+            } else if marked {
+                div()
+                    .size(px(18.))
+                    .rounded_full()
+                    .bg(accent_h())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("check").size(px(10.)).text_color(hsla(0., 0., 1., 1.)))
+                    .into_any_element()
             } else {
                 div()
                     .text_size(px(12.))
@@ -665,6 +679,7 @@ impl Player {
             let f_queue = fname.clone();
             let f_add = fname.clone();
             let f_menu = fname.clone();
+            let f_mark = fname.clone();
             let group = SharedString::from(format!("row{ix}"));
 
             let row = div()
@@ -681,7 +696,7 @@ impl Player {
                 .rounded(px(8.))
                 .cursor_pointer()
                 .when(ix % 2 == 1, |d| d.bg(hsla(0., 0., 1., 0.022)))
-                .when(selected == Some(ix), |d| d.bg(selected_bg()))
+                .when(selected == Some(ix) || marked, |d| d.bg(selected_bg()))
                 .hover(|s| s.bg(hover()))
                 .when(e.stream.is_some(), |d| {
                     let f = SharedString::from(fname.clone());
@@ -692,13 +707,18 @@ impl Player {
                 })
                 .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                     this.row_picked = true;
-                    if ev.modifiers().shift {
-                        let start = this.eng.track_state.selected().unwrap_or(ix);
-                        if let Some(files) = this.eng.track_list.get(start.min(ix)..=start.max(ix)) {
-                            this.pick_tracks(vec![], files.to_vec(), cx);
-                        }
+                    // Ctrl / Cmd click marks one row, Shift click marks a range (see the bar over the list).
+                    if ev.modifiers().secondary() {
+                        this.mark_toggle(&f_mark, ix);
+                        cx.notify();
                         return;
                     }
+                    if ev.modifiers().shift {
+                        this.mark_range(ix);
+                        cx.notify();
+                        return;
+                    }
+                    this.marks_clear();
                     if ev.click_count() >= 2 {
                         this.play_row(ix, cx);
                     } else {
@@ -706,6 +726,16 @@ impl Player {
                         cx.notify();
                     }
                 }))
+                .when_some(drag_pl, |d, pi| {
+                    let drag = PlaylistDrag { from: ix, title: SharedString::from(e.title.clone()), artist: SharedString::from(e.artist.clone()) };
+                    d.cursor_grab()
+                        .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                        .drag_over::<PlaylistDrag>(|st, _, _, _| st.border_t_2().border_color(accent_h()))
+                        .on_drop(cx.listener(move |this, d: &PlaylistDrag, _, cx| {
+                            this.drop_in_playlist(pi, d.from, ix);
+                            cx.notify();
+                        }))
+                })
                 .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.row_picked = true;
@@ -821,10 +851,42 @@ impl Player {
                 this.list.wheel(ev);
                 this.notify_pane(super::panes::PaneKind::Main, cx);
             }))
+            // Dragging near the top or bottom edge scrolls the list.
+            .when(drag_pl.is_some(), |d| {
+                d.on_drag_move(cx.listener(|this, ev: &gpui::DragMoveEvent<PlaylistDrag>, _, cx| {
+                    let b = ev.bounds;
+                    let y = f32::from(ev.event.position.y - b.origin.y);
+                    let h = f32::from(b.size.height);
+                    let edge = 56.;
+                    let v = if y < edge { -(edge - y) / edge } else if y > h - edge { (y - (h - edge)) / edge } else { 0. };
+                    if v != 0. {
+                        this.list.target = (this.list.target + v * 18.).clamp(0., this.list.max());
+                        cx.notify();
+                    }
+                }))
+            })
             .child(bounds_probe_h(viewport))
             .child(header)
             .when(!empty, |d| d.child(cols))
             .children(rows)
+            // Below the last row: dropping here moves a song to the end of the playlist.
+            .when_some(drag_pl.map(|pi| (pi, n)), |d, (pi, n)| {
+                let top = HEADER_H + COLS_H + n as f32 * ROW_H - off;
+                d.child(
+                    div()
+                        .id("pl-drop-end")
+                        .absolute()
+                        .left(px(20.))
+                        .right(px(20.))
+                        .top(px(top))
+                        .h(px(ROW_H))
+                        .drag_over::<PlaylistDrag>(|st, _, _, _| st.border_t_2().border_color(accent_h()))
+                        .on_drop(cx.listener(move |this, d: &PlaylistDrag, _, cx| {
+                            this.drop_in_playlist(pi, d.from, n);
+                            cx.notify();
+                        })),
+                )
+            })
             .when(empty, |d| {
                 d.child(
                     div()
@@ -839,14 +901,22 @@ impl Player {
                         .text_color(text2())
                         .child(icon("note").size(px(36.)).text_color(text3()))
                         .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child(if !self.eng.library_filter.is_empty() {
-                            "No matches"
+                            format!("No matches for “{}”", self.eng.library_filter)
                         } else if is_queue {
-                            "Your queue is empty"
+                            "Your queue is empty".to_string()
+                        } else if matches!(self.eng.view, View::Playlist(_)) {
+                            "This playlist is empty".to_string()
                         } else {
-                            "No songs here yet"
+                            "No songs here yet".to_string()
                         }))
-                        .child(div().text_size(px(12.5)).text_color(text3()).child(if is_queue {
+                        .child(div().text_size(px(12.5)).text_color(text2()).child(if !self.eng.library_filter.is_empty() {
+                            "Try another word, or clear the filter."
+                        } else if is_queue {
                             "Right-click a song and choose Play Next or Add to Queue."
+                        } else if self.own_playlist().is_some() {
+                            "Right-click a song and choose Add to Playlist."
+                        } else if matches!(self.eng.view, View::Playlist(_)) {
+                            "No song matches its rules yet. Right-click it in the sidebar to edit them."
                         } else {
                             "Search for a song, or import a Spotify / YouTube link, a CSV or a folder."
                         })),

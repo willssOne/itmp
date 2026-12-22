@@ -6,7 +6,7 @@ use crate::{
     smart::{self, Field, Rule, SmartRules, Sort},
     InputMode,
 };
-use gpui::{div, hsla, prelude::*, px, AnyElement, Context, SharedString};
+use gpui::{div, hsla, prelude::*, px, AnyElement, Context, SharedString, Window};
 
 /// The most rules one smart playlist holds.
 const MAX_RULES: usize = 4;
@@ -86,7 +86,7 @@ impl Player {
         }
     }
 
-    pub(super) fn render_smart_sheet(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_smart_sheet(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(draft) = self.smart_draft.as_ref() else { return div().into_any_element() };
         let rules = draft.rules.clone();
         let editing = draft.editing.is_some();
@@ -160,6 +160,10 @@ impl Player {
         let all_on = rules.match_all;
         let limit_label = rules.limit.map_or("none".to_string(), |n| n.to_string());
         let footer = div()
+            .flex_none()
+            .px(px(22.))
+            .pt(px(12.))
+            .pb(px(18.))
             .flex()
             .items_center()
             .justify_between()
@@ -181,11 +185,14 @@ impl Player {
                     ),
             );
 
-        let body = div()
+        let head = div()
+            .flex_none()
             .flex()
             .flex_col()
             .gap(px(14.))
-            .p(px(22.))
+            .px(px(22.))
+            .pt(px(22.))
+            .pb(px(14.))
             .child(
                 div()
                     .flex()
@@ -206,7 +213,16 @@ impl Player {
                     .border_1()
                     .border_color(separator())
                     .child(div().flex_1().min_w_0().text_size(px(14.)).child(self.smart_name.clone())),
-            )
+            );
+        let body = div()
+            .id("smart-scroll")
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .px(px(22.))
+            .pb(px(4.))
             .child(section_label("Start from"))
             .child(presets)
             .child(section_label("Songs that match"))
@@ -237,10 +253,16 @@ impl Player {
                     .child(chip("smart-limit", format!("Limit · {limit_label}"), rules.limit.is_some()).on_click(cx.listener(|this, _, _, cx| {
                         this.edit_smart_rules(cx, |s| s.limit = next_limit(s.limit));
                     }))),
-            )
-            .child(footer);
+            );
 
-        let sheet = Self::sheet(560.).child(body);
-        self.centered(sheet, "smart-sheet").into_any_element()
+        let sheet = Self::sheet(560.).max_h(Self::sheet_room(window)).flex().flex_col().child(head).child(body).child(footer);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(self.scrim("smart-scrim", cx, |p, cx| p.close_modal(cx)))
+            .child(self.centered(super::pop_in(sheet, ("smart-in", self.modal_epoch), 240), "smart-sheet"))
+            .into_any_element()
     }
 }

@@ -136,11 +136,10 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
                     .flex()
                     .items_end()
                     .pb(px(6.))
-                    .truncate()
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(text2())
-                    .child(SharedString::from(label))
+                    .child(div().flex_1().min_w_0().truncate().child(SharedString::from(label)))
                     .into_any_element(),
             ),
             Row::Track { file, target, current } => {
@@ -299,7 +298,12 @@ pub(super) fn render_queue(p: &mut Player, cx: &mut Context<Player>) -> impl Int
                     .justify_center()
                     .gap(px(6.))
                     .child(icon("queue").size(px(30.)).text_color(text3()))
-                    .child(div().text_size(px(13.)).text_color(text2()).child(if history_tab { "Nothing played yet" } else { "Nothing queued" })),
+                    .child(div().text_size(px(13.)).text_color(text2()).child(if history_tab { "Nothing played yet" } else { "Nothing queued" }))
+                    .child(div().text_size(px(11.5)).text_color(text3()).child(if history_tab {
+                        "Songs you play show up here."
+                    } else {
+                        "Right-click a song and choose Add to Queue."
+                    })),
             )
         })
 }
@@ -309,6 +313,7 @@ pub(super) fn queue_header(p: &Player, cx: &mut Context<Player>) -> impl IntoEle
     let tab = p.eng.queue_tab;
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(8.))
         .px(px(14.))

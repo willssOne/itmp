@@ -12,14 +12,38 @@ pub struct ToastAction {
     pub label: String,
 }
 
-/// Words that mark a notice as a failure (drawn with the error tint).
-const ERROR_WORDS: [&str; 9] = ["failed", "error", "couldn't", "could not", "can't", "cannot", "unable", "not found", "invalid"];
+/// How a toast is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// It worked.
+    Good,
+    /// Nothing was done, and nothing went wrong.
+    Note,
+    Bad,
+}
 
-/// True when a notice reports a failure. Engine messages are plain sentences, so a word check
-/// is enough and keeps every call site unchanged.
-pub fn is_error(msg: &str) -> bool {
+/// Notices that start like this name a song or playlist, whose title could hold any word.
+const GOOD_STARTS: [&str; 16] = [
+    "playing", "play next:", "added", "buffering", "loved", "unloved", "deleted", "removed", "created", "renamed", "restored", "put back",
+    "exported", "imported", "importing", "smart playlist",
+];
+const BAD_WORDS: [&str; 9] = ["failed", "error", "couldn't", "could not", "can't", "cannot", "unable", "not found", "invalid"];
+const NOTE_WORDS: [&str; 7] = ["already", "no longer", "none of", " needs ", "nothing ", " first ", " first,"];
+
+/// Engine messages are plain sentences, so a word check is enough and keeps every call site
+/// unchanged.
+pub fn tone(msg: &str) -> Tone {
     let m = msg.to_lowercase();
-    ERROR_WORDS.iter().any(|w| m.contains(w))
+    let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    if GOOD_STARTS.iter().any(|w| m.starts_with(w)) {
+        Tone::Good
+    } else if has(&BAD_WORDS) {
+        Tone::Bad
+    } else if has(&NOTE_WORDS) {
+        Tone::Note
+    } else {
+        Tone::Good
+    }
 }
 
 impl Player {
@@ -31,12 +55,12 @@ impl Player {
     }
 }
 
-/// The toast pill. `alpha` fades it in and out; `error` picks the failure tint.
-pub fn pill(msg: &str, error: bool, action: Option<&ToastAction>, alpha: f32, cx: &mut Context<Player>) -> Div {
-    let (bg, border, icon_c) = if error {
-        (hsla(4. / 360., 0.55, 0.20, 0.97), danger().opacity(0.6), danger())
-    } else {
-        (hsla(0., 0., 0.17, 0.96), separator(), accent_h())
+/// The toast pill. `alpha` fades it in and out.
+pub fn pill(msg: &str, tone: Tone, action: Option<&ToastAction>, alpha: f32, cx: &mut Context<Player>) -> Div {
+    let (bg, border, glyph, icon_c) = match tone {
+        Tone::Bad => (hsla(4. / 360., 0.55, 0.20, 0.97), danger().opacity(0.6), "alert", danger()),
+        Tone::Note => (hsla(0., 0., 0.17, 0.96), separator(), "info", text2()),
+        Tone::Good => (hsla(0., 0., 0.17, 0.96), separator(), "check", accent_h()),
     };
     let button = action.map(|a| {
         let id = a.id;
@@ -61,7 +85,7 @@ pub fn pill(msg: &str, error: bool, action: Option<&ToastAction>, alpha: f32, cx
         .shadow(raised_shadow())
         .opacity(alpha)
         .child(edge_highlight())
-        .child(icon(if error { "alert" } else { "check" }).size(px(15.)).flex_none().text_color(icon_c))
+        .child(icon(glyph).size(px(15.)).flex_none().text_color(icon_c))
         .child(
             div()
                 .flex_1()
@@ -77,13 +101,16 @@ pub fn pill(msg: &str, error: bool, action: Option<&ToastAction>, alpha: f32, cx
 
 #[cfg(test)]
 mod tests {
-    use super::is_error;
+    use super::{tone, Tone};
 
     #[test]
-    fn failures_get_the_error_tint() {
-        assert!(is_error("Download failed: timeout"));
-        assert!(is_error("Couldn't reach the server"));
-        assert!(!is_error("Added 3 songs to the queue"));
-        assert!(!is_error("Saved"));
+    fn notices_get_the_tone_they_mean() {
+        assert_eq!(tone("Download failed: timeout"), Tone::Bad);
+        assert_eq!(tone("Couldn't reach the server"), Tone::Bad);
+        assert_eq!(tone("A playlist called 'Mix' already exists"), Tone::Note);
+        assert_eq!(tone("Play a song first to see its info"), Tone::Note);
+        assert_eq!(tone("Added 3 songs to the queue"), Tone::Good);
+        assert_eq!(tone("Saved"), Tone::Good);
+        assert_eq!(tone("Playing: Can't Feel My Face - The Weeknd"), Tone::Good, "a title says nothing about how it went");
     }
 }

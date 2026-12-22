@@ -333,7 +333,7 @@ enum WorkerMsg {
     /// Song Radio finished: the request id and the songs to queue.
     RadioReady(u64, Vec<String>),
     /// The lyric index is ready for this many library songs.
-    LyricIndexReady(usize, std::sync::Arc<lyric_index::Index>),
+    LyricIndexReady(std::sync::Arc<lyric_index::Index>),
 }
 
 /// One song waiting to be downloaded.
@@ -686,6 +686,8 @@ struct App {
     suggest_for: String,
     suggestions: search::Suggestions,
     playlist_pick_state: ListState,
+    /// A cover made in the New Playlist sheet, for the playlist that sheet creates (see `gui/playlists.rs`).
+    new_playlist_cover: Option<plcover::PlaylistCover>,
 
     // Spotify linking & playlist browser (lives in Settings!)
     settings_tab: SettingsTab,
@@ -767,8 +769,6 @@ struct App {
     radio_req: u64,
     /// Lyric index for "find a song by a line"; built on a thread the first time it is needed.
     lyric_index: Option<std::sync::Arc<lyric_index::Index>>,
-    /// Library size the index was built for; a different size means it is stale.
-    lyric_index_for: usize,
     lyric_index_busy: bool,
 
     status: String,
@@ -941,6 +941,7 @@ impl App {
             suggest_for: String::new(),
             suggestions: Default::default(),
             playlist_pick_state: ListState::default(),
+            new_playlist_cover: None,
             settings_tab: SettingsTab::General,
             effects_state,
             spotify,
@@ -971,7 +972,6 @@ impl App {
             lyric_search_req: 0,
             radio_req: 0,
             lyric_index: None,
-            lyric_index_for: 0,
             lyric_index_busy: false,
             hits: HitAreas::default(),
             mouse_pos: (0, 0),
@@ -1398,7 +1398,7 @@ impl App {
         rows.push(("PLAYLISTS".to_string(), SidebarEntry::Header));
         for (idx, pl) in self.lib.playlists.iter().enumerate() {
             rows.push((
-                format!("  {} ({})", pl.name, pl.tracks.len()),
+                format!("  {} ({})", pl.name, pl.songs(&self.lib).len()),
                 SidebarEntry::Playlist(idx),
             ));
         }
@@ -1512,15 +1512,7 @@ impl App {
                 combined.extend(self.upcoming.iter().cloned());
                 combined
             }
-            View::Playlist(idx) => self
-                .lib
-                .playlists
-                .get(*idx)
-                .map(|p| match &p.smart {
-                    Some(rules) => smart::evaluate(&self.lib.entries, rules, cache::now_ts()),
-                    None => p.tracks.clone(),
-                })
-                .unwrap_or_default(),
+            View::Playlist(idx) => self.lib.playlists.get(*idx).map(|p| p.songs(&self.lib)).unwrap_or_default(),
             View::Search
             | View::Stats
             | View::Artist
@@ -1978,6 +1970,8 @@ impl App {
     }
 
     fn play_filename(&mut self, fname: &str, record_history: bool) {
+        // Another song was picked: a Song Radio still being put together is no longer wanted.
+        self.radio_req += 1;
         match &self.view {
             View::AllTracks if !self.track_list.is_empty() => {
                 self.play_context = self.track_list.clone();
@@ -2124,6 +2118,7 @@ impl App {
             self.play_context = ctx;
             self.play_context_source = src;
         }
+        self.radio_req += 1;
         self.play_when_ready = None;
         self.play_filename_internal(fname, true, true);
     }
@@ -2567,8 +2562,10 @@ impl App {
 
     // Playlist edits store references only. Audio is resolved on playback.
     fn save_playlist_tracks(&mut self, name: &str, jobs: Vec<Job>, files: Vec<String>) {
+        let name = &cache::hand_made_name(&self.lib, name);
         let mut art: Vec<_> = jobs.iter().map(|job| songart::Want::new(stream::entry_for(job).filename, job)).collect();
         self.edit(|lib| insert_playlist_tracks(lib, name, jobs, files));
+        self.attach_new_playlist_cover(name);
         // Songs that were saved before have theirs.
         art.retain(|w| self.lib.entries.get(&w.file).is_some_and(|e| e.cover.is_none()));
         songart::fetch(&self.dir, art, self.tx.clone());
@@ -2643,7 +2640,12 @@ impl App {
         if name.is_empty() {
             return false;
         }
+        if self.lib.playlists.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
+            self.set_notice(format!("A playlist called '{name}' already exists"));
+            return false;
+        }
         self.edit(|lib| lib.playlists.push(Playlist { name: name.clone(), tracks: Vec::new(), cover: None, smart: None }));
+        self.attach_new_playlist_cover(&name);
         self.set_notice(format!("Created playlist '{name}'"));
         true
     }
@@ -3639,8 +3641,6 @@ impl App {
         }
 
         all.push(("PLAY".into(), "Song Radio: songs like the current song".into(), ButtonAction::SongRadio));
-        all.push(("PLAY".into(), "Get Info: current song".into(), ButtonAction::SongInfo));
-        all.push(("LIB".into(), "Find Song by Lyric…".into(), ButtonAction::FindLyric));
         let query = self.input_buf.trim();
         if query.is_empty() {
             return all;
@@ -3831,10 +3831,10 @@ impl App {
         }
     }
 
-    /// Builds the lyric index on a background thread if the library changed since the last one.
-    fn ensure_lyric_index(&mut self) {
-        let size = self.lib.entries.len();
-        if self.lyric_index_busy || (self.lyric_index.is_some() && self.lyric_index_for == size) {
+    /// Reads the saved lyrics again on a background thread. The last index answers until it's
+    /// done; lyrics are saved and replaced as songs play, so it's never reused for long.
+    fn refresh_lyric_index(&mut self) {
+        if self.lyric_index_busy {
             return;
         }
         self.lyric_index_busy = true;
@@ -3843,7 +3843,7 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let index = lyric_index::build(&dir, &files);
-            let _ = tx.send(WorkerMsg::LyricIndexReady(size, std::sync::Arc::new(index)));
+            let _ = tx.send(WorkerMsg::LyricIndexReady(std::sync::Arc::new(index)));
         });
     }
 
@@ -4154,22 +4154,22 @@ impl App {
                 WorkerMsg::Progress(p) => self.set_notice(p),
                 WorkerMsg::Remote(cmd) => self.remote_control(cmd),
                 WorkerMsg::Mpris(cmd) => self.mpris_control(cmd),
-                WorkerMsg::LyricIndexReady(size, index) => {
+                WorkerMsg::LyricIndexReady(index) => {
                     self.lyric_index = Some(index);
-                    self.lyric_index_for = size;
                     self.lyric_index_busy = false;
                 }
                 WorkerMsg::RadioReady(req, list) => {
                     if req != self.radio_req {
                         continue;
                     }
-                    let list: Vec<String> = list.into_iter().filter(|f| self.lib.entries.contains_key(f)).collect();
+                    // Songs queued by hand stay, and play first.
+                    let list: Vec<String> = list.into_iter().filter(|f| self.lib.entries.contains_key(f) && !self.queue.contains(f)).collect();
                     if list.is_empty() {
                         self.set_notice("Song Radio: no similar songs in the library");
                         continue;
                     }
                     let n = list.len();
-                    self.queue = list.into();
+                    self.queue.extend(list);
                     if matches!(self.view, View::Queue) {
                         self.rebuild_track_list();
                     }
@@ -4283,6 +4283,7 @@ impl App {
                         self.save_playlist_tracks(&label, jobs, Vec::new());
                         continue;
                     }
+                    self.drop_new_playlist_cover();
                     self.request_tracks(&label, jobs);
                     self.set_notice(format!("Importing {n} songs from '{label}'"));
                 }
@@ -4290,7 +4291,7 @@ impl App {
                     if n > 0 {
                         self.reload_library();
                         self.art.forget();
-                        self.set_notice(format!("Improved {n} song names and covers"));
+                        self.set_notice(if n == 1 { "Improved a song's name and cover".to_string() } else { format!("Improved {n} song names and covers") });
                     }
                 }
                 WorkerMsg::Synced(file, res) => {
@@ -4350,10 +4351,12 @@ impl App {
                 WorkerMsg::ImportDone(Ok(info)) => {
                     self.busy = false;
                     self.reload_library();
+                    self.drop_new_playlist_cover();
                     self.set_notice(info);
                 }
                 WorkerMsg::ImportDone(Err(e)) => {
                     self.busy = false;
+                    self.drop_new_playlist_cover();
                     let input = self.last_import_input.clone();
                     if input.contains("open.spotify.com/") || input.starts_with("spotify:") {
                         self.import_failure = Some((input, e.clone()));
@@ -4951,6 +4954,7 @@ impl App {
             return;
         }
         if parse_spotify_artist_id(&input).is_some() {
+            self.drop_new_playlist_cover();
             self.open_artist_profile(&input, None);
             return;
         }
@@ -5545,7 +5549,7 @@ impl App {
             }
             ButtonAction::Like => self.toggle_like(),
             ButtonAction::FindLyric => {
-                self.ensure_lyric_index();
+                self.refresh_lyric_index();
                 self.input_mode = InputMode::LyricFind;
             }
             ButtonAction::SongInfo => match self.player.current_file.clone() {
@@ -7621,13 +7625,17 @@ fn run_tui(env_max_mb: Option<u64>) -> io::Result<()> {
                                         app.unlink_spotify_collection(i);
                                     }
                                 } else if let View::Playlist(idx) = app.view {
-                                    if let Some(sel) = app.track_state.selected() {
+                                    // By name: a filter hides rows, so a row isn't a position.
+                                    if let Some(fname) = app.selected_track() {
                                         let removed = app.edit(|lib| match lib.playlists.get_mut(idx) {
-                                            Some(pl) if sel < pl.tracks.len() => {
-                                                pl.tracks.remove(sel);
-                                                true
-                                            }
-                                            _ => false,
+                                            Some(pl) => match pl.tracks.iter().position(|t| *t == fname) {
+                                                Some(at) => {
+                                                    pl.tracks.remove(at);
+                                                    true
+                                                }
+                                                None => false,
+                                            },
+                                            None => false,
                                         });
                                         if removed {
                                             app.rebuild_track_list();

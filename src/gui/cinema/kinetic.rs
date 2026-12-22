@@ -177,7 +177,7 @@ fn balance(widths: &[f32], gap: &dyn Fn(usize) -> f32, rows: usize) -> (f32, Vec
     let total: f32 = (0..n).map(|i| widths[i] + gap(i)).sum();
     let fill = |limit: f32| {
         let mut starts = vec![0];
-        let mut used = widths[0];
+        let mut used = widths.first().copied().unwrap_or(0.);
         for i in 1..n {
             let next = used + gap(i) + widths[i];
             // A glued word would rather stay with the one before it, but it may wrap.
@@ -661,6 +661,13 @@ pub fn shade(at: (f32, f32), w: f32, h: f32, strength: f32, window: &mut Window)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blank_title_has_no_words_to_fit() {
+        let (size, starts) = fit(&[], &|_| 0.25, 1.1, 800., 400., 176.);
+        assert!(size.is_finite());
+        assert_eq!(starts, [0]);
+    }
 
     #[test]
     fn rows_are_balanced_instead_of_leaving_a_word_alone() {

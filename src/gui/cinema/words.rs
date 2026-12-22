@@ -280,6 +280,13 @@ impl Script {
     }
 
     /// The next line to come and how long until it starts.
+    /// True when backing vocals are heard while lead line `i` is up.
+    pub fn has_company(&self, i: usize) -> bool {
+        let Some(lead) = self.leads.get(i) else { return false };
+        let until = self.leads.get(i + 1).map_or(f64::MAX, |next| next.start);
+        self.backing.iter().any(|p| p.start < until && p.finish > lead.start)
+    }
+
     pub fn next_after(&self, pos: f64) -> Option<(usize, f64)> {
         let i = self.leads.partition_point(|l| l.start <= pos + 0.06);
         self.leads.get(i).map(|l| (i, l.start - pos))
@@ -362,6 +369,12 @@ mod tests {
         assert_eq!((later[0].lane, later[0].lanes), (now[1].lane, 2));
         assert_eq!(s.backing_at(5.).count(), 0);
         assert_eq!(s.lead_at(5.), None);
+    }
+
+    #[test]
+    fn a_lead_knows_when_backing_vocals_join_it() {
+        let s = Script::new(&[plain("on my own", 1.), plain("with friends", 10.), plain("(friends)", 12.), plain("alone again", 30.)], 40.);
+        assert_eq!([0, 1, 2, 3].map(|i| s.has_company(i)), [false, true, false, false]);
     }
 
     #[test]

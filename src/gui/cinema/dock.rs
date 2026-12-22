@@ -11,7 +11,7 @@ use gpui::{
 use super::director::{Choice, LOOKS, SCENES, STYLES};
 use super::{director, smooth, toward};
 use crate::gui::{style::*, Player};
-use crate::{ButtonAction, View};
+use crate::{ButtonAction, InputMode, View};
 
 /// How long the dock stays after the pointer stops.
 const HOLD: Duration = Duration::from_millis(2600);
@@ -215,7 +215,9 @@ impl Player {
     /// Cinema's own keys; the app's shortcuts have gone first.
     pub(in crate::gui) fn on_cine_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
-        if !matches!(self.eng.view, View::Cinema) || self.full_player || k.modifiers.modified() {
+        // Typing in a sheet or the palette over Cinema isn't for it.
+        let typing = !self.focus.is_focused(window) || !matches!(self.eng.input_mode, InputMode::Normal | InputMode::SearchResults | InputMode::Search);
+        if !matches!(self.eng.view, View::Cinema) || self.full_player || typing || k.modifiers.modified() {
             return;
         }
         match k.key.as_str() {

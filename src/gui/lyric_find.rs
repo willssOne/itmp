@@ -3,7 +3,7 @@
 
 use super::{style::*, Player};
 use crate::lyric_index::Hit;
-use gpui::{div, prelude::*, px, AnyElement, Context, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, Context, SharedString, Window};
 
 /// Results shown at once.
 const SHOWN: usize = 8;
@@ -41,7 +41,7 @@ impl Player {
         self.lyric_hits_key = key;
     }
 
-    pub(super) fn render_lyric_find(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_lyric_find(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         self.refresh_lyric_hits(cx);
         let songs = self.eng.lyric_index.as_ref().map_or(0, |i| i.songs());
         let busy = self.eng.lyric_index_busy && self.eng.lyric_index.is_none();
@@ -84,7 +84,7 @@ impl Player {
             .border_color(separator())
             .child(div().flex_1().min_w_0().text_size(px(14.)).child(self.lyric_find_q.clone()));
 
-        let sheet = Self::sheet(560.).max_h(gpui::relative(0.8)).flex().flex_col().child(
+        let sheet = Self::sheet(560.).max_h(Self::sheet_room(window)).flex().flex_col().child(
             div()
                 .flex_none()
                 .flex()
@@ -105,7 +105,6 @@ impl Player {
         ).child(
             div()
                 .id("lyric-find-hits")
-                .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .px(px(14.))
@@ -121,7 +120,14 @@ impl Player {
                 .text_color(text3())
                 .child("Enter plays the song from that line · ↑ ↓ choose · Esc closes"),
         );
-        self.centered(sheet, "lyric-find-sheet").into_any_element()
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(self.scrim("lyric-find-scrim", cx, |p, cx| p.close_modal(cx)))
+            .child(self.centered(super::pop_in(sheet, ("lyric-find-in", self.modal_epoch), 240), "lyric-find-sheet"))
+            .into_any_element()
     }
 }
 

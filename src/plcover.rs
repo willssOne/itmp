@@ -273,6 +273,35 @@ pub fn remove_files(cover: &PlaylistCover, dir: &Path) {
     }
 }
 
+/// Copies the rendered files of `cover` under new names, so a duplicate playlist owns its own.
+pub fn copy_files(cover: &PlaylistCover, dir: &Path, stem: &str) -> PlaylistCover {
+    let mut out = cover.clone();
+    for f in [&mut out.poster, &mut out.anim] {
+        if f.is_empty() {
+            continue;
+        }
+        let ext = Path::new(f.as_str()).extension().and_then(|x| x.to_str()).unwrap_or("jpg").to_string();
+        let name = format!("{stem}.{ext}");
+        // A failed copy leaves the file shared with the original, which is still correct.
+        if std::fs::copy(dir.join(&*f), dir.join(&name)).is_ok() {
+            *f = name;
+        }
+    }
+    out
+}
+
+/// Gives a cover made for a new playlist to the playlist called `name`. Returns the cover back
+/// when it can't be used (no such playlist, or it already has a cover), so its files can go.
+pub fn attach_new(lib: &mut crate::cache::Library, name: &str, cover: PlaylistCover) -> Option<PlaylistCover> {
+    match lib.playlists.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        Some(pl) if pl.cover.is_none() => {
+            pl.cover = Some(cover);
+            None
+        }
+        _ => Some(cover),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

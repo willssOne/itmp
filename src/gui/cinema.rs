@@ -256,6 +256,9 @@ struct Show {
     floor: f32,
 }
 
+/// Where the backing vocals' band starts, as a share of the picture's height.
+const BACKING_TOP: f32 = 0.76;
+
 fn middle(style: Style) -> f32 {
     match style {
         Style::Type => 0.7,
@@ -273,21 +276,24 @@ impl Show {
         let y_of = |share: f32| top + self.room.h * share;
         let leads = &self.script.leads;
         let floor = y0 + self.floor;
-        // Words make way for the controls.
-        let mid = |style: Style, block: &Block| y_of(middle(style)).min(floor - block.h / 2.);
-        for (style, block, fade) in self
+        // Words make way for the controls, and for backing vocals sung while they're up.
+        let mid = |i: usize, style: Style, block: &Block| {
+            let ends = if self.script.has_company(i) { floor.min(y_of(BACKING_TOP)) } else { floor };
+            y_of(middle(style)).min(ends - block.h / 2.)
+        };
+        for (i, style, block, fade) in self
             .leaving
             .iter()
-            .map(|(_, s, b, age)| (*s, b, 1. - (age / kinetic::LEAVE).min(1.)))
-            .chain(self.line.iter().map(|(_, s, b)| (*s, b, 1.)))
+            .map(|(i, s, b, age)| (*i, *s, b, 1. - (age / kinetic::LEAVE).min(1.)))
+            .chain(self.line.iter().map(|(i, s, b)| (*i, *s, b, 1.)))
         {
             if style != Style::Flow {
-                kinetic::shade((cx0, mid(style, block)), block.w * 1.15 + 80., block.h * 1.3 + 60., self.shade * fade, window);
+                kinetic::shade((cx0, mid(i, style, block)), block.w * 1.15 + 80., block.h * 1.3 + 60., self.shade * fade, window);
             }
         }
         if let Some((i, style, block, age)) = &self.leaving {
             let beat = Beat { leaving: Some(*age), ..self.beat };
-            kinetic::paint_line(block, &leads[*i].words, *i, *style, (cx0, mid(*style, block)), beat, window, cx);
+            kinetic::paint_line(block, &leads[*i].words, *i, *style, (cx0, mid(*i, *style, block)), beat, window, cx);
         }
         let left = x0 + (w - (w * 0.8).min(1500. * self.room.scale)) / 2.;
         let column = self.flow.iter().map(|f| f.4).fold(0., f32::max);
@@ -297,10 +303,10 @@ impl Show {
             kinetic::flow_line(block, &leads[*i].words, left, y_of(0.47) + dy, *near, *fade, self.beat, window, cx);
         }
         if let Some((i, style, block)) = &self.line {
-            kinetic::paint_line(block, &leads[*i].words, *i, *style, (cx0, mid(*style, block)), self.beat, window, cx);
+            kinetic::paint_line(block, &leads[*i].words, *i, *style, (cx0, mid(*i, *style, block)), self.beat, window, cx);
         }
         // Backing vocals move up together, and fade where that would put them in the lead's way.
-        let lead_ends = self.line.iter().map(|(_, s, b)| mid(*s, b) + b.h / 2.).fold(if self.flow.is_empty() { y0 } else { y_of(0.71) }, f32::max);
+        let lead_ends = self.line.iter().map(|(i, s, b)| mid(*i, *s, b) + b.h / 2.).fold(if self.flow.is_empty() { y0 } else { y_of(0.71) }, f32::max);
         let size = self.backing.iter().map(|b| b.0.size).fold(1., f32::max);
         let lowest = self.backing.iter().map(|b| y_of(b.1)).fold(f32::MIN, f32::max) + size * 0.35;
         let highest = self.backing.iter().map(|b| y_of(b.1)).fold(f32::MAX, f32::min) - size * 0.8;
@@ -644,7 +650,7 @@ impl Player {
             let size = (52. * room.scale).min(room.h * band * 0.62).max(14.);
             let row = cine.backing_row(window, i, size, room.w * 0.8);
             let fade = smooth(((p.finish - pos) / 0.28) as f32);
-            show.backing.push((row, 0.76 + band * (p.lane as f32 + 0.6), fade));
+            show.backing.push((row, BACKING_TOP + band * (p.lane as f32 + 0.6), fade));
         }
 
         // --- the title --- //

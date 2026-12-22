@@ -775,7 +775,7 @@ impl Player {
                 for f in &c3 {
                     this.eng.enqueue(f, false);
                 }
-                this.eng.set_notice(format!("Added {} songs to the queue", c3.len()));
+                this.eng.set_notice(format!("Added {} to the queue", super::home::count_songs(c3.len())));
                 cx.notify();
             })))
     }
@@ -1439,7 +1439,7 @@ impl Player {
                 for f in &queue_files {
                     this.eng.enqueue(f, false);
                 }
-                this.eng.set_notice(format!("Added {} songs to the queue", queue_files.len()));
+                this.eng.set_notice(format!("Added {} to the queue", super::home::count_songs(queue_files.len())));
                 cx.notify();
             })))
             .child(soft_button("lar-online", Some("external"), "Full Discography").h(px(32.)).on_click(cx.listener(move |this, _, _, cx| this.goto_artist_online(&n_online, cx))))

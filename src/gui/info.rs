@@ -221,7 +221,8 @@ impl Player {
             .flex()
             .flex_col()
             .items_center()
-            .pt(gpui::relative(0.06))
+            .child(self.scrim("info-scrim", cx, |p, cx| p.close_modal(cx)))
+            .child(div().flex_none().h(gpui::relative(0.06)))
             .child(sheet)
             .into_any_element()
     }

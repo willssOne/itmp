@@ -92,6 +92,10 @@ pub fn palette_items(p: &Player) -> Vec<PaletteItem> {
     all.push(PaletteItem { cat: "PLAY", label: "Link speed & pitch: toggle".into(), act: PaletteAct::Engine(ButtonAction::ToggleTuneLink) });
     all.push(PaletteItem { cat: "PLAY", label: "Reset speed & pitch".into(), act: PaletteAct::Engine(ButtonAction::ResetTune) });
 
+    // Sheets the terminal UI doesn't have.
+    all.push(PaletteItem { cat: "PLAY", label: "Get Info: current song".into(), act: PaletteAct::Engine(ButtonAction::SongInfo) });
+    all.push(PaletteItem { cat: "LIB", label: "Find a Song by Lyric…".into(), act: PaletteAct::Engine(ButtonAction::FindLyric) });
+
     // App entries are filtered here; the engine's own catalogue (vibes, DSP, QoL, stats,
     // scrobbling, views, themes, effects, EQ) is already filtered by `input_buf`.
     let q = p.eng.input_buf.trim().to_string();
@@ -105,6 +109,7 @@ pub fn palette_items(p: &Player) -> Vec<PaletteItem> {
     }
     for (cat, label, act) in p.eng.palette_entries() {
         let cat: &'static str = match cat.as_ref() {
+            "PLAY" => "PLAY",
             "VIBE" => "VIBE",
             "DSP" => "DSP",
             "QOL" => "QOL",
@@ -134,6 +139,11 @@ fn cat_color(cat: &str) -> gpui::Hsla {
         "THEME" | "FX" => hex(0xff6482),
         _ => text3(),
     }
+}
+
+/// What the New Playlist field asks for on each tab.
+pub(super) fn new_playlist_hint(spotify: bool) -> &'static str {
+    if spotify { "Playlist link" } else { "Playlist name" }
 }
 
 impl Player {
@@ -187,6 +197,11 @@ impl Player {
         let mut layer = div().absolute().top_0().left_0().size_full();
         let mut any = false;
 
+        // The marked-songs bar sits first, so every sheet's scrim dims it too.
+        if let Some(bar) = self.marks_bar(cx) {
+            layer = layer.child(bar);
+            any = true;
+        }
         if self.eng.show_downloads_menu {
             layer = layer.child(self.render_downloads(cx));
             any = true;
@@ -198,11 +213,11 @@ impl Player {
             }
             InputMode::AddToPlaylist(f) => {
                 let f = f.clone();
-                layer = layer.child(self.render_playlist_picker(f, cx));
+                layer = layer.child(self.render_playlist_picker(f, window, cx));
                 any = true;
             }
             InputMode::SmartPlaylist => {
-                layer = layer.child(self.render_smart_sheet(cx));
+                layer = layer.child(self.render_smart_sheet(window, cx));
                 any = true;
             }
             InputMode::SongInfo(f) => {
@@ -211,7 +226,7 @@ impl Player {
                 any = true;
             }
             InputMode::LyricFind => {
-                layer = layer.child(self.render_lyric_find(cx));
+                layer = layer.child(self.render_lyric_find(window, cx));
                 any = true;
             }
             m if super::is_prompt(m) => {
@@ -225,7 +240,7 @@ impl Player {
             any = true;
         }
         if self.eng.show_help {
-            layer = layer.child(self.render_help(cx));
+            layer = layer.child(self.render_help(window, cx));
             any = true;
         }
         if self.eng.genius_popup.is_some() {
@@ -241,11 +256,15 @@ impl Player {
             any = true;
         }
         if self.ctx_menu.is_some() {
-            layer = layer.child(self.render_ctx_menu(cx));
+            layer = layer.child(self.render_ctx_menu(window, cx));
             any = true;
         }
         if self.popover.is_some() {
             layer = layer.child(self.render_popover(cx));
+            any = true;
+        }
+        if let Some(toast) = self.undo_toast(cx) {
+            layer = layer.child(toast);
             any = true;
         }
         if any { layer } else { div() }
@@ -283,6 +302,11 @@ impl Player {
             .overflow_hidden()
     }
 
+    /// The tallest a `centered` sheet can be in this window; past it the sheet's middle scrolls.
+    pub(super) fn sheet_room(window: &Window) -> gpui::Pixels {
+        window.viewport_size().height * 0.84
+    }
+
     /// Centers a sheet near the top third of the window and stops clicks from closing it.
     pub(super) fn centered(&self, sheet: impl IntoElement, id: &'static str) -> impl IntoElement {
         div()
@@ -293,10 +317,13 @@ impl Player {
             .flex()
             .flex_col()
             .items_center()
-            .pt(gpui::relative(0.12))
+            // A share of the height: padding would take it from the width, and push sheets off the
+            // bottom of wide windows.
+            .child(div().flex_none().h(gpui::relative(0.12)))
             .child(
                 div()
                     .id(id)
+                    .flex_none()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(sheet),
@@ -321,7 +348,7 @@ impl Player {
             .border_b_1()
             .border_color(separator())
             .child(icon("command").size(px(16.)).text_color(accent_h()))
-            .child(div().flex_1().text_size(px(16.)).child(self.palette_q.clone()))
+            .child(div().flex_1().min_w_0().text_size(px(16.)).child(self.palette_q.clone()))
             .child(div().text_size(px(11.)).text_color(text3()).child(format!("{n} actions")));
 
         let mut list = div().flex().flex_col().p(px(6.));
@@ -394,7 +421,7 @@ impl Player {
             InputMode::Import => (
                 "inbox",
                 "Import Music",
-                "Paste a Spotify, YouTube or SoundCloud link, an exported .csv, or a file / folder path.".into(),
+                "Paste a Spotify, YouTube or SoundCloud link, an exported .csv or .m3u8 playlist, or a file / folder path.".into(),
                 "Import",
             ),
             InputMode::SpotifyClientId => (
@@ -431,6 +458,12 @@ impl Player {
             _ => ("note", "", String::new(), "OK"),
         };
         let new_pl = matches!(self.eng.input_mode, InputMode::NewPlaylist);
+        let renaming = self.pl_ui.rename.is_some();
+        let (glyph, title, hint, ok): (&'static str, &str, String, &str) = if renaming {
+            ("playlist", "Rename Playlist", "Give it a new name.".into(), "Rename")
+        } else {
+            (glyph, title, hint, ok)
+        };
         let focused = self.prompt.focus_handle(cx).is_focused(window);
         let field = div()
             .flex()
@@ -441,7 +474,20 @@ impl Player {
             .bg(hsla(0., 0., 1., 0.07))
             .border_1()
             .border_color(if focused { accent_h().opacity(0.8) } else { separator() })
-            .child(div().flex_1().text_size(px(14.)).child(self.prompt.clone()));
+            .child(div().flex_1().min_w_0().text_size(px(14.)).child(self.prompt.clone()));
+        // The cover sits left of the name; both creation tabs can take one.
+        let name_row = if new_pl && !renaming {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(self.new_cover_tile(cx))
+                .child(field.flex_1().min_w_0())
+                .into_any_element()
+        } else {
+            field.into_any_element()
+        };
+        let cover_error = if new_pl && !renaming { self.new_cover_error() } else { None };
         let prompt = self.prompt.clone();
         let sheet = Self::sheet(500.)
             .p(px(22.))
@@ -474,9 +520,12 @@ impl Player {
                             .child(div().text_size(px(12.)).text_color(text2()).child(SharedString::from(hint))),
                     ),
             )
-            .when(new_pl, |d| d.child(self.new_playlist_tabs(cx)))
-            .child(field)
-            .when(new_pl && self.new_pl_spotify, |d| d.child(self.spotify_picks(cx)))
+            .when(new_pl && !renaming, |d| d.child(self.new_playlist_tabs(cx)))
+            .child(name_row)
+            .when_some(cover_error, |d, e| {
+                d.child(div().text_size(px(11.5)).text_color(danger()).child(SharedString::from(format!("Cover: {e}"))))
+            })
+            .when(new_pl && self.new_pl_spotify && !renaming, |d| d.child(self.spotify_picks(cx)))
             .child(
                 div()
                     .flex()
@@ -507,13 +556,19 @@ impl Player {
     pub(super) fn new_playlist_from_spotify(&mut self, cx: &mut Context<Self>) {
         self.new_playlist(None, cx);
         self.new_pl_spotify = true;
+        self.prompt.update(cx, |i, _| i.set_placeholder(new_playlist_hint(true)));
     }
 
     /// "From Spotify" in the New Playlist sheet: a link or export becomes a playlist named after it.
     pub(super) fn import_spotify_playlist(&mut self, raw: String) {
         let local = crate::downloader::expand_local_path(&raw);
         if raw.contains("open.spotify.com/") || raw.starts_with("spotify:") || local.is_file() {
+            // The import creates the playlist when it finishes; the engine attaches the cover then.
+            let cover_err = self.hand_over_new_cover();
             self.eng.start_smart_import(raw);
+            if let Some(e) = cover_err {
+                self.eng.set_notice(format!("Playlist will have no cover: {e}"));
+            }
         } else {
             self.eng.set_notice("Paste a Spotify playlist or album link, or a .csv / .json export");
         }
@@ -539,6 +594,7 @@ impl Player {
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.new_pl_spotify = spotify;
+                    this.prompt.update(cx, |i, _| i.set_placeholder(new_playlist_hint(spotify)));
                     window.focus(&this.prompt.focus_handle(cx));
                     cx.notify();
                 }))
@@ -568,16 +624,46 @@ impl Player {
         let heading = |t: &'static str| div().pt(px(2.)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text3()).child(t);
         if cols.is_empty() {
             let logged_in = self.eng.spotify.is_logged_in();
+            // A card: what is missing, where to fix it, and the button that goes there.
             return div()
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .child(div().flex_1().text_size(px(12.)).text_color(text2()).child(if logged_in {
-                    "No Spotify playlists loaded yet. Refresh them in Settings → Spotify."
-                } else {
-                    "Log in to Spotify to pick from your own playlists."
-                }))
-                .child(soft_button("npl-sp-settings", Some("gear"), "Settings").on_click(cx.listener(|this, _, window, cx| {
+                .gap(px(12.))
+                .p(px(12.))
+                .rounded(px(10.))
+                .bg(hsla(0., 0., 1., 0.035))
+                .border_1()
+                .border_color(separator())
+                .child(
+                    div()
+                        .size(px(32.))
+                        .flex_none()
+                        .rounded(px(8.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(accent_h().opacity(0.14))
+                        .child(icon("link").size(px(15.)).text_color(accent_h())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(if logged_in {
+                            "No Spotify playlists loaded yet"
+                        } else {
+                            "Log in to Spotify first"
+                        }))
+                        .child(div().text_size(px(12.)).text_color(text2()).child(if logged_in {
+                            "Refresh them in Settings → Spotify."
+                        } else {
+                            "Then your playlists show up here, ready to pick."
+                        })),
+                )
+                .child(soft_button("npl-sp-settings", Some("gear"), "Settings").flex_none().on_click(cx.listener(|this, _, window, cx| {
                     this.close_modal(cx);
                     this.act(ButtonAction::Settings, cx);
                     window.focus(&this.focus);
@@ -598,7 +684,7 @@ impl Player {
                     .hover(|s| s.bg(hover()))
                     .child(icon(if album { "album" } else { "playlist" }).size(px(14.)).text_color(text2()))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(SharedString::from(name)))
-                    .when(n > 0, |d| d.child(div().text_size(px(11.5)).text_color(text3()).child(format!("{n} songs"))))
+                    .when(n > 0, |d| d.child(div().text_size(px(11.5)).text_color(text3()).child(super::home::count_songs(n))))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close_modal(cx);
                         this.eng.start_spotify_import_collection(i);
@@ -710,7 +796,6 @@ impl Player {
                                 })
                                 .detach();
                             })))
-                            .child(div().flex_1())
                             .child(soft_button("imp-close", None, "Close").h(px(30.)).on_click(cx.listener(|this, _, _, cx| {
                                 this.eng.import_failure = None;
                                 cx.notify();
@@ -786,74 +871,6 @@ impl Player {
         }
     }
 
-    fn render_playlist_picker(&mut self, file: String, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.eng.lib.entries.get(&file).map(|e| e.title.clone()).unwrap_or_else(||
-            format!("{} selected", self.pending_files.len() + self.pending_jobs.len()));
-        let mut list = div().id("playlist-options").max_h(px(350.)).overflow_y_scroll().flex().flex_col().p(px(6.));
-        for (i, pl) in self.eng.lib.playlists.iter().enumerate() {
-            let f = file.clone();
-            let has = pl.tracks.iter().any(|t| t == &file);
-            list = list.child(sole_hover(
-                div()
-                    .id(("pick", i))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(38.))
-                    .px(px(12.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.finish_playlist(i, &f);
-                        this.eng.input_mode = InputMode::Normal;
-                        cx.notify();
-                    }))
-                    .child(icon("playlist").size(px(15.)).text_color(accent_h()))
-                    .child(div().flex_1().truncate().child(SharedString::from(pl.name.clone())))
-                    .child(div().text_size(px(11.5)).text_color(text3()).child(format!("{} songs", pl.tracks.len())))
-                    .when(has, |d| d.child(icon("check").size(px(13.)).text_color(accent_h()))),
-                format!("pick{i}"),
-                hover(),
-                None,
-            ));
-        }
-        let f_new = file.clone();
-        list = list.child(sole_hover(
-            div()
-                .id("pick-new")
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .h(px(38.))
-                .px(px(12.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| this.new_playlist(Some(f_new.clone()), cx)))
-                .child(icon("plus").size(px(15.)).text_color(text2()))
-                .child(div().text_color(text2()).child("New Playlist…")),
-            "pick-new",
-            hover(),
-            None,
-        ));
-        let sheet = Self::sheet(420.)
-            .child(
-                div()
-                    .px(px(18.))
-                    .pt(px(16.))
-                    .pb(px(8.))
-                    .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::BOLD).child("Add to Playlist"))
-                    .child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(title))),
-            )
-            .child(list);
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .child(self.scrim("pick-scrim", cx, |p, cx| p.close_modal(cx)))
-            .child(self.centered(pop_in(sheet, ("pick-in", self.modal_epoch), 240), "pick-sheet"))
-    }
-
     // ----- context menu -----------------------------------------------------
 
     fn menu_item(
@@ -877,7 +894,7 @@ impl Player {
             .text_size(px(13.))
             .text_color(c)
             .child(icon(glyph).size(px(14.)).text_color(if danger_item { danger() } else { text2() }))
-            .child(label.into());
+            .child(div().flex_1().min_w_0().truncate().child(label.into()));
         sole_hover(el, key, accent_h(), Some(hsla(0., 0., 1., 1.)))
     }
 
@@ -981,16 +998,13 @@ impl Player {
         row
     }
 
-    fn render_ctx_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_ctx_menu(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(menu) = self.ctx_menu.as_ref() else { return div().into_any_element() };
         let file = menu.file.clone();
         let pos = menu.pos;
         let epoch = menu.epoch;
         let Some(e) = self.eng.lib.entries.get(&file).cloned() else { return div().into_any_element() };
-        let in_playlist = match self.eng.view {
-            View::Playlist(i) => Some(i),
-            _ => None,
-        };
+        let in_playlist = self.own_playlist();
         macro_rules! item {
             ($id:expr, $glyph:expr, $label:expr, $danger:expr, |$this:ident, $f:ident, $cx:ident| $body:block) => {{
                 let $f = file.clone();
@@ -1138,13 +1152,16 @@ impl Player {
         m = m.child(Self::menu_sep());
         if let Some(pl) = in_playlist {
             m = m.child(item!("m-rmpl", "minus", "Remove from Playlist", false, |this, f, cx| {
-                this.eng.remove_file_from_playlist(pl, &f);
+                this.remove_from_playlist_undoable(pl, std::slice::from_ref(&f), cx);
             }));
         }
         m = m.child(item!("m-del", "trash", "Delete from Library", true, |this, f, cx| {
             this.eng.delete_track_by_filename(&f);
         }));
-        self.float_at(pos, "ctx", pop_in(m, ("ctx-in", epoch), 160)).into_any_element()
+        // Long menus scroll once they run out of window below the click.
+        let room = (f32::from(window.viewport_size().height) - f32::from(pos.y) - 16.).max(160.);
+        let body = div().id("ctx-scroll").max_h(px(room)).overflow_y_scroll().child(m);
+        self.float_at(pos, "ctx", pop_in(body, ("ctx-in", epoch), 160)).into_any_element()
     }
 
     // ----- popovers ---------------------------------------------------------
@@ -1167,12 +1184,12 @@ impl Player {
 
     fn more_menu(&mut self, cx: &mut Context<Self>) -> Div {
         let row = |id: &'static str, glyph: &'static str, label: &'static str, hint: &'static str| {
-            Self::menu_item(id, glyph, label, false).child(div().flex_1()).child(div().text_size(px(11.)).text_color(text3()).child(hint))
+            Self::menu_item(id, glyph, label, false).child(div().flex_1()).child(div().text_size(px(11.)).text_color(text2()).child(hint))
         };
         let playing = self.eng.player.current_file.is_some();
         Self::menu_shell()
             .w(px(250.))
-            .child(div().px(px(10.)).pt(px(4.)).pb(px(6.)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text3()).child("EXPERIENCES"))
+            .child(div().px(px(10.)).pt(px(4.)).pb(px(6.)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text3()).child("TOOLS & APP"))
             .child(row("more-cinema", "film", "Cinema", "Ctrl ⇧ C").on_click(cx.listener(|this, _, _, cx| {
                 this.popover = None;
                 this.act(ButtonAction::OpenCinema, cx);
@@ -1224,16 +1241,28 @@ impl Player {
         .into_iter()
         .enumerate()
         {
-            m = m.child(
-                Self::menu_item(("sort", i), if o == cur { "check" } else { "minus" }, o.label(), false)
-                    .when(o != cur, |d| d.child(div()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.popover = None;
-                        this.eng.edit(|lib| lib.sort_order = o);
-                        this.eng.rebuild_track_list();
-                        cx.notify();
-                    })),
-            );
+            let key = SharedString::from(format!("menu:sort{i}"));
+            let row = div()
+                .id(("sort", i))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(text())
+                .child(div().w(px(14.)).flex_none().flex().justify_center().when(o == cur, |d| {
+                    d.child(icon("check").size(px(14.)).text_color(accent_h()))
+                }))
+                .child(div().flex_1().min_w_0().truncate().child(o.label()));
+            m = m.child(sole_hover(row, key, accent_h(), Some(hsla(0., 0., 1., 1.))).on_click(cx.listener(move |this, _, _, cx| {
+                this.popover = None;
+                this.eng.edit(|lib| lib.sort_order = o);
+                this.eng.rebuild_track_list();
+                cx.notify();
+            })));
         }
         m
     }
@@ -1255,9 +1284,9 @@ impl Player {
     }
 
     fn playlist_menu(&mut self, idx: usize, cx: &mut Context<Self>) -> Div {
-        let name = self.eng.lib.playlists.get(idx).map(|p| p.name.clone()).unwrap_or_default();
         let is_smart = self.eng.lib.playlists.get(idx).is_some_and(|p| p.smart.is_some());
-        Self::menu_shell()
+        let (name, has_cover) = self.eng.lib.playlists.get(idx).map(|p| (p.name.clone(), p.cover.is_some())).unwrap_or_default();
+        let mut m = Self::menu_shell()
             .child(div().px(px(10.)).pt(px(4.)).pb(px(6.)).truncate().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(name)))
             .child(Self::menu_sep())
             .child(Self::menu_item("plm-saved", "playlist", "Show Saved Tracks", false).on_click(cx.listener(move |this, _, _, cx| {
@@ -1274,9 +1303,32 @@ impl Player {
                 this.go(View::Playlist(idx), cx);
                 this.play_all(true, cx);
             })))
+            .child(Self::menu_sep())
+            .child(Self::menu_item("plm-rename", "pencil", "Rename…", false).on_click(cx.listener(move |this, _, _, cx| {
+                this.popover = None;
+                this.start_rename(idx, cx);
+            })))
+            .child(Self::menu_item("plm-dup", "copy", "Duplicate", false).on_click(cx.listener(move |this, _, _, cx| {
+                this.popover = None;
+                this.duplicate_playlist(idx);
+                cx.notify();
+            })))
             .child(Self::menu_item("plm-cover", "palette", "Change Cover…", false).on_click(cx.listener(move |this, _, _, cx| {
                 this.popover = None;
                 this.open_cover_editor(idx, cx);
+            })));
+        if has_cover {
+            m = m.child(Self::menu_item("plm-cover-rm", "x", "Remove Cover", false).on_click(cx.listener(move |this, _, _, cx| {
+                this.popover = None;
+                this.remove_playlist_cover(idx);
+                cx.notify();
+            })));
+        }
+        m = m
+            .child(Self::menu_item("plm-export", "download", "Export as M3U8", false).on_click(cx.listener(move |this, _, _, cx| {
+                this.popover = None;
+                this.export_playlist(idx);
+                cx.notify();
             })))
             .child(Self::menu_sep())
             .when(is_smart, |m| {
@@ -1287,11 +1339,11 @@ impl Player {
             })
             .child(Self::menu_item("plm-del", "trash", "Delete Playlist", true).on_click(cx.listener(move |this, _, _, cx| {
                 this.popover = None;
-                this.eng.delete_playlist(idx);
+                this.delete_playlist_undoable(idx, cx);
                 cx.notify();
             })))
-            .child(Self::menu_sep())
-            .map(|m| Self::new_playlist_items(m, cx))
+            .child(Self::menu_sep());
+        m.map(|m| Self::new_playlist_items(m, cx))
     }
 
     /// Speed / pitch / loop / sleep / lyric timing in one popover off the player bar.
@@ -1417,7 +1469,7 @@ impl Player {
             .into_iter()
             .take(12)
             .filter_map(|(_, f)| {
-                let e = self.eng.lib.entries.get(f)?;
+                let e = self.eng.lib.entries.get(f).filter(|e| e.downloaded)?;
                 Some((e.filename.clone(), e.title.clone(), e.artist.clone(), e.size_bytes))
             })
             .collect();
@@ -1525,7 +1577,7 @@ impl Player {
             .child(div().id("dl-scroll").max_h(px(460.)).overflow_y_scroll().child(body));
         div()
             .absolute()
-            .top(px(60.))
+            .top(px(72.))
             .right(px(16.))
             .child(
                 div()
@@ -1538,12 +1590,12 @@ impl Player {
 
     // ----- help ---------------------------------------------------------------
 
-    fn render_help(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_help(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "macos")]
         let m = "⌘";
         #[cfg(not(target_os = "macos"))]
         let m = "Ctrl+";
-        let groups: [(&str, Vec<(String, &str)>); 4] = [
+        let groups: [(&str, Vec<(String, &str)>); 6] = [
             (
                 "Playback",
                 vec![
@@ -1567,7 +1619,6 @@ impl Player {
                     ("Delete".into(), "Delete (or remove from playlist)"),
                     ("O".into(), "Cycle sort order"),
                     ("J".into(), "Jump to the playing song"),
-                    ("Song menu".into(), "Song Radio · Get Info · rate 1–5"),
                     (format!("{m}N / {m}O"), "New playlist / import"),
                 ],
             ),
@@ -1582,7 +1633,6 @@ impl Player {
                     (format!("{m}Shift+C"), "Cinema kinetic lyrics"),
                     (format!("{m}J"), "Downloads"),
                     (format!("{m},"), "Settings"),
-                    ("Palette".into(), "New smart playlist (rules)"),
                 ],
             ),
             (
@@ -1593,9 +1643,29 @@ impl Player {
                     ("[ / ] / \\".into(), "Nudge lyric timing / reset"),
                     ("S".into(), "Re-sync lyrics"),
                     ("?".into(), "Explain the current line (Genius)"),
-                    ("Palette".into(), "Find a song by a lyric line"),
-                    ("Right-click".into(), "Song actions"),
                     ("Esc / Backspace".into(), "Close / go back"),
+                ],
+            ),
+            (
+                "Cinema",
+                vec![
+                    ("1 – 8 / 0".into(), "Pick a scene / let the director choose"),
+                    ("V".into(), "Next lyric style"),
+                    ("B".into(), "Next look"),
+                    ("X".into(), "Widescreen bars"),
+                    ("C".into(), "Cinema settings"),
+                    ("H".into(), "Keep the controls up"),
+                    ("F".into(), "Full screen"),
+                ],
+            ),
+            (
+                "Mouse",
+                vec![
+                    ("Right-click".into(), "Song Radio, Get Info, rating and more"),
+                    (format!("{m}click"), "Select several songs"),
+                    ("Shift+click".into(), "Select a range"),
+                    ("Drag".into(), "Reorder a playlist or the queue"),
+                    ("Drop a picture".into(), "Set a playlist's cover"),
                 ],
             ),
         ];
@@ -1633,9 +1703,11 @@ impl Player {
             cols[gi % 2] = c.child(col);
         }
         let [left, right] = cols;
+        // Short windows scroll the grid, so the sheet's bottom rows stay reachable.
+        let room = (f32::from(window.viewport_size().height) * 0.84 - 60.).min(520.);
         let grid = div()
             .id("help-scroll")
-            .max_h(px(520.))
+            .max_h(px(room))
             .overflow_y_scroll()
             .flex()
             .gap(px(28.))
@@ -1719,8 +1791,10 @@ impl Player {
                             .flex()
                             .items_center()
                             .gap(px(8.))
+                            .flex_1()
+                            .min_w_0()
                             .child(icon("mic").size(px(15.)).text_color(gold()))
-                            .child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text2()).child(SharedString::from(format!("Genius · {}", pop.song_title)))),
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(text2()).child(SharedString::from(format!("Genius · {}", pop.song_title)))),
                     )
                     .child(icon_button("genius-close", "x", 13., text2()).on_click(cx.listener(|this, _, _, cx| {
                         this.eng.genius_popup = None;

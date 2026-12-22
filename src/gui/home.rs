@@ -158,7 +158,7 @@ fn pick_covers<'a>(files: impl Iterator<Item = &'a TrackEntry> + Clone, shown: &
     out
 }
 
-fn count_songs(n: usize) -> String {
+pub(super) fn count_songs(n: usize) -> String {
     if n == 1 { "1 song".into() } else { format!("{} songs", crate::stats::fmt_commas(n as u64)) }
 }
 

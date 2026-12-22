@@ -37,9 +37,10 @@ Windows and Linux check for updates automatically.
 
 - **Search & download**: find and download songs from YouTube Music and SoundCloud, open Spotify artist pages, and import Spotify playlists, CSV/JSON exports or local folders.
 - **Synced lyrics**: big, bold lines that fill in as the song plays, and a click on any line jumps there. Lyrics a little early or late? Nudge them with `[` and `]`. Wrong match? Search for lyrics and pick the right one.
-- **Cinema**: a lyric video for whatever's playing, with the cover art as moving footage and words that pop in on time.
+- **Cinema**: a live lyric video for whatever's playing: eight scenes made from the cover art, words that move with the singing, and lighting that follows the beat.
 - **Sound**: a 10-band EQ, effects and one-click vibes, speed and pitch control, and crossfade. On Linux, a smart mix starts each song on the beat.
-- **Library**: playlists, Loved Songs, and every artist and album, with back and forward history.
+- **Library**: playlists with picture or GIF covers, smart playlists that fill themselves, star ratings, Loved Songs, and every artist and album.
+- **Discover**: start a Song Radio from any song, or find a song by a line you remember from its lyrics.
 - **Stats**: listening minutes, top artists, tracks and albums, and your listening streaks.
 - **Terminal mode**: prefer the terminal? Run `pear-music --tui` for the same player, with the same library and settings.
 
@@ -70,7 +71,12 @@ Windows and Linux check for updates automatically.
   - Per-track sync nudge (`[` / `]` / `\`), saved automatically.
   - Genius annotations: ask what a lyric means with `?`.
   - Lyrics search & pick: when the match is wrong, search for synced lyrics and pick the right one.
-- **Cinema mode**: a lyric video for whatever's playing: the song's cover as footage (blurred plate, slow Ken Burns, graded with its colour), words popping in on time and beat-driven zoom punches.
+- **Cinema mode**: a lyric video for whatever's playing, drawn by shaders on Linux. A director picks scenes and cuts between them with the music, or you hold one (`1`–`8`, `0` for the director). Lyric styles (`V`), looks (`B`), widescreen bars (`X`) and the rest are in its settings (`C`). Windows and macOS get a simpler version.
+- **Playlists**: covers from your own pictures, GIFs or video clips, chosen when you create the playlist or later (or drop a file on the cover). Select several songs with `Ctrl`/`Shift`+click, drag to reorder, rename, duplicate, undo a delete, and import or export M3U.
+- **Smart playlists**: rules on rating, plays, love, length and when a song was added or last played, with ready-made ones like Most Played.
+- **Song Radio, Get Info & ratings**: right-click a song to queue similar ones, edit its title, artist and album, or rate it 1–5.
+- **Find by lyrics**: search the saved lyrics of your whole library for a line.
+- **Desktop controls** (Linux): media keys, `playerctl` and your desktop's player widget work through MPRIS, with optional song notifications.
 - **Spotify, YouTube Music & SoundCloud**: search and download songs, open Spotify artist profiles and top tracks, like artists, and import Spotify playlists/albums, CSV/JSON exports or local folders. Optional OAuth PKCE login.
 - **10-band EQ & visualizer**: 10 octave bands (`31 Hz` to `16 kHz`, `-12` to `+12 dB`) gliding live to new settings, 9 presets, and a 60 fps audio-reactive visualizer (Bars, Mirror, Wave, Pulse).
 - **Crossfade** (Linux): up to 12 s, adjustable in Settings → Transitions. Smart mix reads each song's tempo, key, intro and outro, starts the next song on the beat and shortens the fade when songs clash. Beatmatch syncs the two tempos (pitch untouched) and swaps the bass like a DJ.

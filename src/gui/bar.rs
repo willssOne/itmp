@@ -257,7 +257,7 @@ impl Player {
             })
     }
 
-    pub(super) fn render_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_bar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cur = self.eng.player.current_file.clone();
         let entry = cur.as_deref().and_then(|f| self.eng.lib.entries.get(f)).cloned();
         let thumb = cur.as_deref().and_then(|f| self.thumbs.get(&self.eng, f));
@@ -278,10 +278,16 @@ impl Player {
         };
 
         let title = entry.as_ref().map(|e| e.title.clone()).unwrap_or_default();
+        // In a small window the artist gets the whole line, and the times no more than they need.
+        let tight = window.viewport_size().width < px(1040.);
+        let (time_w, time_gap) = match (tight, dur >= 3600.) {
+            (true, false) => (px(30.), px(6.)),
+            _ => (px(40.), px(10.)),
+        };
         let lcd_sub = match &entry {
             Some(e) => {
                 let mut row = div().flex().max_w_full().min_w_0().overflow_hidden().justify_center().child(self.artist_links("lcd-ar", &e.artist, 12., text2(), cx));
-                if !e.album.trim().is_empty() {
+                if !e.album.trim().is_empty() && !tight {
                     row = row
                         .child(div().flex_none().text_size(px(12.)).text_color(text3()).child("\u{a0}—\u{a0}"))
                         .child(self.album_link("lcd-al", &e.artist, &e.album, 12., text2(), cx));
@@ -304,8 +310,8 @@ impl Player {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.))
-                        .child(div().w(px(40.)).flex_none().text_size(px(10.5)).text_color(text3()).child(fmt_time(pos)))
+                        .gap(time_gap)
+                        .child(div().w(time_w).flex_none().text_size(px(10.5)).text_color(text3()).child(fmt_time(pos)))
                         .child(super::fade_up(
                             div()
                                 .flex()
@@ -336,7 +342,7 @@ impl Player {
                         ))
                         .child(
                             div()
-                                .w(px(40.))
+                                .w(time_w)
                                 .flex_none()
                                 .flex()
                                 .justify_end()
