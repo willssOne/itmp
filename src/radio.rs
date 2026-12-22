@@ -148,6 +148,7 @@ mod tests {
             energy: vec![1.0; 10],
             vocal: vec![0.5; 10],
             phrases: vec![],
+            drive: None,
         };
         let mut twin = base.clone();
         twin.bpm = Some(60.0); // half time counts as the same tempo
