@@ -26,7 +26,7 @@ impl Player {
                 this.list.reset();
                 this.act(ButtonAction::SettingsTab(SettingsTab::Effects), cx)
             })));
-        let header = div().flex().items_end().justify_between().child(page_title("Settings")).child(seg);
+        let header = div().flex().flex_wrap().gap(px(12.)).items_end().justify_between().child(page_title("Settings")).child(seg);
         let body = match tab {
             SettingsTab::General => self.settings_general(cx),
             SettingsTab::Effects => self.settings_effects(cx),
@@ -37,7 +37,7 @@ impl Player {
             .px(px(32.))
             .pt(px(32.))
             .pb(px(48.))
-            .child(div().max_w(px(860.)).w_full().flex().flex_col().child(header).child(body));
+            .child(div().max_w(px(860.)).w_full().mx_auto().flex().flex_col().child(header).child(body));
         self.scroll_page("settings", page, cx)
     }
 
@@ -62,12 +62,12 @@ impl Player {
                         div()
                             .flex()
                             .justify_between()
-                            .child(div().text_size(px(13.)).child(SharedString::from(format!(
+                            .child(div().min_w_0().truncate().text_size(px(13.)).child(SharedString::from(format!(
                                 "Playback cache · {} of {}",
                                 crate::cache::fmt_mb(used),
                                 crate::cache::fmt_mb(self.eng.max_bytes)
                             ))))
-                            .child(div().text_size(px(12.)).text_color(text2()).child(format!("{} songs · {liked} loved", self.eng.lib.entries.len()))),
+                            .child(div().flex_none().pl(px(10.)).text_size(px(12.)).text_color(text2()).child(format!("{} songs · {liked} loved", self.eng.lib.entries.len()))),
                     )
                     .child(
                         div()
@@ -89,7 +89,7 @@ impl Player {
                     .child(soft_button("open-dir", Some("external"), "Show").on_click(move |_, _, _| {
                         crate::spotify::open_url_in_browser(&dir_open.to_string_lossy());
                     }))
-                    .child(soft_button("prune", Some("trash"), "Prune Now").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::PruneCache, cx))))
+                    .child(soft_button("prune", Some("broom"), "Prune Now").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::PruneCache, cx))))
                     .child(soft_button("import", Some("inbox"), "Import…").on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::Import, cx)))),
             );
 
@@ -271,7 +271,7 @@ impl Player {
                 if off == 0 { "In sync".to_string() } else if off > 0 { format!("Lyrics {off} ms later") } else { format!("Lyrics {} ms earlier", -off) }
             )),
         )
-        .child(div().flex().gap(px(6.)).child(nudge("loff-m", "−50 ms", -50)).child(nudge("loff-0", "Reset", 0)).child(nudge("loff-p", "+50 ms", 50)));
+        .child(div().flex().flex_none().gap(px(6.)).child(nudge("loff-m", "−50 ms", -50)).child(nudge("loff-0", "Reset", 0)).child(nudge("loff-p", "+50 ms", 50)));
         let counts = row_switch(
             "listens",
             "Worldwide listen counts",
@@ -418,7 +418,7 @@ impl Player {
                                 .opacity(0.)
                                 .group_hover(group, |s| s.opacity(1.))
                                 .hover(|s| s.bg(danger().opacity(0.18)))
-                                .child(icon("trash").size(px(13.)).text_color(danger()))
+                                .child(icon("link-off").size(px(13.)).text_color(danger()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.eng.unlink_spotify_collection(i);
@@ -488,8 +488,8 @@ impl Player {
         );
 
         let cinema = group_card().child(
-            row_switch("cine-hud", "Always show song info", Some("Keeps the title and Exit button on screen in Cinema. When off, they appear on hover".into()), self.eng.cinema.show_hud)
-                .on_click(cx.listener(|this, _, _, cx| this.act(ButtonAction::ToggleCinemaHud, cx))),
+            row_switch("cine-hud", "Keep controls on screen", Some("When off, Cinema's controls hide until you move the pointer".into()), self.eng.lib.ui.cine_hud)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_cine_hud(cx))),
         );
 
         let ui = &lib.ui;
@@ -503,12 +503,25 @@ impl Player {
                     })),
             )
             .child(
-                row_switch("static-bg", "Still artwork background", Some("Stops the blurred album art behind the player from drifting".into()), ui.static_backdrop)
+                row_switch("static-bg", "Still artwork background", Some("Stops the cover's colours behind the Full Player from moving".into()), ui.static_backdrop)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.eng.edit(|lib| lib.ui.static_backdrop = !lib.ui.static_backdrop);
                         cx.notify();
                     })),
             );
+
+        let notify = group_card().child(
+            row_switch(
+                "notify-song",
+                "Song change notifications",
+                Some("Shows a desktop notification with the cover when a new song starts".into()),
+                ui.notify_song,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.eng.edit(|lib| lib.ui.notify_song = !lib.ui.notify_song);
+                cx.notify();
+            })),
+        );
 
         div()
             .flex()
@@ -517,6 +530,7 @@ impl Player {
             .child(described("Visualizer", "The animation on the EQ & Visualizer page", div().flex().flex_col().child(viz).child(rainbow)))
             .child(section("Cinema", cinema))
             .child(section("Motion", motion))
+            .when(cfg!(target_os = "linux"), |d| d.child(section("Notifications", notify)))
     }
 
     /// Theme presets, album-art colour and Monochrome are one choice: picking one turns the others off.

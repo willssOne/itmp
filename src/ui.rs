@@ -696,7 +696,7 @@ fn playlist_picker(f: &mut Frame, app: &mut App, area: Rect) {
         .lib
         .playlists
         .iter()
-        .map(|p| ListItem::new(format!("{}  ({})", p.name, p.tracks.len())))
+        .map(|p| ListItem::new(format!("{}  ({})", p.name, p.songs(&app.lib).len())))
         .collect();
     let widget = list(&t, items, panel(&t, "Add to playlist · Enter select · Esc cancel", true));
     f.render_stateful_widget(widget, area, &mut app.playlist_pick_state);

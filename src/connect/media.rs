@@ -109,11 +109,7 @@ pub(super) fn library_json(lib: &Library) -> Value {
         .playlists
         .iter()
         .map(|p| {
-            let files: Vec<&String> = p
-                .tracks
-                .iter()
-                .filter(|f| is_song(lib, f))
-                .collect();
+            let files: Vec<String> = p.songs(lib).into_iter().filter(|f| is_song(lib, f)).collect();
             json!({ "name": p.name, "files": files })
         })
         .collect();

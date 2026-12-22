@@ -9,13 +9,15 @@ mod activity;
 mod bar;
 mod browse;
 mod cover;
-mod edit;
+mod playlists;
 mod listens;
+mod lyric_find;
 mod cinema;
 mod devices;
 mod glyphs;
 mod home;
 mod imgcache;
+mod info;
 mod input;
 mod library;
 mod lyrics;
@@ -25,10 +27,12 @@ mod panes;
 mod queue;
 mod resize;
 mod settings;
+mod smart_sheet;
 mod stats;
 mod studio;
 mod style;
 mod thumbs;
+pub(crate) mod toast;
 mod transitions;
 
 use std::{
@@ -204,6 +208,9 @@ fn mode_key(m: &InputMode) -> u8 {
         InputMode::SearchResults => 9,
         InputMode::LibraryFilter => 10,
         InputMode::CommandPalette => 11,
+        InputMode::SmartPlaylist => 12,
+        InputMode::SongInfo(_) => 13,
+        InputMode::LyricFind => 14,
     }
 }
 
@@ -247,6 +254,19 @@ pub struct Player {
     filter_q: Entity<TextInput>,
     /// Lyric search box (see `render_lyric_search`).
     lyrics_q: Entity<TextInput>,
+    /// Name field of the smart playlist editor, and the rules being edited.
+    smart_name: Entity<TextInput>,
+    smart_draft: Option<smart_sheet::Draft>,
+    /// Get Info: title, artist and album fields, and the song's cached DNA.
+    info_title: Entity<TextInput>,
+    info_artist: Entity<TextInput>,
+    info_album: Entity<TextInput>,
+    info_dna: Option<crate::dna::SongDna>,
+    /// Find a song by a lyric line: the query field, the selected hit, and the hits for the query.
+    lyric_find_q: Entity<TextInput>,
+    lyric_sel: usize,
+    lyric_hits: Vec<crate::lyric_index::Hit>,
+    lyric_hits_key: (String, usize),
     /// The lyric search is open over the song's lyrics (it's always shown when there are none).
     lyrics_search_open: bool,
     /// The song the lyric search box was last prefilled for.
@@ -303,7 +323,11 @@ pub struct Player {
     /// Where the playlist page wants its moving cover painted, and the next wake for its frames.
     cover_slot: cover::CoverSlot,
     cover_wake: Cell<Option<Instant>>,
-    edit: edit::EditFx,
+    cine: cinema::Cine,
+    /// Playlist UI state (picker filter, pending cover, undo, marked songs), see `playlists.rs`.
+    pl_ui: playlists::PlUi,
+    /// The Add to Playlist picker's filter field; it keeps focus so arrows and Enter work.
+    pick_q: Entity<TextInput>,
     /// Lyric lines with a Genius annotation: (lyrics file, annotations loaded, per line).
     genius_marks: Option<(String, bool, Vec<bool>)>,
     genius_requested: std::collections::HashSet<String>,
@@ -376,10 +400,6 @@ pub struct Player {
     panes_redrawn: Instant,
     /// When the Lyrics panel was last woken for paced karaoke fill (30 Hz).
     karaoke_wake: Cell<Option<Instant>>,
-    /// Cinema: whether the pointer is in the top strip that brings the bar back, and when that
-    /// last changed (see `cine_bar_reveal`).
-    cine_in_zone: bool,
-    cine_zone_at: Instant,
     /// Whether the last frame was Cinema, and whether Cinema made the window fullscreen.
     was_cinema: bool,
     cine_fullscreen: bool,
@@ -404,7 +424,13 @@ impl Player {
         let prompt = cx.new(|cx| TextInput::new("", cx));
         let palette_q = cx.new(|cx| TextInput::new("Search actions, views, effects, themes…", cx));
         let filter_q = cx.new(|cx| TextInput::new("Filter", cx));
+        let pick_q = cx.new(|cx| TextInput::new("Filter playlists", cx));
         let lyrics_q = cx.new(|cx| TextInput::new("Artist and song name", cx));
+        let smart_name = cx.new(|cx| TextInput::new("Playlist name", cx));
+        let info_title = cx.new(|cx| TextInput::new("Title", cx));
+        let lyric_find_q = cx.new(|cx| TextInput::new("A line you remember", cx));
+        let info_artist = cx.new(|cx| TextInput::new("Artist", cx));
+        let info_album = cx.new(|cx| TextInput::new("Album", cx));
         let mut subs = Vec::new();
         let search_focus = search.focus_handle(cx);
         subs.push(cx.on_focus(&search_focus, window, |_, _, cx| cx.notify()));
@@ -476,6 +502,19 @@ impl Player {
                 window.focus(&this.focus);
             }
         }));
+        subs.push(cx.subscribe_in(&pick_q, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Changed(q) => this.picker_text(q.clone(), cx),
+            InputEvent::Up => this.picker_move(-1, cx),
+            InputEvent::Down => this.picker_move(1, cx),
+            InputEvent::Submit(_) => {
+                let sel = this.eng.playlist_pick_state.selected().unwrap_or(0);
+                this.picker_choose(sel, window, cx);
+            }
+            InputEvent::Cancel => {
+                this.close_modal(cx);
+                window.focus(&this.focus);
+            }
+        }));
         subs.push(cx.subscribe_in(&filter_q, window, |this, input, ev: &InputEvent, window, cx| match ev {
             InputEvent::Changed(q) => {
                 this.eng.library_filter = q.clone();
@@ -499,6 +538,25 @@ impl Player {
             InputEvent::Down => window.focus(&this.focus),
             InputEvent::Up => {}
         }));
+        subs.push(cx.subscribe_in(&lyric_find_q, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Submit(_) => this.play_lyric_hit(cx),
+            InputEvent::Cancel => {
+                this.close_modal(cx);
+                window.focus(&this.focus);
+            }
+            InputEvent::Up => {
+                this.lyric_sel = this.lyric_sel.saturating_sub(1);
+                cx.notify();
+            }
+            InputEvent::Down => {
+                this.lyric_sel = (this.lyric_sel + 1).min(this.lyric_hits.len().saturating_sub(1));
+                cx.notify();
+            }
+            InputEvent::Changed(_) => {
+                this.lyric_sel = 0;
+                cx.notify();
+            }
+        }));
         subs.push(cx.subscribe_in(&lyrics_q, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit(q) => this.start_lyric_search(q, cx),
             InputEvent::Cancel => {
@@ -512,14 +570,12 @@ impl Player {
         // Both paths are safe to run twice: the session is taken on the first flush.
         subs.push(cx.on_app_quit(|this, _| {
             this.eng.flush_listening_session(true);
-            this.eng.stop_preview(false);
             this.eng.player.stop();
             crate::update::launch_pending_installer();
             async {}
         }));
         cx.on_release(|this, _| {
             this.eng.flush_listening_session(true);
-            this.eng.stop_preview(false);
             this.eng.player.stop();
             crate::update::launch_pending_installer();
         })
@@ -552,6 +608,16 @@ impl Player {
             palette_q,
             filter_q,
             lyrics_q,
+            smart_name,
+            smart_draft: None,
+            info_title,
+            info_artist,
+            info_album,
+            info_dna: None,
+            lyric_find_q,
+            lyric_sel: 0,
+            lyric_hits: Vec::new(),
+            lyric_hits_key: (String::new(), 0),
             lyrics_search_open: false,
             lyrics_q_file: None,
             view_epoch: 0,
@@ -593,7 +659,9 @@ impl Player {
             cover_ed: None,
             cover_slot: Default::default(),
             cover_wake: Cell::new(None),
-            edit: edit::EditFx::new(),
+            cine: cinema::Cine::new(),
+            pl_ui: Default::default(),
+            pick_q,
             genius_marks: None,
             genius_requested: Default::default(),
             queue_drop_at: None,
@@ -637,8 +705,6 @@ impl Player {
             glow_wake: Cell::new(None),
             panes_redrawn: now,
             karaoke_wake: Cell::new(None),
-            cine_in_zone: false,
-            cine_zone_at: now,
             was_cinema: false,
             cine_fullscreen: false,
             gpu: Default::default(),
@@ -690,6 +756,10 @@ impl Player {
         }
     }
 
+    fn in_cinema(&self) -> bool {
+        matches!(self.eng.view, View::Cinema)
+    }
+
     fn is_playing(&self) -> bool {
         self.eng.pb.active && !self.eng.pb.paused
     }
@@ -715,11 +785,7 @@ impl Player {
 
     fn go(&mut self, view: View, cx: &mut Context<Self>) {
         if self.page != browse::Page::Engine || self.eng.view != view {
-            let here = self.nav_state();
-            if self.back.last() != Some(&here) {
-                self.back.push(here);
-            }
-            self.fwd.clear();
+            self.remember_nav();
         }
         let changed = self.page != browse::Page::Engine;
         self.page = browse::Page::Engine;
@@ -889,23 +955,51 @@ impl Player {
         self.pending_jobs.clear();
         self.pending_files.clear();
         self.popover_pending_file = None;
+        self.smart_draft = None;
+        self.info_dna = None;
+        self.leave_playlist_sheet();
         cx.notify();
     }
 
     /// Enter in one of the modal prompts: same handling as the terminal UI's Enter key.
     fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) {
-        let mode = std::mem::replace(&mut self.eng.input_mode, InputMode::Normal);
+        // A cover still being made holds the playlist back until it's ready.
+        if matches!(self.eng.input_mode, InputMode::NewPlaylist) && self.new_cover_busy() {
+            self.eng.set_notice("Still making the cover…");
+            cx.notify();
+            return;
+        }
         let raw = text.trim().to_string();
+        // A name that's taken keeps the sheet open, with its cover.
+        if matches!(self.eng.input_mode, InputMode::NewPlaylist) && (self.pl_ui.rename.is_some() || !self.new_pl_spotify) {
+            let renaming = self.pl_ui.rename;
+            if self.eng.lib.playlists.iter().enumerate().any(|(i, p)| Some(i) != renaming && p.name.eq_ignore_ascii_case(&raw)) {
+                self.eng.set_notice(format!("A playlist called '{raw}' already exists"));
+                cx.notify();
+                return;
+            }
+        }
+        let mode = std::mem::replace(&mut self.eng.input_mode, InputMode::Normal);
         self.eng.input_buf.clear();
+        let rename = self.pl_ui.rename.take();
         if !raw.is_empty() {
             match mode {
+                InputMode::Import if playlists::is_m3u_path(&raw) => {
+                    self.import_m3u(&std::path::PathBuf::from(crate::downloader::expand_local_path(&raw)));
+                }
                 InputMode::Import => self.eng.start_smart_import(raw),
                 InputMode::SpotifyClientId => self.eng.start_spotify_login(raw),
                 InputMode::SpotifyAddUrl => self.eng.start_spotify_add_public_url(raw),
                 InputMode::LastFmCreds => self.eng.start_lastfm_login(raw),
                 InputMode::ListenBrainzToken => self.eng.start_listenbrainz_login(raw),
+                InputMode::NewPlaylist if rename.is_some() => {
+                    if let Some(pi) = rename {
+                        self.finish_rename(pi, raw);
+                    }
+                }
                 InputMode::NewPlaylist if self.new_pl_spotify => self.import_spotify_playlist(raw),
                 InputMode::NewPlaylist => {
+                    let cover_err = self.hand_over_new_cover();
                     if self.eng.create_playlist(&raw) {
                         // "New Playlist…" from a song's menu or a selection also adds those songs.
                         let ix = self.eng.lib.playlists.len() - 1;
@@ -913,6 +1007,9 @@ impl Player {
                             self.finish_playlist(ix, &f);
                         } else if !self.pending_jobs.is_empty() || !self.pending_files.is_empty() {
                             self.finish_playlist(ix, "");
+                        }
+                        if let Some(e) = cover_err {
+                            self.eng.set_notice(format!("Created '{raw}' without its cover: {e}"));
                         }
                     }
                 }
@@ -1011,6 +1108,8 @@ impl Player {
     /// Esc: close the top-most thing that is open, else step back a page.
     fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
         if self.ctx_menu.take().is_some() || self.popover.take().is_some() {
+        } else if self.cover_ed.is_some() {
+            self.close_cover_editor(cx);
         } else if self.mix.take().is_some() {
         } else if self.eng.show_help {
             self.eng.show_help = false;
@@ -1022,8 +1121,12 @@ impl Player {
             self.close_modal(cx);
         } else if self.full_player {
             self.open_full_player(false, cx);
-        } else if matches!(self.eng.view, View::Cinema) {
-            self.eng.trigger_button(ButtonAction::Home);
+        } else if self.in_cinema() {
+            if !self.close_cine_panel() {
+                self.leave_cinema(cx);
+            }
+        } else if !self.pl_ui.marked.is_empty() && self.pl_ui.marks_epoch == self.view_epoch {
+            self.marks_clear();
         } else {
             return false;
         }
@@ -1110,6 +1213,34 @@ impl Player {
                     self.eng.play_filename(&f, true);
                 }
             }
+            // Playlist UI: `addpl:<title>` opens the picker for one song, `addplm:<n>` for the first n rows.
+            "addpl" => {
+                let f = self.eng.lib.entries.values().find(|e| e.title.to_lowercase().contains(&arg.to_lowercase())).map(|e| e.filename.clone());
+                if let Some(f) = f {
+                    self.eng.playlist_pick_state.select(Some(0));
+                    self.eng.input_mode = InputMode::AddToPlaylist(f);
+                }
+            }
+            "addplm" => {
+                self.pending_files = self.eng.track_list.iter().take(arg.parse().unwrap_or(3)).cloned().collect();
+                self.eng.playlist_pick_state.select(Some(0));
+                self.eng.input_mode = InputMode::AddToPlaylist(String::new());
+            }
+            "mark" => {
+                for r in arg.split(',').filter_map(|r| r.parse::<usize>().ok()) {
+                    if let Some(f) = self.eng.track_list.get(r).cloned() {
+                        self.mark_toggle(&f, r);
+                    }
+                }
+            }
+            "markr" => {
+                let (a, b) = arg.split_once(',').unwrap_or((arg, arg));
+                self.eng.track_state.select(a.parse().ok());
+                self.mark_range(b.parse().unwrap_or(0));
+            }
+            "undo" => self.run_undo(cx),
+            "rename" => self.start_rename(arg.parse().unwrap_or(0), cx),
+            "newcover" => self.new_cover_set(arg.into(), cx),
             "plmenu" => self.open_popover(overlays::PopKind::Playlists, gpui::point(px(120.), px(420.)), cx),
             "newpl" if arg == "spotify" => self.new_playlist_from_spotify(cx),
             "newpl" => self.new_playlist(None, cx),
@@ -1216,7 +1347,14 @@ impl Player {
             "full" => self.open_full_player(true, cx),
             "unfull" => self.open_full_player(false, cx),
             "cinema" => self.act(ButtonAction::OpenCinema, cx),
+            // `cine:scene,3` / `cine:style,2` / `cine:look,1` / `cine:key,x` / `cine:move`
+            "cine" => {
+                let (what, v) = arg.split_once(',').unwrap_or((arg, ""));
+                self.test_cinema(what, v, window, cx);
+            }
             "settings" => self.act(ButtonAction::Settings, cx),
+            // Headless screenshots only: shows a notice (toast) with the given text.
+            "toast" => self.eng.set_notice(arg.to_string()),
             "studio" => self.act(ButtonAction::OpenVisualizer, cx),
             "effects" => self.act(ButtonAction::SettingsTab(crate::SettingsTab::Effects), cx),
             // Devices is the first group on the General tab: open Settings back at the top.
@@ -1257,6 +1395,35 @@ impl Player {
             "menu" => {
                 if let Some(f) = self.eng.track_list.get(2).cloned() {
                     self.open_ctx_menu(f, gpui::point(px(700.), px(300.)), cx);
+                }
+            }
+            // Opens the lyric finder (type after it with `typ:`).
+            "lyricfind" => {
+                self.eng.refresh_lyric_index();
+                self.eng.input_mode = InputMode::LyricFind;
+            }
+            // Get Info for the playing song; `rate:4` rates it.
+            "info" => {
+                if let Some(f) = self.eng.player.current_file.clone() {
+                    self.eng.input_mode = InputMode::SongInfo(f);
+                }
+            }
+            "rate" => {
+                if let (Some(f), Ok(n)) = (self.eng.player.current_file.clone(), arg.parse::<u8>()) {
+                    self.eng.set_rating(&f, n);
+                }
+            }
+            // Smart playlist editor sheet, or a preset saved as a smart playlist (`smartmk:Loved`).
+            "smartnew" => self.open_smart_editor(None, cx),
+            "smartmk" => {
+                if let Some((label, rules)) = crate::smart::preset(arg) {
+                    self.eng.save_smart_playlist(None, label, rules);
+                }
+            }
+            // Song Radio from the playing song (the queue fills in the background).
+            "radio" => {
+                if let Some(f) = self.eng.player.current_file.clone() {
+                    self.eng.start_song_radio(&f);
                 }
             }
             "mixedit" => self.mix_test_open(cx),
@@ -1334,6 +1501,9 @@ impl Player {
         let mut changed = self.eng.poll_worker();
         self.poll_while_buffering(cx);
         self.eng.tick_playback();
+        if crate::mpris::take_raise() {
+            window.activate_window();
+        }
         self.thumbs.pump(&self.eng, cx);
         self.panel_woken |= self.eng.player.current_file.is_some();
         changed |= self.show_stats;
@@ -1398,7 +1568,6 @@ impl Player {
         let toast_anim = !self.eng.status.is_empty() && (toast_age < 0.28 || (toast_age >= 3.55 && toast_age < 4.25));
         let loading = self.eng.busy || self.eng.artist_loading_name.is_some() || self.eng.album_loading_name.is_some();
         let full_opening = self.full_player && self.full_opened.elapsed() < Duration::from_millis(anim_ms(380) + 120);
-        let cinema_live = matches!(self.eng.view, View::Cinema) && playing;
         let viz_live = matches!(self.eng.view, View::Visualizer) && (playing || !self.eng.viz.is_settled());
         let stats_tick = playing
             && matches!(self.eng.view, View::Stats)
@@ -1413,8 +1582,7 @@ impl Player {
                 || art_moving
                 || full_opening
                 || full_lyrics_moving
-                || (self.full_player && (art_fade || like_pop || play_pop))
-                || cinema_live,
+                || (self.full_player && (art_fade || like_pop || play_pop)),
             sidebar: pill,
             main: hovering || art_fade || scrolling_list || loading || viz_live || stats_tick,
             panel: scrolling_queue || lyrics_moving,
@@ -1437,6 +1605,9 @@ impl Player {
         let mut changed = self.eng.poll_worker();
         self.eng.tick_playback();
         changed |= self.show_stats;
+        if crate::mpris::take_raise() {
+            window.activate_window();
+        }
         changed |= self.listens.pump();
         changed |= !self.test_steps.is_empty() && Instant::now() >= self.test_next;
         changed |= self.ui_sig() != self.ui_sig;
@@ -1467,7 +1638,6 @@ impl Player {
         e.queue.front().hash(&mut h);
         e.lib.entries.len().hash(&mut h);
         e.busy.hash(&mut h);
-        e.preview.as_ref().map(|p| p.token).hash(&mut h);
         e.active_job.as_ref().map(|j| j.id).hash(&mut h);
         crate::jobs::sig().hash(&mut h);
         e.jobs.len().hash(&mut h);
@@ -1516,7 +1686,7 @@ impl Player {
                 el
             }
             panes::PaneKind::Panel => self.render_panel(cx).into_any_element(),
-            panes::PaneKind::Bar => self.render_bar(cx).into_any_element(),
+            panes::PaneKind::Bar => self.render_bar(window, cx).into_any_element(),
         };
         let extra_live = self.anim_used.get() && !self.live.get(kind);
         self.cur_pane.set(0);
@@ -1572,8 +1742,8 @@ impl Player {
         let mut wait: Option<Duration> = None;
         let mut take_min = |d: Duration| wait = Some(wait.map_or(d, |cur| cur.min(d)));
 
-        // Cinema: the bar holds after the pointer leaves its strip, then slides away.
-        if let Some(d) = self.cine_bar_wake() {
+        // Cinema: the controls leave some time after the pointer stops.
+        if let Some(d) = self.cine_wake() {
             take_min(d);
         }
 
@@ -1585,7 +1755,7 @@ impl Player {
                 let still = reduced_motion() || self.eng.lib.ui.static_backdrop;
                 if lyrics::karaoke_moving(&self.eng, self.eng.lyric_position()) {
                     take_min(Duration::from_millis(33));
-                } else if !still {
+                } else if !still && !self.cine.plate_flows() {
                     // The blurred backdrop drifts at most 3 px a second.
                     take_min(Duration::from_millis(100));
                 } else {
@@ -1648,7 +1818,7 @@ impl Player {
         cx.spawn(async move |cx| loop {
             let wait = match pace {
                 GpuPace::Off => return,
-                GpuPace::Fast => Duration::from_millis(33),
+                GpuPace::Fast | GpuPace::Scene => Duration::from_millis(33),
                 GpuPace::Glow => glow_step(gpui::anim::time()),
                 GpuPace::Slow => Duration::from_millis(250),
             };
@@ -1836,7 +2006,7 @@ impl Player {
             self.selection_anchor = None;
             self.download_selection.clear();
             let prev = browse::NavState { page: self.page.clone(), view: self.last_view.clone() };
-            if self.back.last() != Some(&prev) {
+            if prev.view != View::Cinema && self.back.last() != Some(&prev) {
                 self.back.push(prev);
                 self.fwd.clear();
             }
@@ -1863,10 +2033,32 @@ impl Player {
             self.ctx_menu = None;
             if is_prompt(&self.eng.input_mode) {
                 let buf = self.eng.input_buf.clone();
-                self.prompt.update(cx, |i, cx| i.set_text(buf, cx));
+                let (new_pl, spotify, rename) = (matches!(self.eng.input_mode, InputMode::NewPlaylist), self.new_pl_spotify, self.pl_ui.rename.is_some());
+                self.prompt.update(cx, |i, cx| {
+                    i.set_placeholder(if new_pl { overlays::new_playlist_hint(spotify) } else { "" });
+                    i.set_text(buf, cx);
+                    if rename {
+                        i.select_whole(cx);
+                    }
+                });
                 window.focus(&self.prompt.focus_handle(cx));
             } else {
                 match self.eng.input_mode {
+                    InputMode::SmartPlaylist => window.focus(&self.smart_name.focus_handle(cx)),
+                    InputMode::LyricFind => {
+                        self.reset_lyric_find(cx);
+                        window.focus(&self.lyric_find_q.focus_handle(cx));
+                    }
+                    InputMode::SongInfo(_) => {
+                        let file = match &self.eng.input_mode {
+                            InputMode::SongInfo(f) => Some(f.clone()),
+                            _ => None,
+                        };
+                        if let Some(f) = file {
+                            self.load_song_info(&f, cx);
+                        }
+                        window.focus(&self.info_title.focus_handle(cx));
+                    }
                     InputMode::CommandPalette => {
                         self.eng.input_buf.clear();
                         self.palette_q.update(cx, |i, cx| i.set_text("", cx));
@@ -1878,6 +2070,11 @@ impl Player {
                         self.last_mode = 0;
                         self.full_player = false;
                         window.focus(&self.search.focus_handle(cx));
+                    }
+                    InputMode::AddToPlaylist(_) => {
+                        self.pl_ui.pick_top = 0;
+                        self.pick_q.update(cx, |i, cx| i.set_text("", cx));
+                        window.focus(&self.pick_q.focus_handle(cx));
                     }
                     InputMode::LibraryFilter => {
                         let f = self.eng.library_filter.clone();
@@ -1972,6 +2169,8 @@ enum GpuPace {
     Glow,
     /// Seek bar only.
     Slow,
+    /// The Full Player's liquid backdrop.
+    Scene,
 }
 
 #[derive(Default)]
@@ -2044,8 +2243,6 @@ impl Render for Player {
         self.bar_jobs_sig = jobs_sig;
         // A pane that `tick` just found moving (a lyric line changing, a list scroll starting)
         // redraws from the next frame on; after that it keeps itself going while it's live.
-        // Cinema's bar slides and fades for a moment: its pane redraws with it.
-        let cine_moving = matches!(self.eng.view, View::Cinema) && self.cine_bar_moving();
         let wake: Vec<gpui::EntityId> = [
             (&sidebar, panes::PaneKind::Sidebar),
             (&main, panes::PaneKind::Main),
@@ -2053,7 +2250,7 @@ impl Render for Player {
             (&bar, panes::PaneKind::Bar),
         ]
         .into_iter()
-        .filter(|(_, k)| self.live.get(*k) || (*k == panes::PaneKind::Bar && (clock_ticked || cine_moving || jobs_ticked)))
+        .filter(|(_, k)| self.live.get(*k) || (*k == panes::PaneKind::Bar && (clock_ticked || jobs_ticked)))
             .map(|(e, _)| e.entity_id())
             .collect();
         if !wake.is_empty() {
@@ -2065,17 +2262,18 @@ impl Render for Player {
         let covered = self.full_player && self.full_opened.elapsed() > Duration::from_millis(anim_ms(380) + 120);
         if covered {
             // The slots aren't drawn (so nothing else stops them).
-            self.gpu.stop();
+            if self.cine.plate_flows() {
+                Self::run_gpu_motion(&self.gpu, &cx.weak_entity(), GpuPace::Scene, window, cx);
+            } else {
+                self.gpu.stop();
+            }
         }
-        let cinema = matches!(self.eng.view, View::Cinema);
+        let cinema = self.in_cinema();
         if cinema != self.was_cinema {
             self.cine_switch(cinema, window);
         }
-        // In Cinema the bar floats over the picture (see the root's `cinema` branch below).
-        let bar_reveal = if cinema { self.cine_bar_reveal() } else { 1. };
-        if cinema && self.cine_bar_moving() {
-            // Keeps the frames coming until the slide settles.
-            self.elapsed();
+        if !cinema && !self.full_player {
+            self.cine_rest(window);
         }
         self.window_w.set(f32::from(window.viewport_size().width));
         let show_panel = self.panel_shown();
@@ -2083,7 +2281,7 @@ impl Render for Player {
         // Forget icons of panes that aren't shown this frame (and the root's own, redone below).
         self.np_slots
             .borrow_mut()
-            .retain(|s| s.0 == panes::PaneKind::Bar as u8 || (s.0 != 0 && !cinema && (show_panel || s.0 != panes::PaneKind::Panel as u8)));
+            .retain(|s| s.0 != 0 && !cinema && (show_panel || s.0 != panes::PaneKind::Panel as u8));
         let cached = |w: Option<f32>| {
             let s = gpui::StyleRefinement::default().h_full();
             match w {
@@ -2091,7 +2289,9 @@ impl Render for Player {
                 None => s.flex_1().min_w_0(),
             }
         };
-        let body = if cinema {
+        let body = if cinema && covered {
+            div()
+        } else if cinema {
             div().flex().flex_1().min_h_0().child(self.render_cinema(window, cx))
         } else {
             div()
@@ -2143,14 +2343,25 @@ impl Render for Player {
             .on_action(cx.listener(|this, _: &VolumeDown, _, cx| this.act(ButtonAction::VolDown, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.full_player = false;
-                if matches!(this.eng.view, View::Cinema) {
-                    this.eng.trigger_button(ButtonAction::Home);
-                }
+                this.leave_cinema(cx);
                 window.focus(&this.search.focus_handle(cx));
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleLyrics, _, cx| this.set_panel(Panel::Lyrics, cx)))
-            .on_action(cx.listener(|this, _: &ToggleQueue, _, cx| this.set_panel(Panel::Queue, cx)))
+            .on_action(cx.listener(|this, _: &ToggleLyrics, _, cx| {
+                // Cinema shows the lyrics already, and has no side panels.
+                if !this.in_cinema() {
+                    this.set_panel(Panel::Lyrics, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleQueue, _, cx| {
+                if this.in_cinema() {
+                    this.leave_cinema(cx);
+                    if this.panel() == Panel::Queue {
+                        return;
+                    }
+                }
+                this.set_panel(Panel::Queue, cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleFullPlayer, _, cx| {
                 let open = !this.full_player;
                 this.open_full_player(open, cx)
@@ -2180,8 +2391,8 @@ impl Render for Player {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &OpenCinema, _, cx| {
-                if matches!(this.eng.view, View::Cinema) {
-                    this.act(ButtonAction::Home, cx)
+                if this.in_cinema() {
+                    this.leave_cinema(cx)
                 } else {
                     this.full_player = false;
                     this.act(ButtonAction::OpenCinema, cx)
@@ -2253,8 +2464,12 @@ impl Render for Player {
                 }
             }))
             .on_action(cx.listener(|this, _: &PlaySelected, _, cx| this.activate_selection(cx)))
-            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.move_selection(-1, cx)))
-            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.move_selection(1, cx)))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| {
+                if this.in_cinema() { this.act(ButtonAction::VolUp, cx) } else { this.move_selection(-1, cx) }
+            }))
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| {
+                if this.in_cinema() { this.act(ButtonAction::VolDown, cx) } else { this.move_selection(1, cx) }
+            }))
             .on_action(cx.listener(|this, _: &ExplainLyric, _, cx| {
                 let pos = this.eng.lyric_position();
                 if let Some(idx) = this.eng.lrc_lines.iter().rposition(|l| l.time_sec <= pos) {
@@ -2263,15 +2478,15 @@ impl Render for Player {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CinemaHud, _, cx| {
-                if matches!(this.eng.view, View::Cinema) {
-                    this.act(ButtonAction::ToggleCinemaHud, cx)
+                if this.in_cinema() {
+                    this.toggle_cine_hud(cx)
                 }
             }))
+            .on_key_down(cx.listener(Self::on_cine_key))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
                 // Clicking anywhere outside a text field returns keys to the player and closes menus.
-                let in_field = this.search.focus_handle(cx).is_focused(window)
-                    || this.filter_q.focus_handle(cx).is_focused(window);
-                if !in_field {
+                // A field that took the click has already claimed it.
+                if !window.default_prevented() {
                     window.focus(&this.focus);
                 }
                 if this.ctx_menu.take().is_some() | this.popover.take().is_some() {
@@ -2279,7 +2494,6 @@ impl Render for Player {
                 }
             }))
             .on_mouse_move(cx.listener(Self::on_drag_move))
-            .on_mouse_move(cx.listener(Self::on_cinema_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_drag_end))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_drag_end))
             .relative()
@@ -2294,18 +2508,8 @@ impl Render for Player {
             // what's underneath.
             .when(!covered, |d| {
                 if cinema {
-                    // In Cinema the bar floats over the picture instead of taking a row: it slides
-                    // up and fades out, and comes back while the pointer is in the top strip.
-                    let floating = div()
-                        .absolute()
-                        .top(px(-slide(64.) * (1. - bar_reveal)))
-                        .left_0()
-                        .w_full()
-                        .h(px(64.))
-                        .opacity(bar_reveal)
-                        .child(gpui::AnyView::from(bar).cached(gpui::StyleRefinement::default().w_full().flex_none().h(px(64.))))
-                        .child(self.slot_painter(false, cx));
-                    d.child(self.slot_painter(true, cx)).child(body).child(floating)
+                    // Cinema fills the window and has controls of its own.
+                    d.child(self.slot_painter(true, cx)).child(body).child(self.slot_painter(false, cx))
                 } else {
                     d.child(gpui::AnyView::from(bar).cached(gpui::StyleRefinement::default().w_full().flex_none().h(px(64.))))
                         .child(self.slot_painter(true, cx))
@@ -2313,13 +2517,13 @@ impl Render for Player {
                         .child(self.slot_painter(false, cx))
                 }
             })
-            .when(self.full_player, |d| d.child(self.render_full_player(cx)));
+            .when(self.full_player, |d| d.child(self.render_full_player(window, cx)));
 
         let root = root
             .child(self.cover_painter(covered || cinema, window, cx))
             .child(self.render_overlays(window, cx))
             .when(self.show_stats, |d| d.child(self.stats_panel(cx)))
-            .child(self.render_toast())
+            .child(self.render_toast(cx))
             .child(ticker.clone());
         if self.live.root || self.anim_used.get() {
             // Next frame redraws the root only; cached panes stay as they are.
@@ -2385,35 +2589,22 @@ impl Player {
         }
     }
 
-    fn render_toast(&self) -> impl IntoElement {
+    fn render_toast(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let age = self.eng.status_at.elapsed().as_secs_f32();
         let visible = age < 4.2 && !self.eng.status.trim().is_empty();
         let alpha = if age < 3.6 { 1. } else { ((4.2 - age) / 0.6).clamp(0., 1.) };
         let rise = ((age / 0.25).min(1.) * std::f32::consts::FRAC_PI_2).sin();
+        // Cinema's controls keep the bottom of the window to themselves.
+        let above = if self.in_cinema() && !self.full_player { self.cine.controls_h() } else { 0. };
         div()
             .absolute()
-            .bottom(px(18. + 10. * rise))
+            .bottom(px(18. + 10. * rise + above))
             .left_0()
             .right_0()
             .flex()
             .justify_center()
             .when(visible, |d| {
-                d.child(
-                    div()
-                        .max_w(px(620.))
-                        .px(px(16.))
-                        .py(px(8.))
-                        .rounded_full()
-                        .bg(gpui::hsla(0., 0., 0.17, 0.96))
-                        .border_1()
-                        .border_color(separator())
-                        .shadow_lg()
-                        .opacity(alpha * rise.max(0.2))
-                        .text_size(px(12.5))
-                        .text_color(text())
-                        .truncate()
-                        .child(SharedString::from(self.eng.status.clone())),
-                )
+                d.child(toast::pill(&self.eng.status, toast::tone(&self.eng.status), self.eng.status_action.as_ref(), alpha * rise.max(0.2), cx))
             })
     }
 }
@@ -2466,14 +2657,13 @@ pub fn run(env_max_mb: Option<u64>) {
     let fps = std::env::var("PEAR_MAX_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     gpui::anim::set_fps_cap(fps);
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
-        // Cinema "Edit" typefaces and the headline face (bundled, OFL).
-        let faces = [
+        // Cinema's typefaces (bundled, OFL).
+        let _ = cx.text_system().add_fonts(vec![
             std::borrow::Cow::Borrowed(glyphs::POPPINS_XB),
             std::borrow::Cow::Borrowed(glyphs::SERIF_ITALIC),
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            std::borrow::Cow::Borrowed(glyphs::INTER_DISPLAY_BOLD),
-        ];
-        let _ = cx.text_system().add_fonts(faces.into());
+        ]);
+        #[cfg(target_os = "linux")]
+        glyphs::register_inter(cx);
         style::init_fonts(cx);
         input::bind_keys(cx);
         let keys = Some("Player && !TextInput");

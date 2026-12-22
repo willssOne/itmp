@@ -1,6 +1,6 @@
 [package]
 name = "itmp"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 description = "Pear Music — fast GPU-rendered Rust music player (GPUI) with word-by-word synced lyrics, album art, Spotify import & 500 MB LRU cache"
 license = "MIT"
@@ -30,6 +30,11 @@ hmac = "0.12"
 sha2 = "0.10"
 socket2 = "0.6"
 url = "2"
+
+# MPRIS on the Linux session bus (media keys, playerctl, bar widgets). Both are already in Cargo.lock.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+async-io = "2"
 
 [profile.release]
 # Keep hot app code (DSP, FFT, UI layout) at -O3 while optimizing heavy dependencies for size

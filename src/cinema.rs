@@ -1,4 +1,4 @@
-//! Cinema view state shared by the GUI (the 2D "Edit" look in `gui/edit.rs`) and the terminal UI.
+//! Cinema view state shared by the GUI (`gui/cinema.rs`) and the terminal UI.
 
 pub struct CinemaState {
     /// Song info / timing overlay.

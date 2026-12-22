@@ -58,6 +58,9 @@ mod prompts;
 use crate::util::atomic_incr_if_not_zero;
 pub use prompts::*;
 
+/// Whether the sprite atlas keeps a transparent pixel around every glyph.
+const ATLAS_BORDER: bool = crate::stage::SUPPORTED;
+
 pub(crate) const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1536.), px(864.));
 
 /// Represents the two different phases when dispatching events.
@@ -849,6 +852,7 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    pub(crate) text_transform: Option<TransformationMatrix>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
@@ -1251,6 +1255,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            text_transform: None,
             requested_autoscroll: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -2512,6 +2517,30 @@ impl Window {
         result
     }
 
+    /// Moves, scales or rotates the glyphs painted by `f` (on top of any transform already set)
+    /// without rasterizing them again. The matrix works in device pixels. Emoji only follow its
+    /// translation and scale. Paint phase only.
+    pub fn with_text_transform<R>(
+        &mut self,
+        transform: TransformationMatrix,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let previous = self.text_transform;
+        self.text_transform = Some(match previous {
+            Some(outer) => outer.compose(transform),
+            None => transform,
+        });
+        let result = f(self);
+        self.text_transform = previous;
+        result
+    }
+
+    /// Multiplies the opacity of everything painted by `f`. Paint phase only.
+    pub fn with_paint_opacity<R>(&mut self, opacity: f32, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_element_opacity(Some(opacity.clamp(0., 1.)), f)
+    }
+
     /// Perform prepaint on child elements in a "retryable" manner, so that any side effects
     /// of prepaints can be discarded before prepainting again. This is used to support autoscroll
     /// where we need to prepaint children to detect the autoscroll bounds, then adjust the
@@ -3036,9 +3065,15 @@ impl Window {
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
-        let subpixel_variant = Point {
-            x: (glyph_origin.x.0.fract() * SUBPIXEL_VARIANTS_X as f32).floor() as u8,
-            y: (glyph_origin.y.0.fract() * SUBPIXEL_VARIANTS_Y as f32).floor() as u8,
+        // Moving glyphs reuse one bitmap at a fractional position instead of snapping.
+        let transform = self.text_transform;
+        let subpixel_variant = if transform.is_some() {
+            Point { x: 0, y: 0 }
+        } else {
+            Point {
+                x: (glyph_origin.x.0.fract() * SUBPIXEL_VARIANTS_X as f32).floor() as u8,
+                y: (glyph_origin.y.0.fract() * SUBPIXEL_VARIANTS_Y as f32).floor() as u8,
+            }
         };
         let params = RenderGlyphParams {
             font_id,
@@ -3058,10 +3093,19 @@ impl Window {
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
                 .expect("Callback above only errors or returns Some");
-            let bounds = Bounds {
-                origin: glyph_origin.map(|px| px.floor()) + raster_bounds.origin.map(Into::into),
+            let mut tile = tile;
+            let mut bounds = Bounds {
+                origin: match transform {
+                    Some(_) => glyph_origin,
+                    None => glyph_origin.map(|px| px.floor()),
+                } + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
+            if transform.is_some() && ATLAS_BORDER {
+                // Include the empty border, so rotated and scaled edges stay smooth.
+                bounds = bounds.dilate(ScaledPixels(1.));
+                tile.bounds = tile.bounds.dilate(DevicePixels(1));
+            }
             let content_mask = self.content_mask().scale(scale_factor);
             self.next_frame.scene.insert_primitive(MonochromeSprite {
                 order: 0,
@@ -3070,7 +3114,7 @@ impl Window {
                 content_mask,
                 color: color.opacity(element_opacity),
                 tile,
-                transformation: TransformationMatrix::unit(),
+                transformation: transform.unwrap_or_else(TransformationMatrix::unit),
             });
         }
         Ok(())
@@ -3115,10 +3159,18 @@ impl Window {
                 })?
                 .expect("Callback above only errors or returns Some");
 
-            let bounds = Bounds {
+            let mut bounds = Bounds {
                 origin: glyph_origin.map(|px| px.floor()) + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
+            if let Some(transform) = self.text_transform {
+                // Image sprites can't turn, so keep the size and follow the centre.
+                let m = &transform.rotation_scale;
+                let k = (m[0][0] * m[1][1] - m[0][1] * m[1][0]).abs().sqrt();
+                let around = transform.bounds_of(bounds).center();
+                let size = bounds.size.map(|v| ScaledPixels(v.0 * k));
+                bounds = Bounds::centered_at(around, size);
+            }
             let content_mask = self.content_mask().scale(scale_factor);
             let opacity = self.element_opacity();
 
@@ -3248,6 +3300,86 @@ impl Window {
             opacity,
         });
         Ok(())
+    }
+
+    /// Paint a shader stage at the current z-index, see [`crate::stage`]. Must not be called
+    /// inside [`Window::paint_layer`]. Does nothing where stages aren't supported.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_stage(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        stage: &crate::stage::Stage,
+    ) {
+        self.invalidator.debug_assert_paint();
+        if !crate::stage::SUPPORTED {
+            return;
+        }
+        let scale_factor = self.scale_factor();
+        let layers = stage
+            .layers
+            .iter()
+            .filter(|layer| layer.alpha > 0.001)
+            .map(|layer| crate::stage::PlacedLayer {
+                scene: layer.scene,
+                alpha: layer.alpha.min(1.),
+                motion: layer.motion,
+                palette: layer.palette,
+                image: layer.image.as_ref().and_then(|data| self.image_tile(data)),
+                soft: layer.soft.as_ref().and_then(|data| self.image_tile(data)),
+            })
+            .collect::<Vec<_>>();
+        let opacity = self.element_opacity() * stage.opacity;
+        if layers.is_empty() || opacity <= 0.001 {
+            return;
+        }
+        self.next_frame
+            .scene
+            .insert_stage(crate::stage::PlacedStage {
+                order: 0,
+                bounds: bounds.scale(scale_factor),
+                corner_radii: corner_radii.scale(scale_factor),
+                layers,
+                quality: stage.quality,
+                dim: stage.dim,
+                opacity,
+                painted_at: crate::anim::time(),
+            });
+    }
+
+    /// Film everything painted so far through a [`crate::stage::Lens`]; whatever is painted
+    /// afterwards stays crisp on top. Does nothing where stages aren't supported.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_lens(&mut self, lens: crate::stage::Lens) {
+        self.invalidator.debug_assert_paint();
+        if !crate::stage::SUPPORTED {
+            return;
+        }
+        let window = Bounds {
+            origin: Point::default(),
+            size: self.viewport_size,
+        };
+        let bounds = window.scale(self.scale_factor());
+        self.next_frame.scene.insert_lens(lens, bounds);
+    }
+
+    /// The first frame of a picture in the atlas, uploading it if needed.
+    fn image_tile(&self, data: &Arc<RenderImage>) -> Option<crate::AtlasTile> {
+        let params = RenderImageParams {
+            image_id: data.id,
+            frame_index: 0,
+        };
+        self.sprite_atlas
+            .get_or_insert_with(&params.into(), &mut || {
+                let Some(bytes) = data.take_frame_bytes(0) else {
+                    return Ok(None);
+                };
+                Ok(Some((data.size(0), Cow::Owned(bytes))))
+            })
+            .ok()
+            .flatten()
     }
 
     /// Paint a surface into the scene for the next frame at the current z-index.

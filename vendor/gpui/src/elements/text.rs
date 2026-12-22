@@ -1,9 +1,9 @@
 use crate::{
-    ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
+    ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, Font, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
     TextRun, TextStyle, TooltipId, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
-    register_tooltip_mouse_handlers, set_tooltip_on_window,
+    px, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use smallvec::SmallVec;
@@ -46,10 +46,10 @@ impl Element for &'static str {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self)
+        text_layout.prepaint(bounds, self, window, cx)
     }
 
     fn paint(
@@ -112,10 +112,10 @@ impl Element for SharedString {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self.as_ref())
+        text_layout.prepaint(bounds, self.as_ref(), window, cx)
     }
 
     fn paint(
@@ -279,10 +279,10 @@ impl Element for StyledText {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        self.layout.prepaint(bounds, &self.text)
+        self.layout.prepaint(bounds, &self.text, window, cx)
     }
 
     fn paint(
@@ -316,8 +316,78 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    /// Width the text was shortened to, if it didn't fit.
+    truncated_to: Option<Pixels>,
+    /// Size of the whole text on one line, when that was measured before it was shortened.
+    whole: Option<Size<Pixels>>,
+    /// What it takes to shorten the text again, for text that gets an ellipsis on one line.
+    one_line: Option<OneLine>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
+}
+
+struct OneLine {
+    text: SharedString,
+    runs: Vec<TextRun>,
+    font: Font,
+    font_size: Pixels,
+    suffix: SharedString,
+}
+
+impl TextLayoutInner {
+    /// Fits one-line text to the width it ended up with. Layout caches its measurements, so the
+    /// last one asked for isn't always the one that was used.
+    fn fit(&mut self, width: Pixels, window: &mut Window, cx: &mut App) {
+        let (Some(one_line), Some(size)) = (&self.one_line, self.size) else {
+            return;
+        };
+        let slack = px(1.);
+        let fits = size.width <= width + slack;
+        let settled = match self.truncated_to {
+            None => fits,
+            Some(cut) => fits && cut + slack >= width,
+        };
+        if settled {
+            return;
+        }
+
+        let shape = |text: SharedString, runs: &[TextRun], window: &mut Window| {
+            window
+                .text_system()
+                .shape_text(text, one_line.font_size, runs, None, None)
+                .log_err()
+        };
+        let widest = |lines: &[WrappedLine]| {
+            lines
+                .iter()
+                .fold(px(0.), |w, line| w.max(line.width()).ceil())
+        };
+        let Some(mut lines) = shape(one_line.text.clone(), &one_line.runs, window) else {
+            return;
+        };
+        let mut len = one_line.text.len();
+        let mut truncated_to = None;
+        if widest(&lines) > width + slack {
+            let mut runs = one_line.runs.clone();
+            let text = cx
+                .text_system()
+                .line_wrapper(one_line.font.clone(), one_line.font_size)
+                .truncate_line(one_line.text.clone(), width, &one_line.suffix, &mut runs);
+            len = text.len();
+            truncated_to = Some(width);
+            let Some(short) = shape(text, &runs, window) else {
+                return;
+            };
+            lines = short;
+        }
+        self.size = Some(Size {
+            width: widest(&lines),
+            height: size.height,
+        });
+        self.lines = lines;
+        self.len = len;
+        self.truncated_to = truncated_to;
+    }
 }
 
 impl TextLayout {
@@ -334,7 +404,7 @@ impl TextLayout {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
 
-        let mut runs = if let Some(runs) = runs {
+        let runs = if let Some(runs) = runs {
             runs
         } else {
             vec![text_style.to_run(text.len())]
@@ -370,15 +440,64 @@ impl TextLayout {
                         (None, "".into())
                     };
 
+                let mut whole = None;
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
-                    && text_layout.size.is_some()
-                    && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    && let Some(size) = text_layout.size
                 {
-                    return text_layout.size.unwrap();
+                    if wrap_width.is_some() {
+                        if wrap_width == text_layout.wrap_width {
+                            return size;
+                        }
+                    } else {
+                        // One line. Flex layout first asks how wide it would like to be, then says
+                        // how wide it may be: the second answer needs its ellipsis.
+                        match (truncate_width, text_layout.truncated_to) {
+                            (None, None) => return size,
+                            (None, Some(_)) => {
+                                if let Some(whole) = text_layout.whole {
+                                    return whole;
+                                }
+                            }
+                            (Some(max), None) if size.width <= max => return size,
+                            (Some(max), Some(cut)) if max == cut => return size,
+                            _ => {}
+                        }
+                        whole = match text_layout.truncated_to {
+                            None => Some(size),
+                            Some(_) => text_layout.whole,
+                        };
+                    }
                 }
 
+                let one_line = match &text_style.text_overflow {
+                    Some(TextOverflow::Truncate(suffix))
+                        if wrap_width.is_none() && text_style.line_clamp.is_none() =>
+                    {
+                        Some(OneLine {
+                            text: text.clone(),
+                            runs: runs.clone(),
+                            font: text_style.font(),
+                            font_size,
+                            suffix: suffix.clone(),
+                        })
+                    }
+                    _ => None,
+                };
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
-                let text = if let Some(truncate_width) = truncate_width {
+                let full = text.clone();
+                // A copy: the text may be measured again, at another width.
+                let mut runs = runs.clone();
+                // Adding up letters makes a line a little wider than it is when it's shaped, so only
+                // text that is really too long gets shortened.
+                let too_long = one_line.is_none()
+                    || truncate_width.is_some_and(|max| {
+                        window
+                            .text_system()
+                            .shape_text(text.clone(), font_size, &runs, None, None)
+                            .log_err()
+                            .is_none_or(|lines| lines.iter().any(|line| line.width() > max))
+                    });
+                let text = if let Some(truncate_width) = truncate_width.filter(|_| too_long) {
                     line_wrapper.truncate_line(
                         text.clone(),
                         truncate_width,
@@ -389,6 +508,8 @@ impl TextLayout {
                     text.clone()
                 };
                 let len = text.len();
+                let cut = text != full;
+                let truncated_to = truncate_width.filter(|_| cut);
 
                 let Some(lines) = window
                     .text_system()
@@ -406,6 +527,9 @@ impl TextLayout {
                         len: 0,
                         line_height,
                         wrap_width,
+                        truncated_to: None,
+                        whole: None,
+                        one_line: None,
                         size: Some(Size::default()),
                         bounds: None,
                     });
@@ -424,6 +548,9 @@ impl TextLayout {
                     len,
                     line_height,
                     wrap_width,
+                    truncated_to,
+                    whole,
+                    one_line,
                     size: Some(size),
                     bounds: None,
                 });
@@ -433,13 +560,14 @@ impl TextLayout {
         })
     }
 
-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
+    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &mut Window, cx: &mut App) {
         let mut element_state = self.0.borrow_mut();
         let element_state = element_state
             .as_mut()
             .with_context(|| format!("measurement has not been performed on {text}"))
             .unwrap();
         element_state.bounds = Some(bounds);
+        element_state.fit(bounds.size.width, window, cx);
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {

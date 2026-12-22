@@ -67,6 +67,16 @@ pub struct CoverEditor {
     epoch: usize,
 }
 
+/// Playlist `pl`, called `name`. An edit may read a newer library from disk, where it can have
+/// moved: then the name finds it.
+fn playlist_at<'a>(lib: &'a mut crate::cache::Library, pl: usize, name: &str) -> Option<&'a mut crate::cache::Playlist> {
+    let at = match lib.playlists.get(pl) {
+        Some(p) if p.name == name => pl,
+        _ => lib.playlists.iter().position(|p| p.name == name)?,
+    };
+    lib.playlists.get_mut(at)
+}
+
 /// The frame of `data` to show `t` into its loop, and how long until the next one.
 fn frame_at(data: &RenderImage, t: Duration) -> (usize, Duration) {
     let n = data.frame_count();
@@ -98,7 +108,7 @@ fn fmt_secs(s: f64) -> String {
 }
 
 impl Player {
-    fn covers_dir(&self) -> PathBuf {
+    pub(super) fn covers_dir(&self) -> PathBuf {
         plcover::covers_dir(&self.eng.dir)
     }
 
@@ -139,12 +149,13 @@ impl Player {
         .detach();
     }
 
-    /// The cover at the top of playlist `i`'s page. Clicking it opens the editor.
-    pub(super) fn playlist_cover_tile(&self, i: usize, side: f32, auto: Option<PathBuf>, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The cover at the top of playlist `i`'s page. Clicking it opens the editor. A pencil badge
+    /// shows at all times, so the cover can be changed without hovering.
+    pub(super) fn playlist_cover_tile(&mut self, i: usize, side: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let cover = self.eng.lib.playlists.get(i).and_then(|p| p.cover.clone());
         let dir = self.covers_dir();
         let radius = cover.as_ref().map_or(10., |c| c.radius);
-        let poster = cover.as_ref().filter(|c| !c.poster.is_empty()).map(|c| dir.join(&c.poster)).or(auto);
+        let art = self.playlist_art(i, side, true);
         let anim = cover.as_ref().filter(|c| c.moving() && !c.anim.is_empty()).map(|c| dir.join(&c.anim));
         let slot = self.cover_slot.clone();
         let ticker = self.panes.as_ref().map(|p| p.ticker.entity_id());
@@ -159,16 +170,7 @@ impl Player {
             .bg(hsla(0., 0., 1., 0.07))
             .cursor_pointer()
             .shadow_lg()
-            .child(match poster {
-                Some(p) => img(p).size_full().rounded(px(radius)).object_fit(ObjectFit::Cover).into_any_element(),
-                None => div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("playlist").size(px(side * 0.36)).text_color(text3()))
-                    .into_any_element(),
-            })
+            .child(art)
             .when_some(anim, |d, anim| {
                 // Recorded each time the page lays out; the root paints the frames here.
                 d.child(
@@ -206,7 +208,32 @@ impl Player {
                     .child(icon("palette").size(px(20.)).text_color(hsla(0., 0., 1., 1.)))
                     .child(div().text_size(px(11.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(hsla(0., 0., 1., 1.)).child("Edit Cover")),
             )
+            .child(
+                div()
+                    .absolute()
+                    .right(px(7.))
+                    .bottom(px(7.))
+                    .size(px(26.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0., 0., 0., 0.58))
+                    .border_1()
+                    .border_color(hsla(0., 0., 1., 0.16))
+                    .child(icon("pencil").size(px(13.)).text_color(hsla(0., 0., 1., 0.95))),
+            )
             .on_click(cx.listener(move |this, _, _, cx| this.open_cover_editor(i, cx)))
+    }
+
+    /// Takes playlist `pi`'s cover off and deletes its files.
+    pub(super) fn remove_playlist_cover(&mut self, pi: usize) {
+        let dir = self.covers_dir();
+        let old = self.eng.edit(|lib| lib.playlists.get_mut(pi).and_then(|p| p.cover.take()));
+        if let Some(old) = old {
+            plcover::remove_files(&old, &dir);
+        }
+        self.eng.set_notice("Cover removed");
     }
 
     /// Paints the moving cover the playlist page asked for (see [`Player::playlist_cover_tile`]).
@@ -282,7 +309,7 @@ impl Player {
     }
 
     /// Closes the editor, deleting a preview that wasn't saved.
-    fn close_cover_editor(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_cover_editor(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self.cover_ed.take() {
             if let Some(p) = e.preview.filter(|p| p.poster.starts_with("preview-")) {
                 plcover::remove_files(&p, &self.covers_dir());
@@ -373,12 +400,12 @@ impl Player {
         let draft = d.clone();
         e.rev += 1;
         e.rendering = true;
-        let rev = e.rev;
+        let (rev, epoch) = (e.rev, e.epoch);
         cx.notify();
         cx.spawn(async move |this, cx| {
             // Let a slider being dragged settle first.
             cx.background_executor().timer(Duration::from_millis(280)).await;
-            let current = this.update(cx, |p, _| p.cover_ed.as_ref().is_some_and(|e| e.rev == rev)).unwrap_or(false);
+            let current = this.update(cx, |p, _| p.cover_ed.as_ref().is_some_and(|e| e.rev == rev && e.epoch == epoch)).unwrap_or(false);
             if !current {
                 return;
             }
@@ -388,7 +415,8 @@ impl Player {
                 .spawn(async move { plcover::render(&draft, &d2, &format!("preview-{rev}-{}", now_millis())) })
                 .await;
             let _ = this.update(cx, |p, cx| {
-                let Some(e) = p.cover_ed.as_mut() else {
+                // The editor may have been closed, or opened again for another playlist.
+                let Some(e) = p.cover_ed.as_mut().filter(|e| e.epoch == epoch) else {
                     if let Ok(r) = &res {
                         plcover::remove_files(r, &dir);
                     }
@@ -455,11 +483,8 @@ impl Player {
             }
         }
         e.preview = None;
-        let name = self.eng.lib.playlists.get(pl).map(|p| p.name.clone());
-        let old = self.eng.edit(|lib| {
-            let p = lib.playlists.iter_mut().find(|p| Some(&p.name) == name.as_ref())?;
-            p.cover.replace(c.clone())
-        });
+        let name = self.eng.lib.playlists.get(pl).map(|p| p.name.clone()).unwrap_or_default();
+        let old = self.eng.edit(|lib| playlist_at(lib, pl, &name)?.cover.replace(c.clone()));
         if let Some(old) = old.filter(|o| o.poster != c.poster) {
             plcover::remove_files(&old, &dir);
         }
@@ -471,8 +496,8 @@ impl Player {
     fn cover_remove(&mut self, cx: &mut Context<Self>) {
         let dir = self.covers_dir();
         let Some(pl) = self.cover_ed.as_ref().map(|e| e.pl) else { return };
-        let name = self.eng.lib.playlists.get(pl).map(|p| p.name.clone());
-        let old = self.eng.edit(|lib| lib.playlists.iter_mut().find(|p| Some(&p.name) == name.as_ref()).and_then(|p| p.cover.take()));
+        let name = self.eng.lib.playlists.get(pl).map(|p| p.name.clone()).unwrap_or_default();
+        let old = self.eng.edit(|lib| playlist_at(lib, pl, &name)?.cover.take());
         if let Some(old) = old {
             plcover::remove_files(&old, &dir);
         }
@@ -843,8 +868,11 @@ impl Player {
                     .on_click(cx.listener(|this, _, _, cx| this.cover_save(cx))),
             );
 
+        // The sheet sits below the top offset of `centered`; at a short window only the body scrolls.
+        let max_h = f32::from(window.viewport_size().height) * 0.84;
         let sheet = Self::sheet(720.)
             .id("cover-sheet")
+            .max_h(px(max_h))
             .p(px(22.))
             .flex()
             .flex_col()
@@ -880,7 +908,14 @@ impl Player {
                             .child(div().truncate().text_size(px(12.)).text_color(text2()).child(SharedString::from(pl_name))),
                     ),
             )
-            .child(div().flex().gap(px(22.)).child(left).child(right))
+            .child(
+                div()
+                    .id("cover-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(div().flex().gap(px(22.)).child(left).child(right)),
+            )
             .child(footer);
 
         div()

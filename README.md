@@ -34,13 +34,13 @@ Windows and Linux check for updates automatically.
 ## What you can do
 
 - **Stream on desktop** — Play an online song or add it to the queue. Pear buffers the audio as you listen and reuses cached portions when you seek or replay. Online songs still need a connection to resolve the source. Right-click a song and choose **Download for Offline Listening** to save the complete recording. Native crossfade and surround encoding require local files.
-- **Preview a song on desktop** — Right-click a song and choose **Preview first 10 seconds**. Use the download icon in the player to save the full song, or press × to stop. Previews stream through mpv without adding a file to your library. Playing another song ends the preview.
 
 - **Search & download**: find and download songs from YouTube Music and SoundCloud, open Spotify artist pages, and import Spotify playlists, CSV/JSON exports or local folders.
 - **Synced lyrics**: big, bold lines that fill in as the song plays, and a click on any line jumps there. Lyrics a little early or late? Nudge them with `[` and `]`. Wrong match? Search for lyrics and pick the right one.
-- **Cinema**: a lyric video for whatever's playing, with the cover art as moving footage and words that pop in on time.
+- **Cinema**: a live lyric video for whatever's playing: eight scenes made from the cover art, words that move with the singing, and lighting that follows the beat.
 - **Sound**: a 10-band EQ, effects and one-click vibes, speed and pitch control, and crossfade. On Linux, a smart mix starts each song on the beat.
-- **Library**: playlists, Loved Songs, and every artist and album, with back and forward history.
+- **Library**: playlists with picture or GIF covers, smart playlists that fill themselves, star ratings, Loved Songs, and every artist and album.
+- **Discover**: start a Song Radio from any song, or find a song by a line you remember from its lyrics.
 - **Stats**: listening minutes, top artists, tracks and albums, and your listening streaks.
 - **Terminal mode**: prefer the terminal? Run `pear-music --tui` for the same player, with the same library and settings.
 
@@ -48,7 +48,7 @@ Windows and Linux check for updates automatically.
 
 - **Is it free?** Yes. It's open source under the MIT license.
 - **Where are my songs stored?** The default Linux folder is `~/.local/share/itmp`. The `streams/` subfolder holds 256 KiB ranges or individual HLS segments. They share the playback cache limit (500 MB by default) with temporary songs. Downloads stay outside that limit.
-- **Why do I need mpv and yt-dlp?** yt-dlp finds and downloads songs. mpv handles playback on Windows and macOS; on Linux it handles online streams, previews, unlinked speed/pitch and some local formats.
+- **Why do I need mpv and yt-dlp?** yt-dlp finds and downloads songs. mpv handles playback on Windows and macOS; on Linux it handles online streams, unlinked speed/pitch and some local formats.
 - **Does AI 5.1 surround help on headphones?** Not on stereo. It only plays the 5.1 version on 5.1 outputs; on stereo the original plays.
 
 ## Details
@@ -71,7 +71,12 @@ Windows and Linux check for updates automatically.
   - Per-track sync nudge (`[` / `]` / `\`), saved automatically.
   - Genius annotations: ask what a lyric means with `?`.
   - Lyrics search & pick: when the match is wrong, search for synced lyrics and pick the right one.
-- **Cinema mode**: a lyric video for whatever's playing: the song's cover as footage (blurred plate, slow Ken Burns, graded with its colour), words popping in on time and beat-driven zoom punches.
+- **Cinema mode**: a lyric video for whatever's playing, drawn by shaders on Linux. A director picks scenes and cuts between them with the music, or you hold one (`1`–`8`, `0` for the director). Lyric styles (`V`), looks (`B`), widescreen bars (`X`) and the rest are in its settings (`C`). Windows and macOS get a simpler version.
+- **Playlists**: covers from your own pictures, GIFs or video clips, chosen when you create the playlist or later (or drop a file on the cover). Select several songs with `Ctrl`/`Shift`+click, drag to reorder, rename, duplicate, undo a delete, and import or export M3U.
+- **Smart playlists**: rules on rating, plays, love, length and when a song was added or last played, with ready-made ones like Most Played.
+- **Song Radio, Get Info & ratings**: right-click a song to queue similar ones, edit its title, artist and album, or rate it 1–5.
+- **Find by lyrics**: search the saved lyrics of your whole library for a line.
+- **Desktop controls** (Linux): media keys, `playerctl` and your desktop's player widget work through MPRIS, with optional song notifications.
 - **Spotify, YouTube Music & SoundCloud**: search and download songs, open Spotify artist profiles and top tracks, like artists, and import Spotify playlists/albums, CSV/JSON exports or local folders. Optional OAuth PKCE login.
 - **10-band EQ & visualizer**: 10 octave bands (`31 Hz` to `16 kHz`, `-12` to `+12 dB`) gliding live to new settings, 9 presets, and a 60 fps audio-reactive visualizer (Bars, Mirror, Wave, Pulse).
 - **Crossfade** (Linux): up to 12 s, adjustable in Settings → Transitions. Smart mix reads each song's tempo, key, intro and outro, starts the next song on the beat and shortens the fade when songs clash. Beatmatch syncs the two tempos (pitch untouched) and swaps the bass like a DJ.
@@ -92,7 +97,7 @@ Windows and Linux check for updates automatically.
 
 - Rust toolchain (`cargo`) to build, or grab a prebuilt Linux or Windows binary from [Releases](https://github.com/willssOne/itmp/releases)
 - Runtime tools (Pear Music downloads yt-dlp and ffmpeg, plus mpv on Windows, into `itmp-tools` next to its library on first launch if they are missing; `pear-music setup-tools` does it from the terminal):
-  - [`mpv`](https://mpv.io/) 0.40+ (playback on macOS and Windows; on Linux for streaming, previews, unlinked speed / pitch and formats the built-in engine can't play)
+  - [`mpv`](https://mpv.io/) 0.40+ (playback on macOS and Windows; on Linux for streaming, unlinked speed / pitch and formats the built-in engine can't play)
   - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (song search & download)
   - [`ffmpeg`](https://ffmpeg.org/) (lyric envelope extraction & visualizer)
   - `curl` (lyrics, cover art, Spotify API; built into Windows 10/11)

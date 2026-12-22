@@ -14,6 +14,7 @@ pub enum SortOrder {
     Artist,
     Duration,
     MostPlayed,
+    Rating,
 }
 
 impl SortOrder {
@@ -24,7 +25,8 @@ impl SortOrder {
             SortOrder::Title => SortOrder::Artist,
             SortOrder::Artist => SortOrder::Duration,
             SortOrder::Duration => SortOrder::MostPlayed,
-            SortOrder::MostPlayed => SortOrder::LikedFirst,
+            SortOrder::MostPlayed => SortOrder::Rating,
+            SortOrder::Rating => SortOrder::LikedFirst,
         }
     }
 
@@ -36,6 +38,7 @@ impl SortOrder {
             SortOrder::Artist => "Artist A-Z",
             SortOrder::Duration => "Duration",
             SortOrder::MostPlayed => "Most Played",
+            SortOrder::Rating => "Rating",
         }
     }
 }
@@ -253,6 +256,26 @@ pub fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
     Some(score)
 }
 
+/// Reorders `items` so that neighbours have different keys (the artist, say) where that is
+/// possible. Each slot takes the first of the next `window` items with another key, else the
+/// next item, so the order stays close to the input.
+pub fn spread_by_key<T>(items: Vec<T>, key: impl Fn(&T) -> String, window: usize) -> Vec<T> {
+    let mut pending = items;
+    let mut out = Vec::with_capacity(pending.len());
+    let mut last: Option<String> = None;
+    while !pending.is_empty() {
+        let at = pending
+            .iter()
+            .take(window.max(1))
+            .position(|t| last.as_deref() != Some(key(t).as_str()))
+            .unwrap_or(0);
+        let item = pending.remove(at);
+        last = Some(key(&item));
+        out.push(item);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +302,25 @@ mod tests {
         assert!(s1 > s2);
         assert!(fuzzy_score("8D Headphones", "8dhp").is_some());
         assert!(fuzzy_score("Nightcore", "zzz").is_none());
+    }
+
+    #[test]
+    fn spread_keeps_neighbours_apart_when_it_can() {
+        let items = vec!["a1", "a2", "a3", "b1", "c1"];
+        let out = spread_by_key(items.clone(), |s| s[..1].to_string(), 6);
+        let mut sorted = out.clone();
+        sorted.sort();
+        let mut want = items.clone();
+        want.sort();
+        assert_eq!(sorted, want, "same songs, only the order changes");
+        assert!(out.windows(2).all(|w| w[0][..1] != w[1][..1]), "{out:?}");
+    }
+
+    #[test]
+    fn spread_falls_back_to_input_order_when_one_key_dominates() {
+        let items = vec!["a1", "a2", "a3", "a4"];
+        assert_eq!(spread_by_key(items.clone(), |s| s[..1].to_string(), 4), items);
+        let empty: Vec<&str> = Vec::new();
+        assert!(spread_by_key(empty, |s| s.to_string(), 4).is_empty());
     }
 }

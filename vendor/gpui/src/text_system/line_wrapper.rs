@@ -185,6 +185,9 @@ impl LineWrapper {
         // e.g. `a-b`, `var_name`, `I'm`, '@mention`, `#hashtag`, `100%`, `3.1415`,
         // `2^3`, `a~b`, `a=1`, `Self::new`, etc.
         matches!(c, '-' | '_' | '.' | '\'' | '$' | '%' | '@' | '#' | '^' | '~' | ',' | '=' | ':') ||
+        // Closing brackets, quotes and the like stay with the word before them.
+        matches!(c, ')' | ']' | '}' | '!' | '?' | ';' | '"' | '\u{2018}'..='\u{201D}' | '»' | '…') ||
+        matches!(c, '、' | '。' | '，' | '）' | '」' | '』' | '】' | '！' | '？') ||
         // `⋯` character is special used in Zed, to keep this at the end of the line.
         matches!(c, '⋯')
     }
@@ -657,7 +660,11 @@ mod tests {
         assert_not_word("zed-industries/zed");
         assert_not_word("zed-industries\\zed");
         assert_not_word("a=1&b=2");
-        assert_not_word("foo?b=2");
+        assert_word("foo?b=2");
+
+        // Closing punctuation never starts a line.
+        assert_word("fire)");
+        assert_word("don\u{2019}t!");
 
         // Latin-1 Supplement
         assert_word("ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏ");

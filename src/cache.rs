@@ -39,6 +39,12 @@ pub struct TrackEntry {
     /// Stable provider page for an online song. Never store signed media URLs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<String>,
+    /// Star rating, 0 = unrated, up to 5.
+    #[serde(default)]
+    pub rating: u8,
+    /// When the song entered the library (unix seconds); 0 = unknown.
+    #[serde(default)]
+    pub added: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +54,19 @@ pub struct Playlist {
     /// A picture, GIF or video loop chosen for it (see `plcover.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<crate::plcover::PlaylistCover>,
+    /// Rules for a smart playlist; its songs come from the library, not from `tracks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart: Option<crate::smart::SmartRules>,
+}
+
+impl Playlist {
+    /// Its songs: the ones put in it, or the ones a smart playlist's rules pick right now.
+    pub fn songs(&self, lib: &Library) -> Vec<String> {
+        match &self.smart {
+            Some(rules) => crate::smart::evaluate(&lib.entries, rules, now_ts()),
+            None => self.tracks.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +175,9 @@ pub struct UiPrefs {
     /// Web listen counts (ListenBrainz / Last.fm) next to songs.
     #[serde(default)]
     pub hide_listen_counts: bool,
+    /// Desktop notification with the cover when a new song starts (Linux, via notify-send).
+    #[serde(default)]
+    pub notify_song: bool,
     /// What was playing last time, so Home can offer to pick up where you left off.
     #[serde(default)]
     pub session: Option<SavedSession>,
@@ -168,6 +190,19 @@ pub struct UiPrefs {
     /// Artwork of what each recent search found, by lowercase query.
     #[serde(default)]
     pub recent_art: std::collections::BTreeMap<String, SearchArt>,
+    /// Cinema's scene, lyric style and look by name; empty or unknown means the first choice.
+    #[serde(default)]
+    pub cine_scene: String,
+    #[serde(default)]
+    pub cine_style: String,
+    #[serde(default)]
+    pub cine_look: String,
+    /// Widescreen bars in Cinema.
+    #[serde(default)]
+    pub cine_wide: bool,
+    /// Cinema's controls don't hide on their own.
+    #[serde(default)]
+    pub cine_hud: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -337,6 +372,14 @@ fn read_index_only(dir: &Path) -> Library {
 fn read_and_sync(dir: &Path) -> (Library, bool) {
     let mut lib = read_index_only(dir);
     let mut dirty = false;
+    // Songs from before "added" existed: the file's modification time is the closest date.
+    for e in lib.entries.values_mut().filter(|e| e.added == 0) {
+        let mtime = fs::metadata(dir.join(&e.filename)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        if let Some(d) = mtime {
+            e.added = d.as_secs();
+            dirty = true;
+        }
+    }
     // Keep previously imported albums even when an older index lacks the download flag.
     for pl in &lib.playlists {
         for file in &pl.tracks {
@@ -415,6 +458,8 @@ fn read_and_sync(dir: &Path) -> (Library, bool) {
                     play_count: 0,
                     source_id: None,
                     stream: None,
+                    rating: 0,
+                    added: mtime,
                 }
             }
         };
@@ -540,9 +585,18 @@ pub fn prune_lru(dir: &Path, lib: &mut Library, max_bytes: u64) -> (usize, u64) 
     (removed, freed)
 }
 
+/// `name`, or a numbered one if a smart playlist has it: those can't be given songs.
+pub fn hand_made_name(lib: &Library, name: &str) -> String {
+    let smart = |n: &str| lib.playlists.iter().any(|p| p.smart.is_some() && p.name.eq_ignore_ascii_case(n));
+    if !smart(name) {
+        return name.to_string();
+    }
+    (2..).map(|k| format!("{name} {k}")).find(|n| !smart(n)).unwrap_or_default()
+}
+
 pub fn add_track_to_playlist(lib: &mut Library, playlist_name: &str, filename: &str) {
     if let Some(pl) = lib.playlists.iter_mut().find(|p| p.name.eq_ignore_ascii_case(playlist_name)) {
-        if !pl.tracks.iter().any(|t| t == filename) {
+        if pl.smart.is_none() && !pl.tracks.iter().any(|t| t == filename) {
             pl.tracks.push(filename.to_string());
         }
     } else {
@@ -550,6 +604,7 @@ pub fn add_track_to_playlist(lib: &mut Library, playlist_name: &str, filename: &
             name: playlist_name.to_string(),
             tracks: vec![filename.to_string()],
             cover: None,
+            smart: None,
         });
     }
 }

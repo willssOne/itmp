@@ -1013,10 +1013,10 @@ fn parse_lrc(dir: &Path, filename: &str, env: Option<&AudioEnvelope>, raw: &str)
             continue;
         }
         let t_start = (raw_start + global_shift).max(0.0);
-        let t_end = if i + 1 < raw_events.len() {
-            (raw_events[i + 1].0 + global_shift).max(t_start + 0.25)
-        } else {
-            t_start + 3.5
+        // Backing vocals often share the lead line's timestamp; they don't cut it short.
+        let t_end = match raw_events[i + 1..].iter().find(|e| e.0 > raw_start + 0.01) {
+            Some(next) => (next.0 + global_shift).max(t_start + 0.25),
+            None => t_start + 3.5,
         };
         let words = build_word_timings(text, t_start, t_end, env);
         let clean_text = if text.contains('<') && text.contains('>') {

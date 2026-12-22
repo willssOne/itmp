@@ -1,7 +1,7 @@
 // Doing `if let` gives you nice scoping with passes/encoders
 #![allow(irrefutable_let_patterns)]
 
-use super::{BladeAtlas, BladeContext};
+use super::{BladeAtlas, BladeContext, blade_stage::StageRenderer};
 use crate::{
     Background, Bounds, DevicePixels, GpuSpecs, MonochromeSprite, Path, Point, PolychromeSprite,
     PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, Underline,
@@ -347,6 +347,8 @@ pub struct BladeRenderer {
     path_intermediate_msaa_texture: Option<gpu::Texture>,
     path_intermediate_msaa_texture_view: Option<gpu::TextureView>,
     frames_without_paths: u32,
+    drew_paths: bool,
+    stage: StageRenderer,
     rendering_parameters: RenderingParameters,
 }
 
@@ -417,6 +419,8 @@ impl BladeRenderer {
             path_intermediate_msaa_texture: None,
             path_intermediate_msaa_texture_view: None,
             frames_without_paths: 0,
+            drew_paths: false,
+            stage: StageRenderer::default(),
             rendering_parameters,
         })
     }
@@ -508,6 +512,7 @@ impl BladeRenderer {
             self.gpu
                 .reconfigure_surface(&mut self.surface, self.surface_config);
             self.destroy_path_intermediate();
+            self.stage.destroy_targets(&self.gpu);
         }
     }
 
@@ -632,11 +637,22 @@ impl BladeRenderer {
         self.instance_belt.destroy(&self.gpu);
         self.gpu.destroy_command_encoder(&mut self.command_encoder);
         self.pipelines.destroy(&self.gpu);
+        self.stage.destroy(&self.gpu);
         self.gpu.destroy_surface(&mut self.surface);
         self.destroy_path_intermediate();
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        let surface = {
+            let info = self.surface.info();
+            (info.format, matches!(info.alpha, gpu::AlphaMode::PreMultiplied))
+        };
+        let size = [self.surface_config.size.width, self.surface_config.size.height];
+        let stage = scene.stage.as_ref();
+        if self.stage.will_resize(stage, scene.lens.map(|_| size)) {
+            self.wait_for_gpu();
+        }
+
         self.command_encoder.start();
         self.atlas.before_frame(&mut self.command_encoder);
 
@@ -661,21 +677,111 @@ impl BladeRenderer {
             pad: [0; 3],
         };
 
+        profiling::scope!("render pass");
+        self.drew_paths = false;
+        let top = crate::DrawOrder::MAX;
+        if let Some(stage) = stage {
+            self.stage.draw_scene(
+                &self.gpu,
+                &mut self.command_encoder,
+                &mut self.instance_belt,
+                &self.atlas,
+                self.atlas_sampler,
+                surface,
+                stage,
+            );
+        }
+        let stage_order = stage.map_or(top, |stage| stage.order);
+        let window = frame.texture_view();
+        if let Some((lens, lens_order)) = &scene.lens {
+            let lens_order = *lens_order;
+            let canvas = self
+                .stage
+                .canvas(&self.gpu, &mut self.command_encoder, surface, size);
+            let filmed = stage.filter(|stage| stage.order < lens_order);
+            let split = stage_order.min(lens_order);
+            self.draw_batches(scene, 0..split, canvas, First::Clear, globals);
+            if let Some(stage) = filmed {
+                let first = First::Stage(stage);
+                self.draw_batches(scene, split..lens_order, canvas, first, globals);
+            }
+            if lens.bloom > 0. {
+                self.stage
+                    .draw_glow(&mut self.command_encoder, self.atlas_sampler);
+            }
+            // A stage painted after the lens isn't filmed.
+            let above = stage.filter(|_| filmed.is_none());
+            let split = above.map_or(top, |stage| stage.order);
+            self.draw_batches(scene, lens_order..split, window, First::Film(lens), globals);
+            if let Some(stage) = above {
+                self.draw_batches(scene, split..top, window, First::Stage(stage), globals);
+            }
+        } else {
+            self.draw_batches(scene, 0..stage_order, window, First::Clear, globals);
+            if let Some(stage) = stage {
+                let first = First::Stage(stage);
+                self.draw_batches(scene, stage_order..top, window, first, globals);
+            }
+        }
+
+        self.command_encoder.present(frame);
+        let sync_point = self.gpu.submit(&mut self.command_encoder);
+
+        profiling::scope!("finish");
+        self.instance_belt.flush(&sync_point);
+        self.atlas.after_frame(&sync_point);
+
+        self.wait_for_gpu();
+        self.stage
+            .after_frame(stage.is_some() || scene.lens.is_some(), &self.gpu);
+        if self.drew_paths {
+            self.frames_without_paths = 0;
+        } else if self.path_intermediate_texture.is_some() {
+            self.frames_without_paths += 1;
+            if self.frames_without_paths >= 120 {
+                self.destroy_path_intermediate();
+                self.frames_without_paths = 0;
+            }
+        }
+        self.last_sync_point = Some(sync_point);
+    }
+
+    /// Draws the batches whose order is in `orders`, in a pass over `target` that starts with
+    /// `first`.
+    fn draw_batches(
+        &mut self,
+        scene: &Scene,
+        orders: std::ops::Range<crate::DrawOrder>,
+        target: gpu::TextureView,
+        first: First<'_>,
+        globals: GlobalParams,
+    ) {
         let mut pass = self.command_encoder.render(
             "main",
             gpu::RenderTargetSet {
                 colors: &[gpu::RenderTarget {
-                    view: frame.texture_view(),
-                    init_op: gpu::InitOp::Clear(gpu::TextureColor::TransparentBlack),
+                    view: target,
+                    init_op: match first {
+                        First::Stage(_) => gpu::InitOp::Load,
+                        _ => gpu::InitOp::Clear(gpu::TextureColor::TransparentBlack),
+                    },
                     finish_op: gpu::FinishOp::Store,
                 }],
                 depth_stencil: None,
             },
         );
-
-        profiling::scope!("render pass");
-        let mut drew_paths = false;
-        for batch in scene.batches() {
+        match first {
+            First::Clear => {}
+            First::Stage(stage) => {
+                self.stage
+                    .place(&mut pass, self.atlas_sampler, globals.viewport_size, stage)
+            }
+            First::Film(lens) => {
+                self.stage
+                    .film(&mut pass, self.atlas_sampler, globals.anim_time, lens)
+            }
+        }
+        for batch in scene.batches_in(orders) {
             match batch {
                 PrimitiveBatch::Quads(quads) => {
                     let instance_buf = unsafe { self.instance_belt.alloc_typed(quads, &self.gpu) };
@@ -706,7 +812,7 @@ impl BladeRenderer {
                     let Some(first_path) = paths.first() else {
                         continue;
                     };
-                    drew_paths = true;
+                    self.drew_paths = true;
                     drop(pass);
                     self.draw_paths_to_intermediate(
                         paths,
@@ -717,7 +823,7 @@ impl BladeRenderer {
                         "main",
                         gpu::RenderTargetSet {
                             colors: &[gpu::RenderTarget {
-                                view: frame.texture_view(),
+                                view: target,
                                 init_op: gpu::InitOp::Load,
                                 finish_op: gpu::FinishOp::Store,
                             }],
@@ -905,26 +1011,6 @@ impl BladeRenderer {
                 }
             }
         }
-        drop(pass);
-
-        self.command_encoder.present(frame);
-        let sync_point = self.gpu.submit(&mut self.command_encoder);
-
-        profiling::scope!("finish");
-        self.instance_belt.flush(&sync_point);
-        self.atlas.after_frame(&sync_point);
-
-        self.wait_for_gpu();
-        if drew_paths {
-            self.frames_without_paths = 0;
-        } else if self.path_intermediate_texture.is_some() {
-            self.frames_without_paths += 1;
-            if self.frames_without_paths >= 120 {
-                self.destroy_path_intermediate();
-                self.frames_without_paths = 0;
-            }
-        }
-        self.last_sync_point = Some(sync_point);
     }
 }
 
@@ -997,6 +1083,15 @@ fn create_msaa_texture_if_needed(
     );
 
     Some((texture_msaa, texture_view_msaa))
+}
+
+/// What a pass draws before its batches.
+enum First<'a> {
+    Clear,
+    /// The drawn stage, over what the target already holds.
+    Stage(&'a crate::stage::PlacedStage),
+    /// The canvas, through a lens.
+    Film(&'a crate::stage::Lens),
 }
 
 /// A set of parameters that can be set using a corresponding environment variable.

@@ -34,6 +34,7 @@ pub mod prelude;
 mod scene;
 mod shared_string;
 mod shared_uri;
+pub mod stage;
 mod style;
 mod styled;
 mod subscription;

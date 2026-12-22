@@ -613,12 +613,12 @@ impl Player {
                 .items_center()
                 .gap(px(4.))
                 .flex_none()
-                .child(icon("lyrics").size(px(30.)).text_color(white(0.3)))
+                .child(icon("lyrics").size(px(30.)).text_color(text3()))
                 .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(white(0.75)).child("Lyrics aren't available"))
                 .child(
                     div()
                         .text_size(px(12.5))
-                        .text_color(white(0.4))
+                        .text_color(text3())
                         .text_center()
                         .child("Search for synced lyrics below, or import an .lrc file."),
                 )
@@ -643,6 +643,14 @@ impl Player {
             .bg(hsla(0., 0., 1., 0.07))
             .border_1()
             .border_color(separator())
+            .cursor_text()
+            // The whole box takes the click, not just the line of text in it.
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
+                if !window.default_prevented() {
+                    window.focus(&this.lyrics_q.focus_handle(cx));
+                    window.prevent_default();
+                }
+            }))
             .child(div().flex_1().min_w_0().text_size(px(14.)).child(box_text));
         let input_row = div()
             .flex()
