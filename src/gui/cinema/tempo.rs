@@ -5,7 +5,8 @@ use gpui::film::{FilmCamera, FilmShow};
 
 use super::canvas::hash;
 use super::director::Pulse;
-use super::films::{regrade, Reel, CLEAN, DREAM, FILM, NOIR, VHS};
+use super::films::{regrade, stock, Reel};
+use super::tune::Dials;
 use super::words::Script;
 use crate::dna::SongDna;
 
@@ -89,6 +90,7 @@ pub struct Now<'a> {
     pub text_box: Option<[f32; 4]>,
     /// Reduced motion.
     pub calm: bool,
+    pub dials: Dials,
 }
 
 /// One take of a film: its shots and everything about the song its scene follows.
@@ -141,8 +143,8 @@ impl Cut {
     }
 
     /// The shortest a shot may last, in seconds: about 11 for a ballad, 3 for rage; hooks move faster.
-    fn hold(&self, reel: &Reel, hook: bool, calm: bool) -> f32 {
-        12. * (-1.6 * self.heat).exp() * if hook { 0.62 } else { 1. } * reel.hold * if calm { 2. } else { 1. }
+    fn hold(&self, reel: &Reel, hook: bool, calm: bool, dials: &Dials) -> f32 {
+        12. * (-1.6 * self.heat).exp() * if hook { 0.62 } else { 1. } * reel.hold * if calm { 2. } else { 1. } * dials.hold()
     }
 
     fn cut(&mut self, reel: &Reel, calm: bool) {
@@ -164,7 +166,7 @@ impl Cut {
     }
 
     pub fn step(&mut self, reel: &Reel, now: &Now, pulse: &mut Pulse) {
-        let Now { dt, real, pos, heard, script, grid, calm, .. } = *now;
+        let Now { dt, real, pos, heard, script, grid, calm, dials, .. } = *now;
         self.heat = grid.heat;
         self.age += dt;
         self.show.dt = dt;
@@ -181,7 +183,7 @@ impl Cut {
             if line.is_some() {
                 self.show.cut[2] = 0.;
                 let age = self.show.cut[1];
-                if self.show.cut[0] == 0. || age > self.hold(reel, hook, calm) || (hook && !was_hook && age > 1.5) {
+                if self.show.cut[0] == 0. || age > self.hold(reel, hook, calm, &dials) || (hook && !was_hook && age > 1.5_f32.max(1.5 * dials.hold())) {
                     self.cut(reel, calm);
                 }
                 if (hook || self.show.cut[1] == 0.) && !calm {
@@ -197,14 +199,14 @@ impl Cut {
                     self.show.hit[1] += 1.;
                     self.show.hit[2] = 0.;
                 }
-                if hook && self.heat > 0.7 && self.show.cut[1] > self.hold(reel, true, calm) && hit {
+                if hook && self.heat > 0.7 && self.show.cut[1] > self.hold(reel, true, calm, &dials) && hit {
                     self.cut(reel, calm);
                 }
             }
             None => {
                 self.show.cut[2] = 100.;
                 // Between lines a cut lands on a beat.
-                if self.show.cut[1] > self.hold(reel, false, calm).max(3.) && hit {
+                if self.show.cut[1] > self.hold(reel, false, calm, &dials).max(3.) && hit {
                     self.cut(reel, calm);
                 }
             }
@@ -251,19 +253,16 @@ impl Cut {
     }
 
     /// The camera for this frame.
-    pub fn camera(&self, reel: &Reel, look: &str, pulse: &Pulse, calm: bool) -> FilmCamera {
-        let own = reel.camera;
-        let mut c = match look {
-            "film" => regrade(own, FILM),
-            "clean" => regrade(own, CLEAN),
-            "dream" => regrade(own, DREAM),
-            "vhs" => regrade(own, VHS),
-            "noir" => regrade(own, NOIR),
-            _ => own,
-        };
-        if calm {
-            return c;
+    pub fn camera(&self, reel: &Reel, look: &str, pulse: &Pulse, calm: bool, dials: &Dials) -> FilmCamera {
+        let mut c = stock(look).map_or(reel.camera, |stock| regrade(reel.camera, stock));
+        if !calm {
+            self.jolt(&mut c, reel, pulse);
         }
+        dials.film(&mut c);
+        c
+    }
+
+    fn jolt(&self, c: &mut FilmCamera, reel: &Reel, pulse: &Pulse) {
         let m = &pulse.motion;
         let wild = if self.show.cut[3] > 0.5 { 1. } else { 0.5 };
         let jolt = pulse.punch.powi(2) * wild * (0.3 + 0.7 * m.energy) * reel.shake;
@@ -274,14 +273,13 @@ impl Cut {
         c.zoom = 1.012 + (pulse.punch * (0.014 + 0.022 * wild) + 0.006 * m.bass) * reel.shake;
         c.aberration += (m.beat * 0.0012 + pulse.punch * 0.0016 + pulse.rush * 0.006) * (0.5 + wild) * reel.shake;
         c.radial = ((pulse.rush * 0.9 + m.beat * 0.1 * wild * m.energy) * reel.shake).min(1.);
-        c.flash = pulse.flash;
-        c
+        c.flash = pulse.flash * reel.flash;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::films::{STORM, TIDE};
+    use super::super::films::{STORM, WET_PAINT};
     use super::super::words::Script;
     use super::*;
     use crate::lyrics::LrcLine;
@@ -303,7 +301,7 @@ mod tests {
             let before = cut.show.cut[0];
             let kick = if (pos - 0.3).rem_euclid(0.5) < 0.08 { 0.9 } else { 0.1 };
             pulse.step(1. / 60., true, kick, &[kick; gpui::stage::BANDS], false);
-            let now = Now { dt: 1. / 60., real: 1. / 60., pos, heard: pos, script: &script, grid, line: script.lead_at(pos), title: false, text_box: None, calm: false };
+            let now = Now { dt: 1. / 60., real: 1. / 60., pos, heard: pos, script: &script, grid, line: script.lead_at(pos), title: false, text_box: None, calm: false, dials: Dials::of(&Default::default()) };
             cut.step(reel, &now, &mut pulse);
             if cut.show.cut[0] > before {
                 cuts.push(pos);
@@ -315,7 +313,7 @@ mod tests {
     #[test]
     fn ballads_are_cut_slowly_and_rage_is_not() {
         let most = |heat| run(&STORM, &grid(heat), 0., 60.).1.len();
-        let slow = run(&TIDE, &grid(0.05), 0., 60.).1;
+        let slow = run(&WET_PAINT, &grid(0.05), 0., 60.).1;
         assert!(slow.len() <= 6 && slow.windows(2).all(|w| w[1] - w[0] > 9.), "{slow:?}");
         assert!(most(1.) > most(0.) + 2);
     }
@@ -334,7 +332,7 @@ mod tests {
         let before = cut.show.pace[1];
         for i in 0..120 {
             let pos = 33.37 + i as f64 / 60.;
-            cut.step(&STORM, &Now { dt: 1. / 60., real: 1. / 60., pos, heard: pos, script: &script, grid: &g, line: None, title: false, text_box: None, calm: false }, &mut pulse);
+            cut.step(&STORM, &Now { dt: 1. / 60., real: 1. / 60., pos, heard: pos, script: &script, grid: &g, line: None, title: false, text_box: None, calm: false, dials: Dials::of(&Default::default()) }, &mut pulse);
             if i == 0 {
                 assert!((cut.show.pace[1] - before).abs() < 0.2);
             }

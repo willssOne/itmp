@@ -17,7 +17,9 @@ use super::kinetic;
 use super::paper::{self, Desk};
 use super::show::{smooth, Show, Title};
 use super::tempo::{Cut, Grid, Now, CALM};
+use super::tune::{self, Dials, Letters};
 use super::{Card, Cine, Tick, DISSOLVE};
+use crate::cache::CineTune;
 use crate::dna::{self, SongDna};
 
 /// The longest a song's analysis is waited for before a film is picked without it.
@@ -62,6 +64,7 @@ struct Frozen {
     floor: f32,
     bars: f32,
     look: String,
+    tune: CineTune,
     style: Option<Style>,
     asleep: f32,
     fade: f32,
@@ -111,6 +114,8 @@ pub struct Projector {
     /// What should be on, if it isn't yet, and for how long already.
     due: Option<(&'static Reel, f32)>,
     desks: Vec<(Cast, Desk, f32)>,
+    /// The settings of this frame.
+    tune: CineTune,
 }
 
 /// Who paints the words of a film's frame.
@@ -134,6 +139,9 @@ pub struct Asked {
     pub scene: Option<Picture>,
     pub style: Option<Style>,
     pub look: String,
+    pub letters: Letters,
+    pub dials: Dials,
+    pub tune: CineTune,
 }
 
 impl Projector {
@@ -144,6 +152,11 @@ impl Projector {
     /// Forgets the song. The film goes on until the new song's can start.
     pub fn new_song(&mut self) {
         (self.cast, self.song_up) = (None, 0.);
+    }
+
+    /// Has Auto choose its scenes again.
+    pub fn recast(&mut self) {
+        self.cast = None;
     }
 
     pub fn close(&mut self, window: &mut Window) {
@@ -195,6 +208,7 @@ impl Cine {
     pub(super) fn wanted(&mut self, tick: &Tick, asked: &Asked, lyrics_known: bool) -> Option<Picture> {
         let films = &mut self.films;
         films.song_up += tick.dt;
+        films.tune.clone_from(&asked.tune);
         let known = films.songs.get(&self.song);
         let key = (self.script_key, known.is_some_and(|d| d.is_some()));
         if films.grid_key != Some(key) {
@@ -212,7 +226,7 @@ impl Cine {
             return asked.scene.filter(|_| settled);
         }
         if films.cast.is_none() && settled && (lyrics_known || films.song_up > LYRICS) {
-            films.cast = Some(director::cast(self.seed, films.grid.heat));
+            films.cast = Some(director::cast(self.seed, films.grid.heat, &asked.tune.skip));
         }
         let cast = films.cast?;
         let reel = cast[director::auto_scene(self.script.section_at(tick.pos), &self.script.sections, tick.heard)];
@@ -338,6 +352,7 @@ impl Cine {
             leaving: None,
             title: None,
             shot: 1,
+            knobs: tune::knobs(&self.films.tune, reel),
         };
         let (key, script, len) = (self.script_key, self.script.clone(), tick.len);
         let desk = self.films.desk(reel.cast);
@@ -378,6 +393,7 @@ impl Cine {
             floor: tick.floor,
             bars: tick.bars,
             look: asked.look.clone(),
+            tune: asked.tune.clone(),
             style: asked.style,
             asleep,
             fade: tick.fade,
@@ -402,7 +418,7 @@ impl Cine {
             still = run.frozen.as_ref() == Some(&frozen) && run.stir == 0. && !run.cut.is_settling();
             if run.frozen.as_ref() != Some(&frozen) {
                 // The words moved on: the scene gets some time to follow them.
-                let moved = |f: &Frozen| f.pos != frozen.pos || f.style != frozen.style || f.size != frozen.size || f.script != frozen.script;
+                let moved = |f: &Frozen| f.pos != frozen.pos || f.tune != frozen.tune || f.style != frozen.style || f.size != frozen.size || f.script != frozen.script;
                 if run.frozen.as_ref().is_some_and(moved) {
                     run.stir = STIR;
                 }
@@ -418,7 +434,7 @@ impl Cine {
         let mut words = Words::None;
         match reel.cast {
             Cast::Type => {
-                let show = self.show(window, tick, asked.style, Some(&reel.letters), cold, card, run.art.tint());
+                let show = self.show(window, tick, asked.style, asked.letters, Some(&reel.letters), cold, card, run.art.tint());
                 run.text_box = show.text_box(tick.w, tick.h);
                 words = Words::Type(show);
             }
@@ -435,7 +451,9 @@ impl Cine {
             title: card.is_some(),
             text_box: run.text_box,
             calm: tick.calm,
+            dials: asked.dials,
         };
+        run.cut.show.knobs = tune::knobs(&asked.tune, reel);
         run.cut.step(reel, &now, &mut self.pulse);
         let mut cards = Vec::new();
         if reel.is_paper() {
@@ -449,6 +467,7 @@ impl Cine {
                 leaving: self.leaving.filter(|_| tick.playing).map(|(i, age)| (i, age as f64)),
                 title: card.map(|c| if tick.playing { c.clock } else { c.clock.max(2.) } as f64),
                 shot: run.cut.show.cut[0] as i64,
+                knobs: run.cut.show.knobs,
             };
             let (key, script) = (self.script_key, self.script.clone());
             let desk = self.films.desk(reel.cast);
@@ -457,7 +476,7 @@ impl Cine {
             (cards, run.text_box, run.cut.show.notes) = (posed.cards, posed.text_box, posed.notes);
         }
 
-        let mut camera = run.cut.camera(reel, &asked.look, &self.pulse, tick.calm);
+        let mut camera = run.cut.camera(reel, &asked.look, &self.pulse, tick.calm, &asked.dials);
         camera.saturation *= 1. - 0.45 * asleep;
         camera.vignette = (camera.vignette + 0.2 * asleep).min(1.);
         camera.exposure *= 1. - 0.22 * asleep;

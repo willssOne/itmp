@@ -25,6 +25,7 @@ mod poster;
 mod projector;
 mod show;
 mod tempo;
+mod tune;
 mod words;
 mod xerox;
 
@@ -33,6 +34,7 @@ use director::{Picture, Style};
 use kinetic::{Beat, Block, Face, Lettering, Room, Row, Setting};
 use projector::{Asked, Projector};
 use show::{smooth, Corner, Line, Rolling, Show, Title, Voice};
+use tune::{Dials, Letters};
 use words::Script;
 
 /// Seconds one scene takes to dissolve into the next.
@@ -90,6 +92,8 @@ impl Flow {
 
 pub(super) struct Cine {
     pub arts: art::ArtStore,
+    /// The song's art as it was last shown.
+    worn: Option<(String, Arc<Art>)>,
     plate: Plate,
     dock: dock::Dock,
     films: Projector,
@@ -192,6 +196,7 @@ impl Cine {
     pub fn new() -> Self {
         Self {
             arts: Default::default(),
+            worn: None,
             plate: Default::default(),
             dock: Default::default(),
             films: Default::default(),
@@ -234,12 +239,12 @@ impl Cine {
         self.films.close(window);
         let arts = std::mem::take(&mut self.arts);
         let films = Projector::knowing(std::mem::take(&mut self.films.songs));
-        *self = Self { arts, films, speed: self.speed, ..Self::new() };
+        *self = Self { arts, films, speed: self.speed, dock: std::mem::take(&mut self.dock).kept(), ..Self::new() };
     }
 
     /// Height of the controls on screen, from the bottom of the window.
     pub fn controls_h(&self) -> f32 {
-        self.dock.shown * (dock::DOCK_H + dock::panel_h(self.size[0]) * self.dock.panel)
+        self.dock.shown * (dock::DOCK_H + self.dock.panel_h() * self.dock.panel)
     }
 
     /// Whether the Full Player's backdrop has anything to animate.
@@ -291,17 +296,22 @@ impl Cine {
 
     /// The words of this frame: for a film if there is a `lettering`, or for a stage.
     #[allow(clippy::too_many_arguments)]
-    fn show(&mut self, window: &Window, tick: &Tick, pick: Option<Style>, lettering: Option<&'static Lettering>, cold: bool, card: Option<&Card>, tint: gpui::Hsla) -> Show {
+    fn show(&mut self, window: &Window, tick: &Tick, pick: Option<Style>, letters: Letters, lettering: Option<&'static Lettering>, cold: bool, card: Option<&Card>, tint: gpui::Hsla) -> Show {
         let script = self.script.clone();
         let room = tick.room(lettering.is_some_and(|l| l.fixed));
         let seed = self.seed;
         let style_of = |i: usize| {
             let hook = script.leads[i].hook;
-            pick.unwrap_or_else(|| lettering.map_or_else(|| director::auto_style(seed, hook), |l| l.style(hook, cold)))
+            match (pick, lettering) {
+                (Some(style), Some(l)) => l.nearest(style),
+                (Some(style), None) => style,
+                (None, Some(l)) => l.style(hook, cold),
+                (None, None) => director::auto_style(seed, hook),
+            }
         };
         let set_of = |i: usize| {
             let (style, lead) = (style_of(i), &script.leads[i]);
-            lettering.map_or_else(|| Setting::of(style, lead, room), |l| l.setting(style, lead, cold, room))
+            letters.set(lettering.map_or_else(|| Setting::of(style, lead, room), |l| l.setting(style, lead, cold, room)), room)
         };
         let m = &self.pulse.motion;
         let mut show = Show {
@@ -312,13 +322,14 @@ impl Cine {
                 beat: m.beat,
                 bass: m.bass,
                 white: gpui::rgb(lettering.map_or(0xffffff, |l| l.white)).into(),
-                tint,
+                tint: lettering.and_then(|l| l.tint).map_or(tint, |c| gpui::rgb(c).into()),
                 leaving: None,
                 still: tick.calm,
                 filmed: lettering.is_some(),
             },
             room,
             lettering,
+            letters,
             cold,
             line: None,
             leaving: None,
@@ -337,7 +348,7 @@ impl Cine {
             show.leaving = Some(Line { i, style: style_of(i), block: self.block(window, i, &set_of(i)), gone: age / leave });
         }
 
-        let voices: Vec<_> = script.backing.iter().enumerate().filter(|(_, p)| p.start <= tick.pos && tick.pos < p.finish).collect();
+        let voices: Vec<_> = script.backing.iter().enumerate().filter(|(_, p)| !letters.solo && p.start <= tick.pos && tick.pos < p.finish).collect();
 
         // Flow keeps the lines around the current one on screen, and scrolls to the next line
         // as soon as this one is over.
@@ -387,13 +398,14 @@ impl Cine {
 
         // Backing vocals sing in a band of their own under the lead.
         for (i, p) in voices {
-            let size = show::voice_size(lettering, p.lanes, room);
+            let size = show::voice_size(lettering, p.lanes, room) * letters.size().min(1.2);
             let row = self.row((i, size.to_bits()), || kinetic::row(window, &p.words, Face::Serif, size, room.w * 0.8, true));
             show.backing.push(Voice { row, lane: p.lane, lanes: p.lanes, fade: smooth(((p.finish - tick.pos) / 0.28) as f32) });
         }
 
         if let Some(card) = card {
             let set = lettering.map_or_else(|| Setting::of(Style::Float, &words::Lead::spoken(&card.title, 0., 0.), room), |l| Title::setting(l, room));
+            let set = letters.set(set, room);
             show.title = Some((self.title(window, card, &set, 44. * room.scale), card.clock, card.fade));
         }
 
@@ -412,7 +424,7 @@ impl Cine {
     fn plain(&mut self) -> Arc<Art> {
         let on = self.films.on.as_ref().and_then(|r| r.plain_art(&self.song));
         let staged = || self.takes.last().filter(|t| t.key == self.song && t.art.image.is_none()).map(|t| t.art.clone());
-        on.or_else(staged).unwrap_or_else(|| Arc::new(Art::plain(self.seed as u32)))
+        on.or_else(staged).unwrap_or_else(|| Arc::new(Art::plain(self.seed as u32, "")))
     }
 
     /// Lowers the resolution when frames come late, and tries a higher one again much later.
@@ -444,8 +456,11 @@ fn toward(from: &mut f32, to: f32, dt: f32, rate: f32) {
 impl Player {
     /// Entering or leaving Cinema. Entering makes the window fullscreen unless it already is;
     /// leaving only undoes a fullscreen that Cinema made.
-    pub(super) fn cine_switch(&mut self, cinema: bool, window: &mut Window) {
+    pub(super) fn cine_switch(&mut self, cinema: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.was_cinema = cinema;
+        if cinema {
+            kinetic::load_faces(cx);
+        }
         self.cine.wrap(window);
         if cinema {
             if !window.is_fullscreen() {
@@ -483,9 +498,9 @@ impl Player {
         if !gpui::stage::supported() {
             return None;
         }
-        self.load_cine_art(file, cx);
+        self.load_cine_art(file, "", cx);
         self.cine.arts.sweep(window);
-        let key = art::art_key(&self.eng, file);
+        let key = art::art_key(&self.eng, file, "");
         let fresh = if self.cine.plate.key == key { None } else { self.cine.arts.get(&key) };
         let (playing, bass) = (self.is_playing(), self.eng.viz.bass);
         let plate = &mut self.cine.plate;
@@ -550,7 +565,16 @@ impl Player {
         let vp = window.viewport_size();
         let (vw, vh) = (f32::from(vp.width).max(1.), f32::from(vp.height).max(1.));
         let ui = &self.eng.lib.ui;
-        let asked = Asked { scene: director::fixed_scene(&ui.cine_scene), style: director::fixed_style(&ui.cine_style), look: ui.cine_look.clone() };
+        let tune = self.cine.dock.tune(&ui.cine);
+        let asked = Asked {
+            scene: director::fixed_scene(&ui.cine_scene),
+            style: director::fixed_style(&ui.cine_style),
+            look: ui.cine_look.clone(),
+            letters: Letters::of(&tune),
+            dials: Dials::of(&tune),
+            tune,
+        };
+        let wordless = director::is_wordless(&ui.cine_style);
         let wide = ui.cine_wide;
 
         // --- the song --- //
@@ -566,7 +590,7 @@ impl Player {
         // Lyrics of the last song can linger for a moment.
         let lyrics_known = self.eng.lrc_file.as_deref() == Some(file.as_str());
         let current = lyrics_known || self.eng.lrc_file.is_none();
-        let lines: &[_] = if current && !file.is_empty() { &self.eng.lrc_lines } else { &[] };
+        let lines: &[_] = if current && !file.is_empty() && !wordless { &self.eng.lrc_lines } else { &[] };
         let key = words::fingerprint(Some(&file), lines, dur);
         if key != self.cine.script_key {
             self.cine.script_key = key;
@@ -575,12 +599,13 @@ impl Player {
             self.cine.rows.clear();
             (self.cine.lead, self.cine.leaving) = (None, None);
         }
-        let art_key = art::art_key(&self.eng, &file);
-        self.load_cine_art(&file, cx);
+        let dye = tune::dye(&asked.tune);
+        let art_key = art::art_key(&self.eng, &file, dye);
+        self.load_cine_art(&file, dye, cx);
         self.load_cine_dna(&file, cx);
         if let Some(next) = self.cine_next() {
             if self.cine.arts.has(&art_key) {
-                self.load_cine_art(&next, cx);
+                self.load_cine_art(&next, dye, cx);
             }
             self.load_cine_dna(&next, cx);
         }
@@ -633,7 +658,10 @@ impl Player {
         // --- the picture --- //
         let art = cine.arts.get(&art_key);
         let ready = art.is_some() || file.is_empty() || cine.song_age.max(cine.age.min(cine.song_age + 0.8)) > 0.8;
-        let art = art.or_else(|| ready.then(|| cine.plain()));
+        // The cover in other colours takes a moment: until it's there it stays as it was.
+        let same = cine.worn.as_ref().filter(|(f, _)| *f == file).map(|w| w.1.clone());
+        let art = art.or(same).or_else(|| ready.then(|| cine.plain()));
+        cine.worn = art.clone().filter(|a| a.image.is_some()).map(|a| (file.clone(), a));
         let wanted = cine.wanted(&tick, &asked, lyrics_known);
         let song = (title.as_str(), artist.as_str());
         let next = cine.change_film(wanted, art.as_ref(), &tick, song, window);
@@ -644,7 +672,7 @@ impl Player {
             // The scene changes at most once a dissolve, so skipping around doesn't stack them up.
             if fresh && top.is_none_or(|t| t.age > DISSOLVE * 0.6) {
                 let first = cine.takes.is_empty();
-                cine.takes.push(Take { scene, key: art_key, art, age: if first { DISSOLVE } else { 0. } });
+                cine.takes.push(Take { scene, key: art_key.clone(), art, age: if first { DISSOLVE } else { 0. } });
                 cine.next_shot(first);
                 if !first {
                     cine.pulse.cut(section.is_some_and(|(_, s)| s.part == words::Part::Hook), 1.);
@@ -682,7 +710,7 @@ impl Player {
         let first = script.leads.first().map(|l| l.start);
         let until = first.map_or(f64::MAX, |f| f - pos - 0.7);
         let opening = heard < 20. && first.is_none_or(|f| f - cine.song_from > 2.6);
-        let named = !title.is_empty() && !file.is_empty() && cine.song_age < TITLE + 1.;
+        let named = !asked.tune.untitled && !title.is_empty() && !file.is_empty() && cine.song_age < TITLE + 1.;
         let card = Some(cine.song_age.min(cine.age)).filter(|c| named && opening && *c > 0. && tick.lead.is_none()).map(|clock| {
             let fade = smooth(until as f32 / 0.5).min(smooth((TITLE - clock) / 0.7));
             Card { title: title.clone(), artist: artist.clone(), clock, fade }
@@ -709,7 +737,7 @@ impl Player {
         let asleep = 1. - cine.pulse.flow;
         let show = (staged || !gpui::stage::supported()).then(|| {
             let tint = cine.takes.last().map_or(hsla(0., 0., 1., 1.), |t| t.art.tint());
-            cine.show(window, &tick, asked.style, None, false, card.as_ref(), tint)
+            cine.show(window, &tick, asked.style, asked.letters, None, false, card.as_ref(), tint)
         });
         let words_up = show.as_ref().is_some_and(|s| s.is_up());
         toward(&mut cine.focus, if words_up { 0. } else { 1. }, dt, 2.2);
@@ -722,6 +750,7 @@ impl Player {
             shot[2] *= 1. + 0.012 * cine.shot_age.min(14.);
         }
         let mut lens = director::lens(&asked.look, &cine.pulse, hook, calm);
+        asked.dials.stage(&mut lens);
         lens.saturation *= 1. - 0.45 * asleep;
         lens.vignette = (lens.vignette + 0.2 * asleep).min(1.);
         lens.letterbox = tick.bars;
@@ -744,7 +773,7 @@ impl Player {
                 })
                 .collect(),
             quality: sharpness * (PIXELS / device).sqrt().min(1.) * cine.speed,
-            dim: 0.22 * asleep,
+            dim: (0.22 * asleep).max(asked.dials.dim()),
             opacity: 1.,
         };
 
@@ -793,7 +822,7 @@ impl Player {
             layers.push(canvas(|_, _, _| {}, paint).absolute().size_full().into_any_element());
         }
         if let Some((corner, clock, fade)) = corner {
-            let tint = self.cine.arts.get(&art::art_key(&self.eng, &file)).map_or(hsla(0., 0., 1., 1.), |a| a.tint());
+            let tint = self.cine.arts.get(&art_key).map_or(hsla(0., 0., 1., 1.), |a| a.tint());
             let beat = Beat { pos, time: 0., beat: 0., bass: 0., white: gpui::white(), tint, leaving: None, still: calm, filmed: false };
             let room = tick.room(false);
             layers.push(canvas(|_, _, _| {}, move |b, _, window, cx| corner.paint(b, room, clock, fade, beat, window, cx)).absolute().size_full().into_any_element());

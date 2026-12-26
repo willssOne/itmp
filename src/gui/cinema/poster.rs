@@ -72,6 +72,17 @@ fn inks_of(palette: &[[f32; 3]; 5]) -> Inks {
     Inks { a, b }
 }
 
+/// The inks picked for the scene: the cover's, or a printer's favourites.
+fn inks_for(palette: &[[f32; 3]; 5], pick: f32) -> Inks {
+    match pick as i64 {
+        1 => Inks { a: hex(0xd8150f), b: BLACK },
+        2 => Inks { a: hex(0xc6f000), b: hex(0xff2a86) },
+        3 => Inks { a: hex(0x1a3fd4), b: hex(0xff5a0a) },
+        4 => Inks { a: hex(0xb9b6ae), b: BLACK },
+        _ => inks_of(palette),
+    }
+}
+
 /// Paper, print and the second plate.
 #[derive(Clone, Copy)]
 struct Scheme {
@@ -116,7 +127,7 @@ struct Art {
 impl Art {
     /// The part of every key that names the cover, the picture and the song.
     fn tag(&self) -> String {
-        format!("{}:{}x{}:{}\u{1}{}", self.cover.id, self.w.round(), self.h.round(), self.title, self.artist)
+        format!("{}:{:?}{:?}:{}x{}:{}\u{1}{}", self.cover.id, self.inks.a, self.inks.b, self.w.round(), self.h.round(), self.title, self.artist)
     }
 }
 
@@ -1264,7 +1275,7 @@ pub fn paint(m: &Moment, press: &mut Press) -> Paste {
         let s = s.trim();
         if s.is_empty() { or.into() } else { s.to_uppercase().into() }
     };
-    let art = Art { cover: m.cover.clone(), inks: inks_of(&m.cover.palette), title: upper(&song.title, "UNTITLED"), artist: upper(&song.artist, "PEAR"), w, h };
+    let art = Art { cover: m.cover.clone(), inks: inks_for(&m.cover.palette, m.knobs[0]), title: upper(&song.title, "UNTITLED"), artist: upper(&song.artist, "PEAR"), w, h };
     let pi = pose(t);
     // Which line is up, and where we are in the song.
     let li = song.lines.iter().rposition(|l| pose(l.start - 0.12) <= pi);

@@ -58,15 +58,30 @@ const fn stage(key: &'static str, scene: StageScene, name: &'static str, icon: &
 }
 
 /// "auto" first, then the films, then the scenes from before them.
-pub static SCENES: [Choice; 18] = [
+pub static SCENES: [Choice; 33] = [
     choice("auto", "Auto", "sparkles"),
     film(&films::STORM, "Storm", "zap"),
-    film(&films::TIDE, "Tide", "wave"),
     film(&films::NIGHT_DRIVE, "Night Drive", "gauge"),
     film(&films::MERCURY, "Mercury", "theme-chip"),
     film(&films::BROADCAST, "Broadcast", "radio"),
     film(&films::SWARM, "Swarm", "viz-stars"),
     film(&films::XEROX, "Xerox", "copy"),
+    film(&films::SCANNER, "Scanner", "sliders"),
+    film(&films::MANGA, "Manga", "lyrics"),
+    film(&films::CONTACT_SHEET, "Contact Sheet", "film"),
+    film(&films::CATHEDRAL, "Cathedral", "theme-rose"),
+    film(&films::ICED, "Iced", "theme-gem"),
+    film(&films::STITCH, "Stitch", "pencil"),
+    film(&films::BURN, "Burn", "theme-sunset"),
+    film(&films::DEPARTURES, "Departures", "grid"),
+    film(&films::LAST_TRAIN, "Last Train", "film"),
+    film(&films::HEAT_VISION, "Heat Vision", "eye"),
+    film(&films::EVENT_HORIZON, "Event Horizon", "disc"),
+    film(&films::SHATTER, "Shatter", "theme-snow"),
+    film(&films::NOIR_ROOM, "Noir", "moon"),
+    film(&films::MARBLE, "Marble", "theme-mono"),
+    film(&films::DUNES, "Dunes", "theme-sunset"),
+    film(&films::MEGACITY, "Megacity", "theme-city"),
     film(&films::WET_PAINT, "Wet Paint", "palette"),
     film(&films::FLY_POSTER, "Fly Poster", "album"),
     stage("footage", StageScene::Footage, "Footage", "film"),
@@ -80,15 +95,19 @@ pub static SCENES: [Choice; 18] = [
 ];
 
 /// Where the older scenes start in [`SCENES`].
-pub const OLDER: usize = 10;
+pub const OLDER: usize = 25;
 
-pub const STYLES: [Choice; 6] = [
+pub const STYLES: [Choice; 10] = [
     choice("auto", "Auto", "sparkles"),
     choice("pop", "Pop", "mic"),
     choice("slam", "Slam", "zap"),
     choice("flow", "Flow", "lyrics"),
     choice("float", "Float", "wave"),
     choice("type", "Type", "command"),
+    choice("solo", "One word", "mic"),
+    choice("karaoke", "Karaoke", "mic-artist"),
+    choice("echo", "Echo", "copy"),
+    choice("none", "Off", "eye-off"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,19 +122,32 @@ pub enum Style {
     Float,
     /// Typed out like a caption.
     Type,
+    /// One word at a time, as large as it gets.
+    Solo,
+    /// The whole line at once, filling up as it is sung.
+    Karaoke,
+    /// Pop with copies of itself trailing behind.
+    Echo,
     /// Just there, for scenes that move the words themselves. Not in the picker.
     Still,
 }
 
-const STYLE_ORDER: [Style; 5] = [Style::Pop, Style::Slam, Style::Flow, Style::Float, Style::Type];
+const STYLE_ORDER: [Style; 8] = [Style::Pop, Style::Slam, Style::Flow, Style::Float, Style::Type, Style::Solo, Style::Karaoke, Style::Echo];
 
-pub const LOOKS: [Choice; 6] = [
+pub const LOOKS: [Choice; 13] = [
     choice("auto", "Auto", "sparkles"),
     choice("film", "Film", "film"),
     choice("clean", "Clean", "eye"),
     choice("dream", "Dream", "moon"),
     choice("vhs", "VHS", "radio"),
     choice("noir", "Noir", "theme-mono"),
+    choice("anamorphic", "Anamorphic", "minus"),
+    choice("neon", "Neon", "zap"),
+    choice("golden", "Golden", "theme-sunset"),
+    choice("cold", "Cold", "theme-snow"),
+    choice("faded", "Faded", "clock"),
+    choice("bleach", "Bleach", "theme-gem"),
+    choice("home", "Home video", "film"),
 ];
 
 /// Position of a saved choice; the first one if it isn't known (any more).
@@ -129,7 +161,12 @@ pub fn fixed_scene(key: &str) -> Option<Picture> {
 }
 
 pub fn fixed_style(key: &str) -> Option<Style> {
-    index(&STYLES, key).checked_sub(1).map(|i| STYLE_ORDER[i])
+    index(&STYLES, key).checked_sub(1).and_then(|i| STYLE_ORDER.get(i).copied())
+}
+
+/// Whether the words were turned off.
+pub fn is_wordless(key: &str) -> bool {
+    key == "none"
 }
 
 /// Share of the window's pixels each scene is drawn at: soft ones don't show the difference.
@@ -148,26 +185,61 @@ const STAY: f64 = 42.;
 pub const LEAST: f32 = 10.;
 
 /// The scenes Auto films a song in: one for the verses, one for the hooks, and one for the later
-/// verses. A ballad is one long shot of a single scene.
-pub fn cast(seed: u64, heat: f32) -> [&'static Reel; 3] {
+/// verses. A ballad is one long shot of a single scene. Scenes in `skip` are left out, unless that
+/// is all of them.
+pub fn cast(seed: u64, heat: f32, skip: &[String]) -> [&'static Reel; 3] {
     use films::*;
-    static CALMER: [&Reel; 4] = [&TIDE, &STORM, &NIGHT_DRIVE, &WET_PAINT];
-    static CASTS: [[&Reel; 3]; 9] = [
+    static CALMER: [&Reel; 9] = [&EVENT_HORIZON, &NOIR_ROOM, &STORM, &NIGHT_DRIVE, &WET_PAINT, &CATHEDRAL, &BURN, &STITCH, &CONTACT_SHEET];
+    static CASTS: [[&Reel; 3]; 24] = [
         [&STORM, &BROADCAST, &NIGHT_DRIVE],
-        [&NIGHT_DRIVE, &SWARM, &MERCURY],
-        [&XEROX, &WET_PAINT, &STORM],
-        [&MERCURY, &STORM, &FLY_POSTER],
-        [&BROADCAST, &MERCURY, &WET_PAINT],
-        [&WET_PAINT, &XEROX, &BROADCAST],
-        [&FLY_POSTER, &SWARM, &XEROX],
-        [&SWARM, &MERCURY, &FLY_POSTER],
-        [&NIGHT_DRIVE, &FLY_POSTER, &SWARM],
+        [&NIGHT_DRIVE, &SWARM, &ICED],
+        [&XEROX, &MANGA, &STORM],
+        [&MERCURY, &BURN, &FLY_POSTER],
+        [&ICED, &MERCURY, &WET_PAINT],
+        [&MANGA, &XEROX, &BROADCAST],
+        [&FLY_POSTER, &SCANNER, &XEROX],
+        [&SCANNER, &SWARM, &CONTACT_SHEET],
+        [&CONTACT_SHEET, &DEPARTURES, &SCANNER],
+        [&CATHEDRAL, &STORM, &STITCH],
+        [&STITCH, &BROADCAST, &MANGA],
+        [&BURN, &ICED, &SWARM],
+        [&DEPARTURES, &CATHEDRAL, &MERCURY],
+        [&WET_PAINT, &NIGHT_DRIVE, &CATHEDRAL],
+        [&NIGHT_DRIVE, &MERCURY, &DEPARTURES],
+        [&STITCH, &FLY_POSTER, &BURN],
+        [&EVENT_HORIZON, &NIGHT_DRIVE, &MARBLE],
+        [&SHATTER, &NOIR_ROOM, &HEAT_VISION],
+        [&LAST_TRAIN, &ICED, &EVENT_HORIZON],
+        [&MARBLE, &SHATTER, &CATHEDRAL],
+        [&HEAT_VISION, &LAST_TRAIN, &SCANNER],
+        [&NOIR_ROOM, &BURN, &SHATTER],
+        [&DUNES, &MEGACITY, &EVENT_HORIZON],
+        [&MEGACITY, &LAST_TRAIN, &DUNES],
     ];
     let pick = |n: usize| ((seed >> 5) % n as u64) as usize;
+    let wanted = |r: &&'static Reel| !skip.iter().any(|s| s == r.key());
+    let all: Vec<&'static Reel> = SCENES[..OLDER]
+        .iter()
+        .filter_map(|c| match c.picture {
+            Some(Picture::Reel(reel)) => Some(reel),
+            _ => None,
+        })
+        .filter(wanted)
+        .collect();
     if heat < tempo::CALM {
-        return [CALMER[pick(CALMER.len())]; 3];
+        let calmer: Vec<_> = CALMER.into_iter().filter(wanted).collect();
+        let from = if calmer.is_empty() { &all } else { &calmer };
+        return [from.get(pick(from.len().max(1))).copied().unwrap_or(CALMER[pick(CALMER.len())]); 3];
     }
-    CASTS[pick(CASTS.len())]
+    let mut out = CASTS[pick(CASTS.len())];
+    for i in 0..3 {
+        if !all.is_empty() && !wanted(&out[i]) {
+            // Someone who isn't in it yet, if there is anyone.
+            let free: Vec<_> = all.iter().filter(|r| out.iter().all(|o| o.key() != r.key())).collect();
+            out[i] = if free.is_empty() { all[i % all.len()] } else { free[pick(free.len())] };
+        }
+    }
+    out
 }
 
 /// Which of the [`cast`] films the song at `pos`. Songs without lyrics move on every `STAY` seconds.
@@ -336,6 +408,13 @@ pub fn lens(look: &str, pulse: &Pulse, hook: bool, calm: bool) -> Lens {
         "dream" => Lens { bloom: 0.95, vignette: 0.35, saturation: 1.1, contrast: 0.95, aberration: 0.0012, grain: 0.18, warmth: 0.25, ..Default::default() },
         "vhs" => Lens { bloom: 0.5, vignette: 0.45, vhs: 1., saturation: 1.22, contrast: 0.96, grain: 0.5, ..Default::default() },
         "noir" => Lens { bloom: 0.42, vignette: 0.75, saturation: 0., contrast: 1.16, grain: 0.75, ..Default::default() },
+        "anamorphic" => Lens { bloom: 0.7, vignette: 0.45, grain: 0.3, warmth: 0.15, aberration: 0.0022, contrast: 1.08, saturation: 1.1, ..Default::default() },
+        "neon" => Lens { bloom: 1., vignette: 0.4, grain: 0.12, aberration: 0.0016, contrast: 1.1, saturation: 1.5, ..Default::default() },
+        "golden" => Lens { bloom: 0.75, vignette: 0.4, grain: 0.28, warmth: 1.1, contrast: 1.02, saturation: 1.05, ..Default::default() },
+        "cold" => Lens { bloom: 0.45, vignette: 0.5, grain: 0.3, warmth: -0.9, contrast: 1.08, saturation: 0.85, ..Default::default() },
+        "faded" => Lens { bloom: 0.5, vignette: 0.3, grain: 0.5, warmth: 0.6, contrast: 0.8, saturation: 0.75, ..Default::default() },
+        "bleach" => Lens { bloom: 0.4, vignette: 0.55, grain: 0.6, warmth: 0.1, contrast: 1.3, saturation: 0.45, ..Default::default() },
+        "home" => Lens { bloom: 0.6, vignette: 0.6, grain: 0.95, warmth: 0.85, aberration: 0.0018, vhs: 0.25, contrast: 0.94, saturation: 1.15, ..Default::default() },
         _ => Lens { bloom: 0.45, vignette: 0.5, grain: 0.36, warmth: 0.5, aberration: 0.0009, contrast: 1.07, saturation: 1.1, ..Default::default() },
     };
     if calm {
@@ -360,7 +439,7 @@ mod tests {
 
     #[test]
     fn unknown_choices_fall_back() {
-        assert!(fixed_scene("auto").is_none() && fixed_scene("from-the-future").is_none() && fixed_scene("arena").is_none());
+        assert!(fixed_scene("auto").is_none() && fixed_scene("from-the-future").is_none() && fixed_scene("arena").is_none() && fixed_scene("tide").is_none());
         assert!(fixed_scene("rain") == Some(Picture::Stage(StageScene::Rain)));
         assert!(fixed_scene("kaleido") == Some(Picture::Stage(StageScene::Kaleido)));
         assert!(fixed_scene("poster") == Some(Picture::Reel(&films::FLY_POSTER)));
@@ -384,10 +463,29 @@ mod tests {
         let at = |i: usize| auto_scene(Some((i, song[i])), &song, song[i].start + 1.);
         assert_eq!([0, 1, 2, 3, 4].map(at), [0, 0, 1, 2, 1]);
         assert_ne!(auto_scene(None, &[], 1.), auto_scene(None, &[], STAY + 1.));
+        let casts: Vec<_> = (0..64).flat_map(|s| cast(s << 5, 0.9, &[])).map(|r| r.key()).collect();
+        assert!(SCENES[1..OLDER].iter().all(|c| casts.contains(&c.key)), "Auto never shows one of the scenes");
         for seed in (0..40).map(|s| s << 5) {
-            let hot = cast(seed, 0.9);
+            let hot = cast(seed, 0.9, &[]);
             assert!(hot[0].key() != hot[1].key() && hot[1].key() != hot[2].key() && hot[0].key() != hot[2].key());
-            assert!(cast(seed, 0.1).iter().all(|r| r.key() == cast(seed, 0.1)[0].key()));
+            assert!(cast(seed, 0.1, &[]).iter().all(|r| r.key() == cast(seed, 0.1, &[])[0].key()));
+        }
+    }
+
+    #[test]
+    fn auto_leaves_out_what_it_was_told_to() {
+        let names = |keep: usize| SCENES[1 + keep..OLDER].iter().map(|c| c.key.to_string()).collect::<Vec<_>>();
+        for seed in (0..60).map(|s| s << 5) {
+            for keep in 1..5 {
+                let skip = names(keep);
+                for heat in [0.1, 0.9] {
+                    let cast = cast(seed, heat, &skip);
+                    assert!(cast.iter().all(|r| !skip.contains(&r.key().to_string())), "{seed} {keep}");
+                    assert!(keep < 3 || heat < 0.5 || cast[0].key() != cast[1].key());
+                }
+            }
+            // Leaving out everything is the same as nothing.
+            assert_eq!(cast(seed, 0.9, &names(0)).map(|r| r.key()), cast(seed, 0.9, &[]).map(|r| r.key()));
         }
     }
 

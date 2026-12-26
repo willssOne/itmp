@@ -32,10 +32,12 @@ pub struct Art {
 
 impl Art {
     /// Colours alone, for songs without a cover.
-    pub fn plain(seed: u32) -> Self {
+    pub fn plain(seed: u32, dye: &str) -> Self {
         let turn = (seed % 360) as f32 / 360.;
         let tone = |h: f32, l: f32| lab_to_linear(lab(l, 0.13, h * std::f32::consts::TAU));
         let palette = [tone(turn, 0.68), tone(turn + 0.12, 0.6), tone(turn + 0.55, 0.62), tone(turn + 0.45, 0.42), tone(turn + 0.05, 0.3)];
+        let bytes = |v: f32| (v.clamp(0., 1.).powf(1. / 2.2) * 255.).round() as u8;
+        let palette = palette.map(|c| recoloured(c.map(bytes), dye).map(|v| (v as f32 / 255.).powf(2.2)));
         let cover = Arc::new(Cover { id: seed as u64, image: poster(&palette), palette });
         Self { image: None, soft: None, palette, points: vec![[0.5, 0.5]], cover }
     }
@@ -129,21 +131,21 @@ impl ArtStore {
 }
 
 impl Player {
-    /// Starts loading a song's art unless it's here or on its way.
-    pub(in crate::gui) fn load_cine_art(&mut self, file: &str, cx: &mut Context<Self>) {
-        let key = art_key(&self.eng, file);
+    /// Starts loading a song's art, dyed in one of [`super::tune::COLORS`], unless it's here or on its way.
+    pub(in crate::gui) fn load_cine_art(&mut self, file: &str, dye: &'static str, cx: &mut Context<Self>) {
+        let key = art_key(&self.eng, file, dye);
         let store = &mut self.cine.arts;
         if file.is_empty() || store.has(&key) || store.loading.is_some() {
             return;
         }
         store.loading = Some(key.clone());
         let cover = cover_path(&self.eng, file);
-        let work = cx.background_executor().spawn(async move { cover.as_deref().and_then(load) });
+        let work = cx.background_executor().spawn(async move { cover.as_deref().and_then(|c| load(c, dye)) });
         cx.spawn(async move |this, cx| {
             let art = work.await;
             let _ = this.update(cx, |p, cx| {
                 p.cine.arts.loading = None;
-                let art = art.unwrap_or_else(|| Art::plain(super::words::hash(&key) as u32));
+                let art = art.unwrap_or_else(|| Art::plain(super::words::hash(key.split('\n').next().unwrap_or_default()) as u32, dye));
                 p.cine.arts.put(key, art);
                 p.notify_root(cx);
             });
@@ -153,8 +155,9 @@ impl Player {
 }
 
 /// What a song's art is kept under: its cover, which it may share with its whole album.
-pub fn art_key(eng: &Engine, file: &str) -> String {
-    eng.lib.entries.get(file).and_then(|e| e.cover.clone()).unwrap_or_else(|| file.to_string())
+pub fn art_key(eng: &Engine, file: &str, dye: &str) -> String {
+    let own = eng.lib.entries.get(file).and_then(|e| e.cover.clone()).unwrap_or_else(|| file.to_string());
+    if dye.is_empty() { own } else { format!("{own}\n{dye}") }
 }
 
 fn cover_path(eng: &Engine, file: &str) -> Option<std::path::PathBuf> {
@@ -162,11 +165,12 @@ fn cover_path(eng: &Engine, file: &str) -> Option<std::path::PathBuf> {
     Some(eng.dir.join(cover))
 }
 
-fn load(path: &std::path::Path) -> Option<Art> {
+fn load(path: &std::path::Path, dye: &str) -> Option<Art> {
     use image::imageops::{blur, resize, FilterType};
     let img = crate::art::open_image(path)?;
     let img = if img.width().max(img.height()) > MAX_PX { img.resize(MAX_PX, MAX_PX, FilterType::Lanczos3) } else { img };
-    let sharp = img.to_rgba8();
+    let mut sharp = img.to_rgba8();
+    dyed(&mut sharp, dye);
     // Melted in two steps, so no blocks survive the enlargement.
     let small = blur(&resize(&sharp, 48, 48, FilterType::Triangle), 1.8);
     let soft = blur(&resize(&small, 192, 192, FilterType::CatmullRom), 2.6);
@@ -174,9 +178,56 @@ fn load(path: &std::path::Path) -> Option<Art> {
     let study = resize(&resize(&sharp, 192, 192, FilterType::Lanczos3), GRID as u32, GRID as u32, FilterType::Lanczos3);
     let labs: Vec<[f32; 3]> = study.pixels().map(|p| to_lab([p[0], p[1], p[2]])).collect();
     let palette = palette(&labs);
-    let id = super::words::hash(&path.to_string_lossy());
+    let id = super::words::hash(&format!("{}{dye}", path.to_string_lossy()));
     let cover = Arc::new(Cover { id, image: square(&sharp).unwrap_or_else(|| poster(&palette)), palette });
     Some(Art { palette, points: points(&labs), image: Some(texture(sharp)), soft: Some(texture(soft)), cover })
+}
+
+/// Changes a cover's colours the way [`super::tune::COLORS`] names them; its light and dark stay where they are.
+fn dyed(img: &mut RgbaImage, dye: &str) {
+    if dye.is_empty() {
+        return;
+    }
+    // Neighbouring pixels are often the same.
+    let mut last = ([0u8; 3], recoloured([0; 3], dye));
+    for p in img.pixels_mut() {
+        let rgb = [p[0], p[1], p[2]];
+        if last.0 != rgb {
+            last = (rgb, recoloured(rgb, dye));
+        }
+        p.0[..3].copy_from_slice(&last.1);
+    }
+}
+
+fn recoloured(rgb: [u8; 3], dye: &str) -> [u8; 3] {
+    use std::f32::consts::PI;
+    let c = to_lab(rgb);
+    let (l, own, h) = (c[0], chroma(&c), hue(&c));
+    let to = match dye {
+        "" => return rgb,
+        "negative" => return rgb.map(|v| 255 - v),
+        "red" => 0.45f32,
+        "orange" => 0.95,
+        "gold" => 1.5,
+        "green" => 2.5,
+        "teal" => 3.35,
+        "ice" => 4.05,
+        "blue" => 4.6,
+        "violet" => 5.1,
+        "pink" => 6.1,
+        _ => 0.,
+    };
+    let new = match dye {
+        "vivid" => lab(l, (own * 1.55).min(0.32), h),
+        "mono" => lab(l, 0., 0.),
+        "opposite" => lab(l, own, h + PI),
+        // One colour, with what is left of the others as shades of it.
+        _ => {
+            let full = 0.17 * (4. * l * (1. - l)).clamp(0., 1.).powf(0.7) * if dye == "ice" { 0.6 } else { 1. };
+            lab(l, full.max(own * 0.8), to + 0.32 * (h - to).sin() * (own / 0.1).min(1.))
+        }
+    };
+    lab_to_linear(new).map(|v| (v.powf(1. / 2.2) * 255.).round() as u8)
 }
 
 /// GPUI draws BGRA.
@@ -348,6 +399,31 @@ mod tests {
             for i in 0..3 {
                 assert!((back[i] - (rgb[i] as f32 / 255.).powf(2.2)).abs() < 0.02, "{rgb:?} {back:?}");
             }
+        }
+    }
+
+    #[test]
+    fn dyes_keep_the_light_and_change_the_colour() {
+        let grey = RgbaImage::from_pixel(1, 1, image::Rgba([120, 120, 120, 255]));
+        let teal = RgbaImage::from_pixel(1, 1, image::Rgba([20, 150, 140, 255]));
+        let with = |img: &RgbaImage, dye: &str| {
+            let mut img = img.clone();
+            dyed(&mut img, dye);
+            let p = img.get_pixel(0, 0);
+            [p[0], p[1], p[2]]
+        };
+        assert_eq!(with(&teal, ""), [20, 150, 140]);
+        assert_eq!(with(&teal, "negative"), [235, 105, 115]);
+        let mono = with(&teal, "mono");
+        assert!(mono[0].abs_diff(mono[1]) < 4 && mono[1].abs_diff(mono[2]) < 4, "{mono:?}");
+        for img in [&grey, &teal] {
+            let (red, green, blue) = (with(img, "red"), with(img, "green"), with(img, "blue"));
+            assert!(red[0] > red[1] && red[0] > red[2], "{red:?}");
+            assert!(green[1] > green[0] && green[1] > green[2], "{green:?}");
+            assert!(blue[2] > blue[0] && blue[2] > blue[1], "{blue:?}");
+            let light = |c: [u8; 3]| to_lab(c)[0];
+            let p = img.get_pixel(0, 0);
+            assert!((light(red) - light([p[0], p[1], p[2]])).abs() < 0.08);
         }
     }
 

@@ -2275,7 +2275,7 @@ impl Render for Player {
         }
         let cinema = self.in_cinema();
         if cinema != self.was_cinema {
-            self.cine_switch(cinema, window);
+            self.cine_switch(cinema, window, cx);
         }
         if !cinema && !self.full_player {
             self.cine_rest(window);

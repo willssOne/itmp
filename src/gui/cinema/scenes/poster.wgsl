@@ -79,7 +79,9 @@ fn po_relief(q: vec2<f32>, seed: f32) -> vec2<f32> {
 
 // Printed colour under the light: creases shade it, gloss lifts even the blacks, fibre speckles it.
 fn po_paper(c: vec3<f32>, q: vec2<f32>, seed: f32, amount: f32, px: vec2<f32>) -> vec3<f32> {
-    let r = po_relief(q, seed);
+    // creased, badly creased or smooth
+    let worn = b_layer[0].knobs.z;
+    let r = po_relief(q, seed) * select(1.0, select(2.3, 0.0, worn > 1.5), worn > 0.5);
     var out = c * (1.0 + clamp(r.x, -1.0, 1.0) * 0.11 * amount);
     out += vec3<f32>(0.009 * max(r.x, 0.0) + 0.022 * r.y) * amount;
     let fib = rand2(vec2<i32>(px * 0.75)) - 0.5 + (noise2(px * vec2<f32>(0.09, 0.5)) - 0.5) * 0.7;
@@ -177,6 +179,12 @@ fn fs_poster(v: Full) -> @location(0) vec4<f32> {
             light = 0.74 + 0.32 * exp(-r2 * 1.5);
         }
         col *= light;
+    }
+    // the light in the street: a flash, a sodium lamp, or dusk
+    if l.knobs.y == 1.0 {
+        col = luma(col) * vec3<f32>(1.45, 0.72, 0.16) * 0.75 + col * vec3<f32>(0.42, 0.24, 0.10);
+    } else if l.knobs.y == 2.0 {
+        col = col * vec3<f32>(0.42, 0.62, 1.05);
     }
     col *= 1.0 + 0.025 * l.beat;
     return vec4<f32>(po_film(col), 1.0);

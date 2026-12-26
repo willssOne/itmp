@@ -1,40 +1,45 @@
 //! Cinema's controls: a dock that shows while the pointer moves and gets out of the way after,
 //! the panel to pick scenes, lyric styles and looks, and the cards that announce songs.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, hsla, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative, AnyElement, BoxShadow, Context, Div, Hsla, KeyDownEvent,
+    div, hsla, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative, AnyElement, Bounds, BoxShadow, Context, Div, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, ScrollWheelEvent, SharedString, Stateful, Window,
 };
 
 use super::director::{Choice, LOOKS, OLDER, SCENES, STYLES};
+use super::films::Reel;
+use super::tune::{self, CASES, COLORS, DIALS, FACES, MOVES, PICTURE, PLACES, SIZE};
 use super::{director, smooth, toward};
+use crate::cache::CineTune;
 use crate::gui::{style::*, Player};
 use crate::{ButtonAction, InputMode, View};
 
 /// How long the dock stays after the pointer stops.
 const HOLD: Duration = Duration::from_millis(2600);
-/// What the dock covers from the bottom of the window, and what the panel adds to it.
+/// What the dock covers from the bottom of the window.
 pub(super) const DOCK_H: f32 = 118.;
-pub(super) fn panel_h(vw: f32) -> f32 {
-    let (films, older) = (rows(OLDER, FILM_W, vw), rows(SCENES.len() - OLDER, STAGE_W, vw));
-    PANEL_H + FILM_H * films + STAGE_H * older + 8. * (films + older - 2.)
-}
-/// The picker without its scenes.
-const PANEL_H: f32 = 176.;
 const PANEL_W: f32 = 1120.;
 /// The least a film's and an older scene's tile are wide, and how high they are.
 const FILM_W: f32 = 84.;
 const STAGE_W: f32 = 96.;
-const FILM_H: f32 = 72.;
+const FILM_H: f32 = 64.;
 const STAGE_H: f32 = 34.;
 
-/// Rows that `n` tiles at least `w` wide take in a window `vw` wide.
-fn rows(n: usize, w: f32, vw: f32) -> f32 {
-    let inner = (vw - 40.).min(PANEL_W) - 34.;
-    (n as f32 / ((inner + 8.) / (w + 8.)).floor().max(1.)).ceil()
+/// The panel's pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Tab {
+    #[default]
+    Scene,
+    Lyrics,
+    Look,
+    Camera,
 }
+
+const TABS: [(Tab, &str); 4] = [(Tab::Scene, "Scene"), (Tab::Lyrics, "Lyrics"), (Tab::Look, "Look"), (Tab::Camera, "Camera")];
 
 /// Seconds before the end that the next song is announced.
 const NEXT_UP: f64 = 20.;
@@ -51,11 +56,52 @@ pub struct Dock {
     next: f32,
     /// Wheel travel not yet turned into volume.
     wheel: f32,
+    tab: Tab,
+    /// The panel's height as it was last laid out, and on its way there.
+    tall: Rc<Cell<f32>>,
+    tall_now: f32,
+    /// The slider being dragged and its value, which is only saved once it's let go of.
+    dial: Option<(usize, i32)>,
+    tracks: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+}
+
+impl Dock {
+    /// What stays from one visit to the next.
+    pub fn kept(self) -> Self {
+        Self { tab: self.tab, ..Self::default() }
+    }
+
+    /// What the panel adds to the dock's height.
+    pub fn panel_h(&self) -> f32 {
+        self.tall_now + 12.
+    }
+
+    /// The settings as they are right now, with the slider being dragged.
+    pub fn tune(&self, saved: &CineTune) -> CineTune {
+        let mut tune = saved.clone();
+        if let Some((i, value)) = self.dial {
+            DIALS[i].write(&mut tune, value);
+        }
+        tune
+    }
 }
 
 impl Default for Dock {
     fn default() -> Self {
-        Self { seen: Instant::now(), at: Default::default(), shown: 0., open: false, panel: 0., next: 0., wheel: 0. }
+        Self {
+            seen: Instant::now(),
+            at: Default::default(),
+            shown: 0.,
+            open: false,
+            panel: 0.,
+            next: 0.,
+            wheel: 0.,
+            tab: Tab::Scene,
+            tall: Default::default(),
+            tall_now: 0.,
+            dial: None,
+            tracks: Rc::new(RefCell::new(vec![Bounds::default(); DIALS.len()])),
+        }
     }
 }
 
@@ -75,6 +121,22 @@ fn glass(radius: f32) -> Div {
         .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.45), offset: point(px(0.), px(14.)), blur_radius: px(44.), spread_radius: px(0.) }])
 }
 
+/// Whether the panel is there and `change` is still going on.
+fn panel_open_and(change: bool, panel: f32) -> bool {
+    change && panel > 0.
+}
+
+/// A line of the panel: what it's about, and its choices.
+fn row(label: &'static str, body: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(12.))
+        .child(div().flex_none().w(px(92.)).pt(px(5.)).text_size(px(12.)).text_color(dim(0.55)).child(label))
+        .child(div().flex().flex_1().flex_wrap().items_center().gap(px(6.)).children(body))
+        .into_any_element()
+}
+
 fn dim(a: f32) -> Hsla {
     hsla(0., 0., 1., a)
 }
@@ -83,7 +145,6 @@ fn dim(a: f32) -> Hsla {
 fn swatch(key: &str) -> (u32, u32) {
     match key {
         "storm" => (0x7d8bb5, 0x12141f),
-        "tide" => (0x3f7fa3, 0x07131f),
         "nightdrive" => (0xe06a3a, 0x0c1024),
         "mercury" => (0xc9ced8, 0x3a4152),
         "broadcast" => (0x2fa89a, 0x1a1420),
@@ -91,6 +152,22 @@ fn swatch(key: &str) -> (u32, u32) {
         "xerox" => (0x8d8a80, 0x16161a),
         "ink" => (0xe5486b, 0x274a8f),
         "poster" => (0xd9b400, 0x5a1f14),
+        "scanner" => (0xe8f4ff, 0x101316),
+        "manga" => (0xf2efe6, 0x15151a),
+        "contact" => (0xd8402f, 0x17181a),
+        "glass" => (0x3f7bd9, 0x8c1f3a),
+        "iced" => (0xe9f2ff, 0x39424f),
+        "stitch" => (0x3e5c8c, 0xd9b26a),
+        "burn" => (0xff7a1f, 0x1c0d08),
+        "flap" => (0xf4d35e, 0x1b1c1e),
+        "train" => (0x3f9c6a, 0x161b1f),
+        "thermal" => (0xffb020, 0x3a0d63),
+        "horizon" => (0xffc46b, 0x0a0612),
+        "shatter" => (0xbfe8ff, 0x22303d),
+        "noir" => (0xd8d8d8, 0x101010),
+        "marble" => (0xeee8dc, 0x9a7a2c),
+        "dunes" => (0xf2a24c, 0x4a1f0e),
+        "megacity" => (0x39d0c0, 0x1a1030),
         "footage" => (0x5c4a3a, 0x1b1714),
         "liquid" => (0xe0457b, 0x3b2a8c),
         "aurora" => (0x2fd6a0, 0x0d1b3f),
@@ -173,6 +250,97 @@ impl Player {
         });
         self.eng.set_notice(if on { "Cinema controls stay on screen" } else { "Cinema controls hide on their own" });
         self.notify_root(cx);
+    }
+
+    /// Changes one of the settings behind the panel's pages.
+    fn set_cine(&mut self, change: impl FnOnce(&mut CineTune), cx: &mut Context<Self>) {
+        self.eng.edit(|lib| change(&mut lib.ui.cine));
+        self.notify_root(cx);
+    }
+
+    /// Moves the slider being dragged; false if there is none.
+    pub(in crate::gui) fn cine_dial_to(&mut self, x: Pixels) -> bool {
+        let dock = &mut self.cine.dock;
+        let Some((i, _)) = dock.dial else { return false };
+        let track = dock.tracks.borrow().get(i).copied().unwrap_or_default();
+        dock.dial = Some((i, DIALS[i].at(crate::gui::bar::frac_in(track, x))));
+        dock.seen = Instant::now();
+        true
+    }
+
+    pub(in crate::gui) fn cine_dial_done(&mut self, cx: &mut Context<Self>) {
+        if let Some((i, value)) = self.cine.dock.dial.take() {
+            self.set_cine(|t| DIALS[i].write(t, value), cx);
+        }
+    }
+
+    /// The film whose options are shown: the one picked, or Auto's on screen.
+    fn cine_reel(&self) -> Option<&'static Reel> {
+        match SCENES[self.cine_pref(Pref::Scene)].picture {
+            Some(director::Picture::Reel(reel)) => Some(reel),
+            Some(director::Picture::Stage(_)) => None,
+            None => self.cine.films.on.as_ref().map(|r| r.reel),
+        }
+    }
+
+    fn skip_cine_scene(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.cine.films.recast();
+        self.set_cine(
+            |t| match t.skip.iter().position(|s| s == key) {
+                Some(at) => drop(t.skip.remove(at)),
+                None => t.skip.push(key.to_string()),
+            },
+            cx,
+        );
+    }
+
+    /// Puts one page of the panel back to how it came.
+    fn reset_cine(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        let reel = self.cine_reel();
+        self.eng.edit(|lib| {
+            let ui = &mut lib.ui;
+            let rest = |t: &mut CineTune, dials: std::ops::Range<usize>| DIALS[dials].iter().for_each(|d| d.write(t, d.rest));
+            match tab {
+                Tab::Scene => {
+                    ui.cine.skip.clear();
+                    if let Some(reel) = reel {
+                        reel.options.iter().for_each(|k| drop(ui.cine.options.remove(&tune::knob_key(reel, k))));
+                    }
+                }
+                Tab::Lyrics => {
+                    ui.cine_style.clear();
+                    rest(&mut ui.cine, SIZE..SIZE + 1);
+                    let t = &mut ui.cine;
+                    *t = CineTune { face: String::new(), case: String::new(), place: String::new(), plain: false, solo: false, untitled: false, ..std::mem::take(t) };
+                }
+                Tab::Look => {
+                    ui.cine_look.clear();
+                    ui.cine.color.clear();
+                    rest(&mut ui.cine, PICTURE);
+                }
+                Tab::Camera => {
+                    ui.cine_wide = false;
+                    rest(&mut ui.cine, MOVES);
+                }
+            }
+        });
+        self.cine.films.recast();
+        self.notify_root(cx);
+    }
+
+    /// Whether [`Self::reset_cine`] would do anything.
+    fn is_cine_changed(&self, tab: Tab) -> bool {
+        let ui = &self.eng.lib.ui;
+        let t = &ui.cine;
+        let moved = |dials: std::ops::Range<usize>| DIALS[dials].iter().any(|d| d.read(t) != d.rest);
+        match tab {
+            Tab::Scene => !t.skip.is_empty() || self.cine_reel().is_some_and(|r| r.options.iter().any(|k| tune::picked(t, r, k) > 0)),
+            Tab::Lyrics => {
+                self.cine_pref(Pref::Style) > 0 || moved(SIZE..SIZE + 1) || t.plain || t.solo || t.untitled || [&t.face, &t.case, &t.place].iter().any(|v| !v.is_empty())
+            }
+            Tab::Look => self.cine_pref(Pref::Look) > 0 || !t.color.is_empty() || moved(PICTURE),
+            Tab::Camera => ui.cine_wide || moved(MOVES),
+        }
     }
 
     pub(super) fn cine_fullscreen(&mut self, window: &mut Window) {
@@ -293,6 +461,27 @@ impl Player {
             "move" => self.cine.dock.seen = Instant::now(),
             "hide" => self.cine.dock.seen = Instant::now().checked_sub(HOLD).unwrap_or_else(Instant::now),
             "leave" => self.leave_cinema(cx),
+            "tab" => self.cine.dock.tab = TABS[i % TABS.len()].0,
+            "reset" => TABS.iter().for_each(|t| self.reset_cine(t.0, cx)),
+            // `cine:set,dial glow 200` / `cine:set,opt nightdrive.weather Rain` / `cine:set,face anton`
+            "set" => {
+                let mut parts = v.splitn(3, ' ').map(str::to_string);
+                let (kind, a, b) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                self.set_cine(
+                    |t| match kind.as_str() {
+                        "dial" => drop(t.dials.insert(a, b.parse().unwrap_or(100))),
+                        "opt" => drop(t.options.insert(a, b)),
+                        "face" => t.face = a,
+                        "case" => t.case = a,
+                        "place" => t.place = a,
+                        "color" => t.color = a,
+                        "skip" => t.skip.push(a),
+                        "plain" => t.plain = true,
+                        _ => {}
+                    },
+                    cx,
+                );
+            }
             "info" => eprintln!("  cinema: {:.1} ms a frame, drawn at {:.2} of full size; {}", self.cine.frame * 1000., self.cine.speed, self.cine.film_info()),
             _ => {}
         }
@@ -303,7 +492,7 @@ impl Player {
         let file = self.eng.player.current_file.clone();
         let (vw, vh) = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
         let empty = file.is_none();
-        let held = self.seek_drag.is_some() || self.vol_drag;
+        let held = self.seek_drag.is_some() || self.vol_drag || self.cine.dock.dial.is_some();
         let on_dock = f32::from(self.cine.dock.at.y) > vh - 130. && self.cine.dock.seen.elapsed() < Duration::from_secs(12);
         let want = self.eng.lib.ui.cine_hud || self.cine.dock.open || held || on_dock || self.cine.dock.seen.elapsed() < HOLD;
         let up_next = (self.eng.pb.dur > 40. && self.eng.pb.dur - self.eng.smooth_pos < NEXT_UP && self.is_playing()).then(|| self.cine_next()).flatten();
@@ -313,9 +502,15 @@ impl Player {
         toward(&mut dock.shown, goals[0], dt, speed);
         toward(&mut dock.panel, goals[1], dt, speed * 1.4);
         toward(&mut dock.next, goals[2], dt, speed * 0.6);
+        let tall = dock.tall.get();
+        if dock.panel == 0. {
+            dock.tall_now = tall;
+        }
+        toward(&mut dock.tall_now, tall, dt, speed * 1.4);
+        let growing = panel_open_and(dock.tall_now != tall, dock.panel);
         let (shown, panel, next) = (dock.shown, dock.panel, dock.next);
         let pop = self.play_pop.map_or(1., |t| t.elapsed().as_secs_f32() / 0.55);
-        let moving = [shown, panel, next] != goals || pop < 1. || held;
+        let moving = [shown, panel, next] != goals || pop < 1. || held || growing;
 
         let mut elements = Vec::new();
         if empty {
@@ -544,8 +739,56 @@ impl Player {
             )
     }
 
-    /// Scenes, lyric styles and looks in one place, with the picture going on behind it.
+    /// Everything about Cinema there is to choose, with the picture going on behind it.
     fn mood_panel(&self, vw: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let tab = self.cine.dock.tab;
+        let mut tabs = segmented();
+        for (i, (t, name)) in TABS.into_iter().enumerate() {
+            tabs = tabs.child(segment(("cine-tab", i), name, t == tab).on_click(cx.listener(move |this, _, _, cx| {
+                this.cine.dock.tab = t;
+                this.notify_root(cx);
+            })));
+        }
+        let page = match tab {
+            Tab::Scene => self.scene_page((vw - 40.).min(PANEL_W) - 32., cx),
+            Tab::Lyrics => self.lyrics_page(cx),
+            Tab::Look => self.look_page(cx),
+            Tab::Camera => self.camera_page(cx),
+        };
+        let hint = match tab {
+            Tab::Scene => "N · P",
+            Tab::Lyrics => "V",
+            Tab::Look => "B",
+            Tab::Camera => "X · H",
+        };
+        let reset = self.is_cine_changed(tab).then(|| {
+            soft_button("cine-reset", Some("undo"), "Reset").h(px(24.)).on_click(cx.listener(move |this, _, _, cx| this.reset_cine(tab, cx)))
+        });
+        glass(20.)
+            .id("cine-panel")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .relative()
+            .child(crate::gui::bar::bounds_probe_h(self.cine.dock.tall.clone()))
+            .w(px((vw - 40.).min(PANEL_W)))
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(tabs)
+                    .child(div().flex_1())
+                    .children(reset)
+                    .child(div().flex_none().text_size(px(10.5)).text_color(dim(0.4)).child(hint)),
+            )
+            .children(page)
+    }
+
+    fn scene_page(&self, w: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let scene = self.cine_pref(Pref::Scene);
         let tile = |i: usize, cx: &mut Context<Self>| {
             let c = &SCENES[i];
@@ -585,44 +828,201 @@ impl Player {
                 tile(i, cx).items_center().gap(px(7.)).min_w(px(STAGE_W)).h(px(STAGE_H)).px(px(10.)).child(mark).child(name(i))
             })
             .collect();
-        let row = |label: &'static str, key: &'static str, body: Vec<AnyElement>| {
+        // As few rows as fit, each about as full as the others.
+        let rows = |mut tiles: Vec<_>, least: f32| {
+            let fit = (((w + 8.) / (least + 8.)) as usize).max(1);
+            let each = tiles.len().div_ceil(tiles.len().div_ceil(fit).max(1)).max(1);
+            let mut rows = Vec::new();
+            while !tiles.is_empty() {
+                let rest = tiles.split_off(each.min(tiles.len()));
+                rows.push(div().flex().gap(px(8.)).children(std::mem::replace(&mut tiles, rest)));
+            }
+            rows
+        };
+        let tiles = rows(films, FILM_W).into_iter().chain(rows(older, STAGE_W));
+        let mut out = vec![div().flex().flex_col().gap(px(8.)).children(tiles).into_any_element()];
+        let t = &self.eng.lib.ui.cine;
+        if scene == 0 {
+            let pool = SCENES[1..OLDER].iter().enumerate().map(|(i, c)| {
+                let key = c.key;
+                chip(("cine-pool", i), c.name, !t.skip.iter().any(|s| s == key)).on_click(cx.listener(move |this, _, _, cx| this.skip_cine_scene(key, cx))).into_any_element()
+            });
+            out.push(row("Auto picks from", pool.collect()));
+        }
+        // The options of the scene on screen.
+        if let Some(reel) = self.cine_reel() {
+            for (n, knob) in reel.options.iter().enumerate() {
+                let picked = tune::picked(t, reel, knob);
+                let chips = knob.choices.iter().enumerate().map(|(i, name)| {
+                    chip(("cine-knob", n * 10 + i), *name, i == picked)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let key = tune::knob_key(reel, knob);
+                            this.set_cine(
+                                |t| {
+                                    if i == 0 {
+                                        t.options.remove(&key);
+                                    } else {
+                                        t.options.insert(key, knob.choices[i].to_string());
+                                    }
+                                },
+                                cx,
+                            )
+                        }))
+                        .into_any_element()
+                });
+                out.push(row(knob.name, chips.collect()));
+            }
+        }
+        out
+    }
+
+    /// The chips of a saved choice; `set` writes its key.
+    fn tune_chips(&self, id: &'static str, choices: &'static [Choice], now: &str, set: fn(&mut CineTune, String), cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let picked = director::index(choices, now);
+        let one = |(i, c): (usize, &'static Choice)| {
+            chip((id, i), c.name, i == picked).on_click(cx.listener(move |this, _, _, cx| this.set_cine(|t| set(t, c.key.to_string()), cx))).into_any_element()
+        };
+        choices.iter().enumerate().map(one).collect()
+    }
+
+    fn pref_chips(&self, pref: Pref, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let picked = self.cine_pref(pref);
+        let one = |(i, c): (usize, &'static Choice)| {
+            chip((pref.name(), i), c.name, i == picked).on_click(cx.listener(move |this, _, _, cx| this.set_cine_pref(pref, i, cx))).into_any_element()
+        };
+        pref.choices().iter().enumerate().map(one).collect()
+    }
+
+    fn lyrics_page(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = &self.eng.lib.ui.cine;
+        let reel = self.cine_reel();
+        // Paper scenes print their own lettering, and some have one place for the words.
+        if let Some(paper) = reel.filter(|r| r.is_paper()) {
+            let name = SCENES.iter().find(|c| c.key == paper.key()).map_or("This scene", |c| c.name);
+            let off = director::is_wordless(&self.eng.lib.ui.cine_style);
+            let words = [("Pasted up", ""), ("Off", "none")].into_iter().enumerate().map(|(i, (label, key))| {
+                chip(("cine-paper", i), label, off == (i == 1))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.eng.edit(|lib| lib.ui.cine_style = key.to_string());
+                        this.notify_root(cx);
+                    }))
+                    .into_any_element()
+            });
+            let note = div().text_size(px(12.)).text_color(dim(0.55)).child(format!("{name} cuts out its own lettering. Its options are under Scene."));
+            return vec![row("Words", words.collect()), note.into_any_element()];
+        }
+        let show = |i: usize, label: &'static str, off: bool, flip: fn(&mut CineTune)| {
+            chip(("cine-show", i), label, !off).on_click(cx.listener(move |this, _, _, cx| this.set_cine(flip, cx))).into_any_element()
+        };
+        let shown = vec![
+            show(0, "Accent word", t.plain, |t| t.plain = !t.plain),
+            show(1, "Backing vocals", t.solo, |t| t.solo = !t.solo),
+            show(2, "Song title", t.untitled, |t| t.untitled = !t.untitled),
+        ];
+        let mut out = vec![
+            row("Style", self.pref_chips(Pref::Style, cx)),
+            row("Typeface", self.tune_chips("cine-face", &FACES, &t.face, |t, v| t.face = v, cx)),
+            row("Letters", self.tune_chips("cine-case", &CASES, &t.case, |t, v| t.case = v, cx)),
+        ];
+        if !reel.is_some_and(|r| r.letters.fixed) {
+            out.push(row("Place", self.tune_chips("cine-place", &PLACES, &t.place, |t, v| t.place = v, cx)));
+        }
+        out.push(row("Show", shown));
+        out.push(self.dials(SIZE..SIZE + 1, cx));
+        out
+    }
+
+    fn look_page(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let now = tune::dye(&self.eng.lib.ui.cine);
+        let colors = COLORS.iter().enumerate().map(|(i, (c, rgb))| {
+            let dot = div().flex_none().size(px(10.)).rounded_full().mr(px(7.)).ml(px(-3.)).bg(gpui::rgb(*rgb)).border_1().border_color(dim(0.35));
             div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(div().flex_none().w(px(52.)).text_size(px(12.)).text_color(dim(0.55)).child(label))
-                .child(div().flex().flex_1().flex_wrap().items_center().gap(px(6.)).children(body))
-                .child(div().flex_none().text_size(px(10.5)).text_color(dim(0.4)).child(key))
-        };
-        let chips = |pref: Pref| -> Vec<AnyElement> {
-            let picked = self.cine_pref(pref);
-            let id = pref.name();
-            pref.choices()
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    chip((id, i), c.name, i == picked).on_click(cx.listener(move |this, _, _, cx| this.set_cine_pref(pref, i, cx))).into_any_element()
-                })
-                .collect()
-        };
+                .child(
+                    chip(("cine-color", i), "", c.key == now)
+                        .when(i > 0, |d| d.child(dot))
+                        .child(c.name)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_cine(|t| t.color = c.key.to_string(), cx))),
+                )
+                .into_any_element()
+        });
+        let colors = row("Colours", colors.collect());
+        vec![row("Look", self.pref_chips(Pref::Look, cx)), colors, self.dials(PICTURE, cx)]
+    }
+
+    fn camera_page(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let ui = &self.eng.lib.ui;
         let frame = vec![
             chip("cine-p-wide", "Widescreen bars", ui.cine_wide).on_click(cx.listener(|this, _, _, cx| this.toggle_cine_wide(cx))).into_any_element(),
             chip("cine-p-hud", "Keep controls on screen", ui.cine_hud).on_click(cx.listener(|this, _, _, cx| this.toggle_cine_hud(cx))).into_any_element(),
         ];
-        glass(20.)
-            .id("cine-panel")
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .w(px((vw - 40.).min(PANEL_W)))
-            .p(px(16.))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(div().flex().flex_col().gap(px(8.)).children([films, older].map(|tiles| div().flex().flex_wrap().gap(px(8.)).children(tiles))))
-            .child(row("Lyrics", "V", chips(Pref::Style)))
-            .child(row("Look", "B", chips(Pref::Look)))
-            .child(row("Frame", "X · H", frame))
+        vec![self.dials(MOVES, cx), row("Frame", frame)]
+    }
+
+    /// Sliders, three in a row. A double click puts one back.
+    fn dials(&self, which: std::ops::Range<usize>, cx: &mut Context<Self>) -> AnyElement {
+        let tune = self.cine.dock.tune(&self.eng.lib.ui.cine);
+        let mut grid = div().grid().grid_cols(3).gap_x(px(26.)).gap_y(px(6.));
+        for i in which {
+            let d = &DIALS[i];
+            let value = d.read(&tune);
+            let (at, rest) = (d.share(value), d.share(d.rest));
+            let (lo, hi) = (at.min(rest), at.max(rest));
+            let tracks = self.cine.dock.tracks.clone();
+            let dragged = self.cine.dock.dial.is_some_and(|(k, _)| k == i);
+            let probe = gpui::canvas(
+                move |b, _, _| {
+                    if let Some(slot) = tracks.borrow_mut().get_mut(i) {
+                        *slot = b;
+                    }
+                },
+                |_, _, _, _| {},
+            );
+            let track = div()
+                .id(("cine-dial", i))
+                .group("cine-dial")
+                .relative()
+                .flex_1()
+                .h(px(22.))
+                .cursor_pointer()
+                .child(probe.absolute().top_0().left_0().size_full())
+                .child(div().absolute().left_0().right_0().top(px(9.5)).h(px(3.)).rounded_full().bg(dim(0.16)))
+                .child(div().absolute().left(relative(lo)).w(relative(hi - lo)).top(px(9.5)).h(px(3.)).rounded_full().bg(accent_h()))
+                .child(
+                    div()
+                        .absolute()
+                        .left(relative(at))
+                        .ml(px(-6.))
+                        .top(px(5.))
+                        .size(px(12.))
+                        .rounded_full()
+                        .bg(gpui::white())
+                        .shadow_sm()
+                        .when(dragged, |d| d.border_2().border_color(accent_h())),
+                )
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 {
+                        this.cine.dock.dial = None;
+                        this.set_cine(|t| DIALS[i].write(t, DIALS[i].rest), cx);
+                        return;
+                    }
+                    this.cine.dock.dial = Some((i, 0));
+                    this.cine_dial_to(ev.position.x);
+                    this.notify_root(cx);
+                }));
+            let changed = value != d.rest;
+            grid = grid.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(12.))
+                    .child(div().flex_none().w(px(84.)).text_color(dim(if changed { 0.95 } else { 0.55 })).child(d.name))
+                    .child(track)
+                    .child(div().flex_none().w(px(34.)).flex().justify_end().text_size(px(11.)).text_color(dim(if changed { 0.95 } else { 0.4 })).child(value.to_string())),
+            );
+        }
+        grid.into_any_element()
     }
 
     fn next_card(&mut self, file: &str, t: f32, dock: f32, cx: &mut Context<Self>) -> AnyElement {

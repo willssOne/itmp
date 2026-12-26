@@ -18,6 +18,8 @@ fn fs_ink_flow(v: Full) -> @location(0) vec4<f32> {
     let hook = l.cut.w;
     let open = smoothstep(0.25, 1.0, l.focus) * (1.0 - l.extra.y);
     let k = l.extra.w * 60.0;
+    // How hard it is stirred.
+    let arm = select(1.0, select(1.9, 0.35, l.knobs.x > 1.5), l.knobs.x > 0.5);
     // Always a slow stir.
     let q = p * 1.7 + vec2<f32>(l.travel * 0.05, l.time * 0.05);
     var add = (noise2(q) + 0.45 * noise2(q * 2.3 + 7.0) - 0.72) * (1.1 + 1.7 * l.energy);
@@ -41,7 +43,7 @@ fn fs_ink_flow(v: Full) -> @location(0) vec4<f32> {
     add += (halo_at(v.uv).g - 0.05) * sin(p.x * 9.0 + l.hit.y * 2.0) * exp(-l.hit.z * 8.0) * 8.0;
 
     let here = flow_at(v.uv).z;
-    var high = mix(here, (r + a + d + u) * 0.25, 0.25) * (1.0 - (0.014 + 0.016 * open) * k) + add * k * (1.0 - 0.75 * open);
+    var high = mix(here, (r + a + d + u) * 0.25, 0.25) * (1.0 - (0.014 + 0.016 * open) * k) + add * arm * k * (1.0 - 0.75 * open);
     var vel = vec2<f32>(d - u, a - r) * 0.5;
     vel *= min(1.0, 4.0 / max(length(vel), 0.001));
     return vec4<f32>(vel, high, 1.0);
@@ -137,7 +139,7 @@ fn fs_ink(v: Full) -> @location(0) vec4<f32> {
     let f = flow_at(v.uv);
 
     // Thick and glossy: a low lamp rakes over it.
-    let slope = vec2<f32>(r.high - c.high, c.high - d.high) * l.res.y / 1080.0 * 9.5;
+    let slope = vec2<f32>(r.high - c.high, c.high - d.high) * l.res.y / 1080.0 * select(9.5, select(22.0, 3.0, l.knobs.y > 1.5), l.knobs.y > 0.5);
     let n = normalize(vec3<f32>(-slope, 1.0));
     let turnn = 2.2 + f32(i32(l.cut.x) % 4) * 0.9 + 0.25 * sin(l.time * 0.3);
     let lamp_at = normalize(vec3<f32>(cos(turnn), 0.55 + 0.35 * sin(turnn), 0.75) - vec3<f32>(p * 0.5, 0.0));
@@ -152,7 +154,8 @@ fn fs_ink(v: Full) -> @location(0) vec4<f32> {
     let glow = luma(base);
     let calm = mix(1.0, 0.36 / (1.0 + 2.2 * glow), near);
     var col = base * (0.20 + 1.45 * lit * lit) * (1.0 + 1.1 * glow * glow) * calm;
-    col += (base * 0.6 + 0.05) * (gloss * 2.3 + sheen * 0.16) * mix(1.0, 0.5, near) * (0.7 + 0.5 * l.high);
+    let wet = select(1.0, select(0.06, 2.6, l.knobs.z > 1.5), l.knobs.z > 0.5);
+    col += (base * 0.6 + 0.05) * wet * (gloss * 2.3 + sheen * 0.16) * mix(1.0, 0.5, near) * (0.7 + 0.5 * l.high);
     // Pools: slow deep shade so it never reads as a flat picture.
     let pool = smoothstep(0.25, 0.75, noise2(p * 1.3 + vec2<f32>(l.time * 0.03, 4.0)));
     col *= mix(1.0, 0.45 + 0.75 * pool, 0.75 * (1.0 - open));
