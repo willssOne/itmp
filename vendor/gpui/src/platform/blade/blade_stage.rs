@@ -140,6 +140,18 @@ impl Target {
         size: [u32; 2],
         count: u32,
     ) -> (Self, Vec<gpu::TextureView>) {
+        let usage = gpu::TextureUsage::RESOURCE | gpu::TextureUsage::TARGET;
+        Self::with_usage(gpu, name, format, size, count, usage)
+    }
+
+    pub fn with_usage(
+        gpu: &gpu::Context,
+        name: &str,
+        format: gpu::TextureFormat,
+        size: [u32; 2],
+        count: u32,
+        usage: gpu::TextureUsage,
+    ) -> (Self, Vec<gpu::TextureView>) {
         let size = [size[0].max(1), size[1].max(1)];
         let texture = gpu.create_texture(gpu::TextureDesc {
             name,
@@ -153,7 +165,7 @@ impl Target {
             mip_level_count: count,
             sample_count: 1,
             dimension: gpu::TextureDimension::D2,
-            usage: gpu::TextureUsage::RESOURCE | gpu::TextureUsage::TARGET,
+            usage,
             external: None,
         });
         let view = gpu.create_texture_view(

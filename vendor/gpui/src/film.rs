@@ -79,6 +79,9 @@ pub struct FilmScene {
     pub memory: &'static [FilmMemory],
     /// Points of light drawn over the picture.
     pub points: Option<FilmPoints>,
+    /// A 16-bit PNG with numbers the scene looks things up in, like the shape of a car: its
+    /// `t_model`.
+    pub model: Option<&'static [u8]>,
     /// Render scale: 1 = every pixel. Soft scenes don't show less.
     pub quality: f32,
     /// The most pixels worth drawing, in millions; larger windows are drawn smaller.
@@ -205,6 +208,8 @@ pub struct FilmShow {
     pub dance: [f32; 3],
     /// From the scene's painter.
     pub notes: [f32; NOTES],
+    /// The choices picked for the scene's options, by number.
+    pub knobs: [f32; 4],
 }
 
 impl Default for FilmShow {
@@ -220,6 +225,7 @@ impl Default for FilmShow {
             dissolve: 0.,
             dance: [0.5, 0., 0.],
             notes: [0.; NOTES],
+            knobs: [0.; 4],
         }
     }
 }

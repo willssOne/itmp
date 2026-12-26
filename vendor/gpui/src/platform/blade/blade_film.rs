@@ -76,6 +76,7 @@ struct LayerParams {
     dance: [f32; 4],
     fine: [f32; 4],
     notes: [f32; NOTES],
+    knobs: [f32; 4],
 }
 
 #[repr(C)]
@@ -134,6 +135,7 @@ struct SceneData {
     t_sim2: gpu::TextureView,
     t_sim3: gpu::TextureView,
     t_sim4: gpu::TextureView,
+    t_model: gpu::TextureView,
     s_linear: gpu::Sampler,
 }
 
@@ -311,6 +313,58 @@ struct Compiled {
     picture: gpu::RenderPipeline,
     memory: Vec<gpu::RenderPipeline>,
     points: Option<gpu::RenderPipeline>,
+    model: Option<Model>,
+}
+
+/// A [`FilmScene::model`]: its half floats until they are sent to the GPU, then its texture.
+struct Model {
+    size: [u32; 2],
+    numbers: Vec<u16>,
+    target: Option<Target>,
+}
+
+impl Model {
+    fn new(png: &[u8]) -> image::ImageResult<Self> {
+        let picture = image::load_from_memory_with_format(png, image::ImageFormat::Png)?.into_rgba16();
+        Ok(Self {
+            size: [picture.width(), picture.height()],
+            numbers: picture.into_raw().into_iter().map(half).collect(),
+            target: None,
+        })
+    }
+
+    fn send(&mut self, gpu: &gpu::Context, encoder: &mut gpu::CommandEncoder, belt: &mut BufferBelt) {
+        if self.target.is_some() {
+            return;
+        }
+        let usage = gpu::TextureUsage::RESOURCE | gpu::TextureUsage::COPY;
+        let target = Target::with_usage(gpu, "film model", HDR, self.size, 1, usage).0;
+        encoder.init_texture(target.texture);
+        let numbers = std::mem::take(&mut self.numbers);
+        let data = belt.alloc_bytes(bytemuck::cast_slice(&numbers), gpu);
+        encoder.transfer("film model").copy_buffer_to_texture(
+            data,
+            self.size[0] * 8,
+            target.texture.into(),
+            gpu::Extent {
+                width: self.size[0],
+                height: self.size[1],
+                depth: 1,
+            },
+        );
+        self.target = Some(target);
+    }
+}
+
+/// `v / 65535` as a half float.
+fn half(v: u16) -> u16 {
+    let bits = (v as f32 / 65535.).to_bits();
+    let exponent = (bits >> 23) as i32 - 112;
+    match exponent {
+        // Too small to tell from nothing.
+        ..=0 => 0,
+        _ => (((exponent as u32) << 10) + ((bits & 0x7f_ffff) + 0x1000 >> 13)) as u16,
+    }
 }
 
 impl Compiled {
@@ -334,6 +388,11 @@ impl Compiled {
             points: scene
                 .points
                 .map(|points| make([points.vertex, points.fragment], Some(ADD))),
+            model: scene.model.and_then(|png| {
+                Model::new(png)
+                    .map_err(|err| log::error!("film scene {}: {err}", scene.name))
+                    .ok()
+            }),
         })
     }
 
@@ -343,6 +402,9 @@ impl Compiled {
             .chain(&mut self.points)
         {
             gpu.destroy_render_pipeline(pipeline);
+        }
+        if let Some(target) = self.model.and_then(|model| model.target) {
+            target.destroy(gpu);
         }
     }
 }
@@ -679,6 +741,13 @@ impl FilmRenderer {
         let layer = |params: LayerParams, belt: &mut BufferBelt| unsafe {
             belt.alloc_typed(&[params], gpu)
         };
+        for (name, state) in &mut self.scenes {
+            if let Scene::Ready(Compiled { model: Some(model), .. }) = state
+                && *name == scene.name
+            {
+                model.send(gpu, encoder, belt);
+            }
+        }
         let compiled = self
             .scenes
             .iter()
@@ -686,6 +755,10 @@ impl FilmRenderer {
                 Scene::Ready(compiled) if *name == scene.name => Some(compiled),
                 _ => None,
             });
+
+        let model = compiled
+            .and_then(|c| c.model.as_ref()?.target.as_ref())
+            .map(|target| target.view);
 
         // What the scene remembers.
         let mut seen = [blank.view; MEMORIES];
@@ -700,6 +773,7 @@ impl FilmRenderer {
             t_sim2: seen[2],
             t_sim3: seen[3],
             t_sim4: seen[4],
+            t_model: model.unwrap_or(blank.view),
             s_linear: sampler,
         };
         for (slot, (memory, pipeline)) in scene
@@ -1077,6 +1151,7 @@ fn params(
         dance: [s.dance[0], s.dance[1], s.dance[2], 0.],
         fine: [0.; 4],
         notes: s.notes,
+        knobs: s.knobs,
     };
     (params, image, soft)
 }
