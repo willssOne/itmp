@@ -23,6 +23,22 @@ struct SwarmOut {
     @location(1) glow: vec3<f32>,
 }
 
+// What the sparks burn like: the cover's own colours, embers, ice or stars.
+fn swarm_burn(c: vec3<f32>) -> vec3<f32> {
+    let k = i32(b_layer[0].knobs.x);
+    if k == 0 {
+        return c;
+    }
+    let y = luma(c);
+    if k == 1 {
+        return y * mix(vec3<f32>(2.1, 0.42, 0.05), vec3<f32>(1.5, 1.05, 0.55), sat(y * 1.6));
+    }
+    if k == 2 {
+        return y * mix(vec3<f32>(0.25, 0.75, 2.2), vec3<f32>(0.85, 1.08, 1.4), sat(y * 1.6));
+    }
+    return y * vec3<f32>(1.06, 1.0, 0.92);
+}
+
 fn swarm_h(i: u32, k: u32) -> f32 {
     return unit(scramble(i * 0x9E3779B1u + k * 0x85EBCA77u + 0x27D4EB2Fu));
 }
@@ -61,7 +77,9 @@ fn fs_swarm_state(v: Full) -> @location(0) vec4<f32> {
     let l = b_layer[0];
     let old = flow_at(vec2<f32>(0.5, 0.5));
     let a_t = max(l.focus, l.extra.z);
-    let target_s = vec4<f32>(a_t, (1.0 - a_t) * (1.0 - l.cut.w), l.cut.w, l.extra.y);
+    // The hook's tunnel can be left out: then the cover stays where it is.
+    let fly = select(l.cut.w, 0.0, l.knobs.y > 0.5);
+    let target_s = vec4<f32>(a_t, (1.0 - a_t) * (1.0 - fly), fly, l.extra.y);
     if l.extra.x < 1.5 {
         return target_s;
     }
@@ -89,7 +107,7 @@ fn fs_swarm_cam(v: Full) -> @location(0) vec4<f32> {
     tg = mix(tg, vec4<f32>(0.6 * sin(t * 0.21) + 0.15 * sin(t * 0.53), 2.05 - 0.05 * sin(t * 0.17), 1.45, 0.1 + 0.06 * sin(t * 0.29)), l.focus);
 
     // In the hook the camera sits in the tube, looking down it.
-    tg = mix(tg, vec4<f32>(0.0, 0.8, 1.0, 0.0), l.cut.w);
+    tg = mix(tg, vec4<f32>(0.0, 0.8, 1.0, 0.0), select(l.cut.w, 0.0, l.knobs.y > 0.5));
     let old = dye_at(vec2<f32>(0.5, 0.5));
     if l.extra.x < 1.5 {
         return tg;
@@ -136,7 +154,7 @@ fn swarm_dust(vid: u32, i: u32, st: vec4<f32>, fly: f32, cam: SwarmCam) -> Swarm
     let h4 = swarm_h(i, 44u);
     let h5 = swarm_h(i, 45u);
     // half of the dust is left out, so the dust stays a haze of points rather than a wash of colour
-    if h4 > 0.55 {
+    if h4 > select(0.55, select(1.1, -1.0, l.knobs.z > 1.5), l.knobs.z > 0.5) {
         var off: SwarmOut;
         off.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
         off.local = vec2<f32>(0.0);
@@ -170,7 +188,7 @@ fn swarm_dust(vid: u32, i: u32, st: vec4<f32>, fly: f32, cam: SwarmCam) -> Swarm
     // the cover's colour at a random place of it, normalised like the sparks
     let lum_avg = textureSampleLevel(t_sim3, s_linear, vec2<f32>(0.5, 0.5), 0.0).x;
     let norm = clamp(0.3 / max(lum_avg, 0.04), 0.55, 2.4);
-    let col = vivid(quick_image(vec2<f32>(h4, h5)), 1.5) * norm;
+    let col = swarm_burn(vivid(quick_image(vec2<f32>(h4, h5)), 1.5) * norm) * select(1.0, 1.9, l.knobs.z == 1.0);
     // dust in the lyric box is dimmed, so the words stay on a calm dark ground
     let box = l.text_box;
     let bc = vec2<f32>(((box.x + box.z) * 0.5 - 0.5) * asp, 0.5 - (box.y + box.w) * 0.5);
@@ -206,7 +224,7 @@ fn vs_swarm(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     let lum_avg = textureSampleLevel(t_sim3, s_linear, vec2<f32>(0.5, 0.5), 0.0).x;
     let norm = clamp(0.3 / max(lum_avg, 0.04), 0.55, 2.4);
     let col0 = vivid(quick_image(uv), 1.3);
-    let col = col0 * norm;
+    let col = swarm_burn(col0 * norm);
     let d = luma(encoded(col0));
     let bulge = noise2(uv * 3.2 + vec2<f32>(5.0, 1.0)) - 0.5;
     let p0 = vec2<f32>(0.5 - uv.x, 0.5 - uv.y) * 2.0 * SW_HALF;
@@ -315,9 +333,9 @@ fn vs_swarm(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     // Depth of field: away from the words' plane a spark is a larger, dimmer disc; on the plane it is a tiny sharp point.
     let far = max(q.z - cam.dist, 0.0) * ew;
     let dz = max(abs(q.z - cam.dist) - 0.18 - far * 0.93, 0.0);
-    let sz = clamp(0.0011 + dz * 0.03, 0.0011, mix(0.007, 0.0095, ew));
+    let sz = clamp(0.0011 + dz * 0.03, 0.0011, mix(0.007, 0.0095, ew)) * select(1.0, 1.9, l.knobs.w > 0.5);
 
-    let gain = pow(0.0011 / sz, 0.7);
+    let gain = pow(0.0011 / sz, 0.7) * select(1.0, 0.6, l.knobs.w > 0.5);
     let corner = vec2<f32>(f32(vid & 1u) * 2.0 - 1.0, f32((vid >> 1u) & 1u) * 2.0 - 1.0);
     let hy = sz * 2.0 * 1.9;
     let hx = hy * l.res.y / l.res.x;
@@ -362,7 +380,7 @@ fn fs_swarm(v: Full) -> @location(0) vec4<f32> {
     // the nebula: the cover, blurred and out of focus, drifting slowly and brighter in the tunnel
     let warp = vec2<f32>(noise2(p * 1.3 + vec2<f32>(l.travel * 0.02, 0.0)), noise2(p * 1.3 + vec2<f32>(9.1, -l.travel * 0.015))) - vec2<f32>(0.5);
     let neb = soft_at(vec2<f32>(0.5) + (p + warp * 0.4) * 0.9);
-    c += neb * (0.06 + 0.08 * st.z + 0.03 * l.bass) * exp(-dot(p, p) * 0.7);
+    c += swarm_burn(neb) * (0.06 + 0.08 * st.z + 0.03 * l.bass) * exp(-dot(p, p) * 0.7);
     // motes, far and near
     let m = motes(p, l.time, 9.0, 0.06, 0.8) + motes(p, l.time * 1.3, 17.0, 0.04, 0.5) * 0.6;
     c += vec3<f32>(0.9, 0.95, 1.0) * m * 0.05;

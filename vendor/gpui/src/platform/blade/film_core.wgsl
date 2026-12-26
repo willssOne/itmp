@@ -43,6 +43,8 @@ struct LayerParams {
     fine: vec4<f32>,
     // Whatever the scene's painter wants its shader to know.
     notes: array<vec4<f32>, 4>,
+    // What the listener picked for this scene: the number of the choice (0 = the first) of each of its options, in order.
+    knobs: vec4<f32>,
 }
 
 var<storage, read> b_layer: array<LayerParams, 1>;
@@ -59,6 +61,8 @@ var t_dye: texture_2d<f32>;
 var t_sim2: texture_2d<f32>;
 var t_sim3: texture_2d<f32>;
 var t_sim4: texture_2d<f32>;
+// The scene's own table of numbers, if it has one.
+var t_model: texture_2d<f32>;
 var s_linear: sampler;
 
 const TAU: f32 = 6.2831853;

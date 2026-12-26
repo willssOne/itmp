@@ -18,7 +18,23 @@ const RASTER: [f32; 12] = [24., 32., 44., 60., 80., 108., 144., 192., 256., 340.
 pub enum Face {
     Bold,
     Serif,
+    /// The system's.
     Mono,
+    /// Space Mono, Anton, Pirata One and Permanent Marker, which paper scenes print with too.
+    Space,
+    Anton,
+    Black,
+    Marker,
+}
+
+/// Makes the typefaces only Cinema uses known to the app, once.
+pub fn load_faces(cx: &App) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use canvas::Face::*;
+        let fonts = [Mono, Anton, Black, Marker].map(|f| std::borrow::Cow::Borrowed(f.data()));
+        let _ = cx.text_system().add_fonts(fonts.into());
+    });
 }
 
 impl Face {
@@ -27,13 +43,47 @@ impl Face {
             Face::Bold => gpui::font(CINE_FONT),
             Face::Serif => gpui::font(CINE_SERIF),
             Face::Mono => gpui::font(super::super::style::font_mono()),
+            Face::Space => gpui::font("Space Mono"),
+            Face::Anton => gpui::font("Anton"),
+            Face::Black => gpui::font("Pirata One"),
+            Face::Marker => gpui::font("Permanent Marker"),
         };
         match self {
             Face::Bold => font.weight = FontWeight::EXTRA_BOLD,
             Face::Serif => font.style = FontStyle::Italic,
-            Face::Mono => font.weight = FontWeight::BOLD,
+            Face::Mono | Face::Space => font.weight = FontWeight::BOLD,
+            Face::Anton | Face::Black | Face::Marker => {}
         }
         font
+    }
+
+    /// Its file, if it comes with the app.
+    fn own(self) -> Option<canvas::Face> {
+        Some(match self {
+            Face::Bold => canvas::Face::Bold,
+            Face::Serif => canvas::Face::Serif,
+            Face::Space => canvas::Face::Mono,
+            Face::Anton => canvas::Face::Anton,
+            Face::Black => canvas::Face::Black,
+            Face::Marker => canvas::Face::Marker,
+            Face::Mono => return None,
+        })
+    }
+
+    /// How much larger it is set than the sans, so that capitals are as high.
+    pub fn grow(self) -> f32 {
+        static CAPS: std::sync::OnceLock<[f32; 4]> = std::sync::OnceLock::new();
+        let [space, anton, black, marker] = *CAPS.get_or_init(|| {
+            let sans = canvas::cap(canvas::Face::Bold);
+            [canvas::Face::Mono, canvas::Face::Anton, canvas::Face::Black, canvas::Face::Marker].map(|f| (sans / canvas::cap(f)).clamp(0.7, 1.4))
+        });
+        match self {
+            Face::Space => space,
+            Face::Anton => anton,
+            Face::Black => black,
+            Face::Marker => marker,
+            _ => 1.,
+        }
     }
 }
 
@@ -53,7 +103,7 @@ pub fn shape(window: &Window, text: &str, face: Face, size: f32) -> Word {
     let raster = RASTER.iter().copied().find(|r| *r >= device * 0.96).unwrap_or(RASTER[RASTER.len() - 1]) / window.scale_factor();
     let text = SharedString::from(text.replace('\n', " "));
     // An italic has no stand-in for scripts it lacks: Korean, say, would come out as boxes.
-    let face = if face == Face::Serif && !canvas::Face::Serif.draws(&text) { Face::Bold } else { face };
+    let face = if face != Face::Bold && face.own().is_some_and(|f| !f.draws(&text)) { Face::Bold } else { face };
     let run = gpui::TextRun { len: text.len(), font: face.font(), color: gpui::white(), background_color: None, underline: None, strikethrough: None };
     let line = window.text_system().shape_line(text, px(raster), &[run], None);
     let width = f32::from(line.width).max(0.01);
@@ -248,12 +298,16 @@ pub struct Setting {
     pub space: f32,
     pub face: Face,
     pub case: Case,
-    /// Sets the line's accent apart in the serif.
-    pub accent: bool,
+    /// How much larger the letters are drawn than the setting says, for a typeface that runs small.
+    pub grow: f32,
+    /// Sets the line's accent apart in this typeface.
+    pub accent: Option<Face>,
     /// Rows start at one left edge instead of being centred.
     pub left: bool,
     /// Every row as wide as the others.
     pub stretch: bool,
+    /// Every word in the middle, on its own.
+    pub alone: bool,
 }
 
 /// The largest type for a line of this many letters, for a frame 900 px high.
@@ -273,17 +327,20 @@ impl Setting {
             space,
             face,
             case,
-            accent: false,
+            grow: 1.,
+            accent: None,
             left: false,
             stretch: false,
+            alone: false,
         };
         match style {
             Style::Slam => Self { stretch: true, ..set(0.84, 0.68, 320., 0.86, 0.22, Face::Bold, Case::Upper) },
             Style::Flow => Self { left: true, ..set(0.74, 0.36, 74., 1.16, 0.26, Face::Bold, Case::Own) },
             Style::Type => set(0.7, 0.3, 40., 1.5, 0.6, Face::Mono, Case::Upper),
-            Style::Pop | Style::Float | Style::Still => {
+            Style::Solo => Self { accent: Some(Face::Serif), alone: true, ..set(0.86, 0.5, 400., 1., 0., Face::Bold, Case::Upper) },
+            Style::Pop | Style::Float | Style::Still | Style::Karaoke | Style::Echo => {
                 let size = largest(lead, [(15, 176.), (27, 138.), (43, 106.)], 84.);
-                Self { accent: true, ..set(0.8, 0.56, size, 1.1, 0.25, Face::Bold, Case::Lower) }
+                Self { accent: Some(Face::Serif).filter(|_| style != Style::Karaoke), ..set(0.8, 0.56, size, 1.1, 0.25, Face::Bold, Case::Lower) }
             }
         }
     }
@@ -303,11 +360,19 @@ pub struct Lettering {
     pub scale: f32,
     pub upper: bool,
     pub left: bool,
+    /// The typeface, one for hooks if that differs, and one for the word set apart.
+    pub face: Face,
+    pub hook_face: Option<Face>,
+    pub accent: Option<Face>,
     /// The middle of the title card.
     pub title: [f32; 2],
     /// The baseline of backing vocals.
     pub backing: f32,
     pub white: u32,
+    /// The colour of words that are set apart; the cover's if `None`.
+    pub tint: Option<u32>,
+    /// How far rows are from each other.
+    pub leading: f32,
     /// The words belong where they are, so they don't move out of the controls' way.
     pub fixed: bool,
 }
@@ -324,9 +389,14 @@ impl Lettering {
         scale: 1.,
         upper: false,
         left: false,
+        face: Face::Bold,
+        hook_face: None,
+        accent: Some(Face::Serif),
         title: [0.5, 0.5],
         backing: 0.87,
         white: 0xffffff,
+        tint: None,
+        leading: 1.1,
         fixed: false,
     };
 
@@ -338,22 +408,42 @@ impl Lettering {
         }
     }
 
+    /// The style nearest to one picked by hand that fits: a scene that shows the words on
+    /// something of its own has no room for lines scrolling over the whole frame.
+    pub fn nearest(&self, style: Style) -> Style {
+        if self.framed() && style == Style::Flow { Style::Karaoke } else { style }
+    }
+
+    /// Whether verses are held by something in the picture, like a speech bubble.
+    fn framed(&self) -> bool {
+        self.fixed && self.verse == Style::Still
+    }
+
+    /// Where the largest words may go, and how much room they get there.
+    fn stage(&self, hook: bool) -> ([f32; 2], [f32; 2]) {
+        if self.framed() && !hook { (self.at, self.room) } else { (self.hook_at, self.hook_room) }
+    }
+
     /// How a line is set in a frame like `frame`. Calm songs are set in the serif.
     pub fn setting(&self, style: Style, lead: &Lead, calm: bool, frame: Room) -> Setting {
         let own = Setting::of(style, lead, frame);
         let shout = style == Style::Slam || (style == Style::Still && lead.hook && !calm);
+        let (_, big) = self.stage(lead.hook && !calm);
         let box_of = |[w, h]: [f32; 2], own: Setting| Setting { w: frame.w * w, h: frame.h * h, left: self.left, ..own };
         if shout {
             let own = Setting::of(Style::Slam, lead, frame);
-            return Setting { largest: own.largest * self.scale, leading: self.hook_leading, ..box_of(self.hook_room, own) };
+            return Setting { largest: own.largest * self.scale, leading: self.hook_leading, face: self.hook_face.unwrap_or(self.face), ..box_of(big, own) };
         }
         match style {
             Style::Flow => own,
+            Style::Solo => Setting { largest: own.largest * self.scale, face: self.face, ..box_of(big, own) },
             Style::Type => Setting { left: self.left, w: own.w.min(frame.w * self.room[0]), h: own.h.min(frame.h * self.room[1]), ..own },
             _ => Setting {
                 largest: own.largest * self.scale * if calm { 1.12 } else { 1. },
-                face: if calm { Face::Serif } else { Face::Bold },
+                face: if self.face != Face::Bold { self.face } else if calm { Face::Serif } else { Face::Bold },
                 case: if self.upper { Case::Upper } else { Case::Lower },
+                accent: own.accent.and(self.accent),
+                leading: self.leading,
                 ..box_of(self.room, own)
             },
         }
@@ -362,7 +452,7 @@ impl Lettering {
     /// Where a line's middle (or left edge) is, in shares of the frame.
     pub fn place(&self, style: Style, hook: bool, calm: bool) -> [f32; 2] {
         match style {
-            Style::Slam => self.hook_at,
+            Style::Slam => self.stage(hook && !calm).0,
             Style::Still if hook && !calm => self.hook_at,
             _ => self.at,
         }
@@ -371,14 +461,19 @@ impl Lettering {
 
 impl Block {
     pub fn new(window: &Window, lead: &Lead, set: &Setting) -> Self {
-        if set.stretch { Self::slam(window, lead, set) } else { Self::rows(window, lead, set) }
+        match set {
+            Setting { stretch: true, .. } => Self::slam(window, lead, set),
+            Setting { alone: true, .. } => Self::alone(window, lead, set),
+            _ => Self::rows(window, lead, set),
+        }
     }
 
     fn rows(window: &Window, lead: &Lead, how: &Setting) -> Self {
         let Setting { w, h, largest, leading, space, .. } = *how;
         let set = |i: usize, t: &Token| {
-            let accent = how.accent && lead.accent == Some(i);
-            let face = if accent { Face::Serif } else { how.face };
+            let apart = how.accent.filter(|_| lead.accent == Some(i));
+            let accent = apart.is_some();
+            let face = apart.unwrap_or(how.face);
             let text = match how.case {
                 Case::Upper => t.text.trim_end_matches([',', '.', ';', ':']).to_uppercase(),
                 Case::Lower => t.text.to_lowercase(),
@@ -387,7 +482,7 @@ impl Block {
             (accent, face, if text.is_empty() { t.text.clone() } else { text })
         };
         // The serif runs small next to the sans.
-        let grow = |accent: bool| if accent { 1.2 } else { 1. };
+        let grow = |accent: bool| if accent { 1.2 } else { how.grow };
         let rough: Vec<f32> = lead
             .words
             .iter()
@@ -432,11 +527,47 @@ impl Block {
         Self { words, w: wide, h, rows, left: how.left }
     }
 
+    /// Each word as large as it fits, all of them in the same place.
+    fn alone(window: &Window, lead: &Lead, how: &Setting) -> Self {
+        let mut words = Vec::with_capacity(lead.words.len());
+        let (mut wide, mut high) = (0f32, 0f32);
+        for (i, t) in lead.words.iter().enumerate() {
+            let apart = how.accent.filter(|_| lead.accent == Some(i));
+            let (accent, face) = (apart.is_some(), apart.unwrap_or(how.face));
+            let grow = if accent { 1. } else { how.grow };
+            let text = t.text.trim_matches([',', '.', ';', ':']);
+            let text = match how.case {
+                Case::Upper if !accent => text.to_uppercase(),
+                Case::Own => text.to_string(),
+                _ => text.to_lowercase(),
+            };
+            let em = shape(window, &text, face, 108.).em * grow;
+            let size = how.largest.min(how.w / em.max(0.01)).min(how.h) * grow;
+            let word = Rc::new(shape(window, &text, face, size));
+            let w = word.em * size;
+            words.push(Placed { word, x: -w / 2., y: size / grow * 0.35, size, row: 0, accent });
+            (wide, high) = (wide.max(w), high.max(size));
+        }
+        Self { words, w: wide, h: high, rows: 1, left: false }
+    }
+
     /// Rows of capitals, each stretched to the same width: short rows shout.
     fn slam(window: &Window, lead: &Lead, how: &Setting) -> Self {
         let (space, tight) = (how.space, how.leading);
-        let texts: Vec<String> = lead.words.iter().map(|t| t.text.trim_matches([',', '.', ';', ':']).to_uppercase()).collect();
-        let em: Vec<f32> = texts.iter().map(|t| shape(window, t, Face::Bold, 108.).em).collect();
+        let texts: Vec<String> = lead
+            .words
+            .iter()
+            .map(|t| {
+                let text = t.text.trim_matches([',', '.', ';', ':']);
+                match how.case {
+                    Case::Upper => text.to_uppercase(),
+                    Case::Lower => text.to_lowercase(),
+                    Case::Own => text.to_string(),
+                }
+            })
+            .collect();
+        let grow = how.grow;
+        let em: Vec<f32> = texts.iter().map(|t| shape(window, t, how.face, 108.).em * grow).collect();
         let gap = |i: usize| if lead.words[i].glued { 0. } else { space };
         let n = texts.len();
         // The number of rows whose stretched block fills the box best.
@@ -472,14 +603,14 @@ impl Block {
                 if i > from {
                     x += gap(i) * size;
                 }
-                let word = Rc::new(shape(window, &texts[i], Face::Bold, size));
-                let step = word.em * size;
+                let word = Rc::new(shape(window, &texts[i], how.face, size * grow));
+                let step = word.em * size * grow;
                 let x0 = match lead.rtl {
                     true if how.left => w - x - step,
                     true => -x - step,
                     false => x,
                 };
-                words.push(Placed { word, x: x0, y: top + size * 0.79, size, row, accent: false });
+                words.push(Placed { word, x: x0, y: top + size * 0.79, size: size * grow, row, accent: false });
                 x += step;
             }
             top += size * tight;
@@ -546,6 +677,12 @@ pub fn paint_line(block: &Block, tokens: &[Token], id: usize, style: Style, at: 
         Style::Float => float(block, tokens, id, at, b, gone, window, cx),
         Style::Type => typed(block, tokens, at, b, gone, window, cx),
         Style::Still => still(block, tokens, at, b, gone, window, cx),
+        Style::Solo => solo(block, tokens, id, at, b, gone, window, cx),
+        Style::Karaoke => karaoke(block, tokens, at, b, gone, window, cx),
+        Style::Echo => {
+            echo(block, tokens, at, b, gone, window, cx);
+            pop(block, tokens, id, at, b, gone, window, cx);
+        }
         Style::Flow => {}
     }
 }
@@ -674,6 +811,62 @@ fn float(block: &Block, tokens: &[Token], id: usize, at: (f32, f32), b: Beat, go
             }
             Some(l)
         });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solo(block: &Block, tokens: &[Token], id: usize, at: (f32, f32), b: Beat, gone: f32, window: &mut Window, cx: &mut App) {
+    let Some(k) = tokens.iter().rposition(|t| t.start - 0.05 <= b.pos) else { return };
+    let (Some(p), t) = (block.words.get(k), &tokens[k]) else { return };
+    let shown = ((b.pos - t.start + 0.05) / 0.14).clamp(0., 1.) as f32;
+    let mut pose = Pose::at(at.0 + p.x, at.1 + p.y, p.size);
+    if !b.still {
+        // It grows a little for as long as it is held.
+        let held = ((b.pos - t.start) as f32).clamp(0., 3.);
+        pose.scale = (1.28 - 0.28 * out(shown)) * (1. + 0.02 * held + 0.03 * b.beat) * (1. + 0.15 * gone);
+        pose.roll = (1. - out(shown)) * dice(id, k, 11) * 0.06;
+    }
+    let color = if p.accent { b.tint } else { b.white };
+    p.word.paint_flat(pose, color.opacity(smooth(shown as f64 * 1.6) * (1. - smooth(gone as f64))), window, cx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn karaoke(block: &Block, tokens: &[Token], at: (f32, f32), b: Beat, gone: f32, window: &mut Window, cx: &mut App) {
+    let since = tokens.first().map_or(0., |t| b.pos - t.start);
+    let fade = smooth((since + 0.25) / 0.22) * (1. - smooth(gone as f64));
+    // Films show words as light, where little is still a lot.
+    let base = if b.filmed { 0.12 } else { 0.3 };
+    for (p, t) in block.words.iter().zip(tokens) {
+        let mut pose = Pose::at(at.0 + p.x, at.1 + p.y, p.size);
+        let sung = ((b.pos - t.start + 0.03) / (t.end - t.start).max(0.05)).clamp(0., 1.3) as f32;
+        let now = smooth(sung as f64 * 5.) * (1. - smooth((b.pos - t.end - 0.05) / 0.3));
+        if !b.still {
+            pose.dy = -p.size * 0.05 * now;
+        }
+        p.word.paint(pose, window, cx, |_, place| {
+            let lit = smooth(((sung * 1.1 - place) / 0.08 + 0.5) as f64);
+            let mut l = Letter::plain(if now > 0.02 && lit > 0.5 { b.tint } else { b.white }.opacity((base + (1. - base) * lit) * fade));
+            l.scale = 1. + if b.still { 0. } else { 0.03 * now * lit };
+            Some(l)
+        });
+    }
+}
+
+/// Copies of the words behind them, one step further down each, spreading on the beat.
+#[allow(clippy::too_many_arguments)]
+fn echo(block: &Block, tokens: &[Token], at: (f32, f32), b: Beat, gone: f32, window: &mut Window, cx: &mut App) {
+    for n in (1..=4).rev() {
+        for (p, t) in block.words.iter().zip(tokens) {
+            let age = b.pos - t.start + 0.07 - n as f64 * 0.045;
+            let alpha = smooth(age / 0.16) * [0.5, 0.34, 0.22, 0.12][n - 1] * (1. - gone);
+            if alpha <= 0. {
+                continue;
+            }
+            let step = p.size * (0.05 + if b.still { 0. } else { 0.02 * b.beat }) * n as f32;
+            let mut pose = Pose::at(at.0 + p.x, at.1 + p.y, p.size);
+            (pose.dx, pose.dy) = (step * 0.7, step);
+            p.word.paint_flat(pose, b.tint.opacity(alpha), window, cx);
+        }
     }
 }
 

@@ -84,7 +84,7 @@ pub enum Face {
 const FACES: [Face; 6] = [Face::Bold, Face::Serif, Face::Mono, Face::Anton, Face::Black, Face::Marker];
 
 impl Face {
-    fn data(self) -> &'static [u8] {
+    pub fn data(self) -> &'static [u8] {
         match self {
             Face::Bold => include_bytes!("../../../assets/fonts/Poppins-ExtraBold.ttf"),
             Face::Serif => include_bytes!("../../../assets/fonts/DMSerifDisplay-Italic.ttf"),
@@ -880,6 +880,8 @@ pub struct Moment<'a> {
     pub title: Option<f64>,
     /// Number of the camera's shot.
     pub shot: i64,
+    /// The scene's own options, by number.
+    pub knobs: [f32; 4],
 }
 
 /// What a painter made of a moment.

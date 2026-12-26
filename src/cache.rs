@@ -203,6 +203,29 @@ pub struct UiPrefs {
     /// Cinema's controls don't hide on their own.
     #[serde(default)]
     pub cine_hud: bool,
+    /// The rest of Cinema's settings.
+    #[serde(default)]
+    pub cine: CineTune,
+}
+
+/// Cinema's settings beyond its scene, lyric style and look. Empty names mean the scene decides.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CineTune {
+    pub color: String,
+    pub face: String,
+    pub case: String,
+    pub place: String,
+    /// Without the slanted word, backing vocals or the song's name.
+    pub plain: bool,
+    pub solo: bool,
+    pub untitled: bool,
+    /// Sliders that were moved, in percent.
+    pub dials: std::collections::BTreeMap<String, i32>,
+    /// Picks of scenes' own options, `scene.option` to its choice.
+    pub options: std::collections::BTreeMap<String, String>,
+    /// Scenes Auto leaves out.
+    pub skip: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

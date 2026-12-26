@@ -184,7 +184,21 @@ fn mercury_sigil(p0: vec2<f32>, grow: f32, pump: f32, kind: f32) -> vec2<f32> {
     return d;
 }
 
+// The metal it is made of: chrome, gold, rose gold, blue steel or the cover's own colour.
+fn mercury_metal(l: LayerParams) -> vec3<f32> {
+    let k = i32(l.knobs.x);
+    if k == 1 { return vec3<f32>(1.25, 0.70, 0.16); }
+    if k == 2 { return vec3<f32>(1.22, 0.58, 0.46); }
+    if k == 3 { return vec3<f32>(0.30, 0.60, 1.25); }
+    if k == 4 { return mix(vec3<f32>(0.5), lamp(0) * 1.15, 0.85); }
+    return vec3<f32>(1.0);
+}
+
 fn mercury_grow(l: LayerParams) -> f32 {
+    if l.knobs.y > 0.5 {
+        // always there, or never
+        return select(1.0 - 0.25 * l.focus, 0.0, l.knobs.y > 1.5);
+    }
     let x = smoothstep(0.12, 1.0, max(l.cut.w, l.focus * (1.0 - l.extra.z)));
     return 1.0 - pow(1.0 - x, 3.0);
 }
@@ -212,6 +226,8 @@ fn fs_mercury_f(v: Full) -> @location(0) vec4<f32> {
     let hi = centred(l.text_box.zy);
     let mid = (lo + hi) * 0.5;
     let half = max((hi - lo) * 0.5, vec2<f32>(0.10, 0.07));
+    // no drops, or heavy ones
+    let wet = select(1.0, select(1.7, 0.0, l.knobs.z > 1.5), l.knobs.z > 0.5);
     var blobs = vec2<f32>(9.0, 0.05);
     for (var i = 0; i < 4; i++) {
         let f = f32(i) * 1.75;
@@ -219,7 +235,7 @@ fn fs_mercury_f(v: Full) -> @location(0) vec4<f32> {
         let turnp = f * 0.8976 + l.travel * (0.10 + 0.08 * r0.x) * select(1.0, -1.0, r0.y > 0.6);
         let ring = half + vec2<f32>(0.060, 0.064) + vec2<f32>(0.02, 0.012) * sin(t * (0.5 + r0.z) + f);
         let c = mid + vec2<f32>(cos(turnp), sin(turnp)) * mix(ring * vec2<f32>(1.04, 1.28), vec2<f32>(0.62, 0.42), calm);
-        let r = min((0.012 + 0.036 * r0.y * r0.y) * (1.0 + 0.30 * l.bass), 0.03);
+        let r = min((0.012 + 0.036 * r0.y * r0.y) * (1.0 + 0.30 * l.bass), 0.03) * wet;
         // a drop may touch the outside of the words, but never sits on ink or in a counter: it shrinks to nothing there
         let free = 1.0 - smoothstep(0.35, 0.7, words_raw(uncentred(c), 2.0).a);
         blobs = mercury_join(blobs, mercury_ball(p, c, r * free), 0.016);
@@ -240,7 +256,7 @@ fn fs_mercury_f(v: Full) -> @location(0) vec4<f32> {
         let big = (0.0125 + 0.0085 * q.z) * mix(1.0, 1.35, hook) * select(1.0, 1.55, side == 2);
         let in_ = smoothstep(0.0, 0.27, ph);
         let out_ = smoothstep(0.60, 0.92, ph);
-        let size = big * smoothstep(0.0, 0.10, ph) * (1.0 - smoothstep(0.88, 1.0, ph)) * (1.0 + 0.20 * l.bass);
+        let size = wet * big * smoothstep(0.0, 0.10, ph) * (1.0 - smoothstep(0.88, 1.0, ph)) * (1.0 + 0.20 * l.bass);
         let far = mix(0.075 * (1.0 - in_ * in_), 0.078, out_ * out_ * (3.0 - 2.0 * out_));
         let at = c.xy + n * (size * select(1.55, 1.95, side >= 3) + far) + vec2<f32>(-n.y, n.x) * (q.x - 0.5) * 0.06 * (1.0 - in_ + out_);
         if size < 0.002 || distance(p, at) > 0.17 {
@@ -250,12 +266,12 @@ fn fs_mercury_f(v: Full) -> @location(0) vec4<f32> {
         // the neck as they meet, and the thread as they part
         let meet = smoothstep(0.18, 0.28, ph);
         let snap = smoothstep(0.76, 0.85, ph);
-        let thick = big * meet * (1.0 - 0.55 * out_) * (1.0 - snap);
+        let thick = min(wet, 1.0) * big * meet * (1.0 - 0.55 * out_) * (1.0 - snap);
         if thick > 0.001 {
             suit = mercury_join(suit, mercury_neck(p, c.xy - n * 0.003, at, thick * 0.60, thick * 0.50, 0.55 + 0.25 * out_), 0.010);
         }
         // a bead left on the letter after the thread breaks
-        let bead = big * 0.55 * snap * (1.0 - smoothstep(0.86, 0.98, ph));
+        let bead = min(wet, 1.0) * big * 0.55 * snap * (1.0 - smoothstep(0.86, 0.98, ph));
         if bead > 0.001 {
             suit = mercury_join(suit, mercury_ball(p, c.xy + n * bead * (0.7 + 2.0 * snap * (1.0 - smoothstep(0.80, 0.95, ph))), bead), 0.012);
         }
@@ -278,11 +294,11 @@ fn fs_mercury_f(v: Full) -> @location(0) vec4<f32> {
                 foot = y - 0.006;
             }
         }
-        if foot > -8.0 {
+        if foot > -8.0 && wet > 0.0 {
             let grow = smoothstep(0.0, 0.35, ph);
             let fall = max(ph - 0.35, 0.0);
             let y = foot - 0.046 * grow - 2.4 * fall * fall;
-            let r = 0.0135 * (0.45 + 0.55 * grow);
+            let r = 0.0135 * wet * (0.45 + 0.55 * grow);
             drips = mercury_join(drips, mercury_ball(p, vec2<f32>(x, y), r), 0.012);
             // the thread it hangs on
             let up = clamp((p.y - y) / max(foot - y, 1e-3), 0.0, 1.0);
@@ -435,7 +451,8 @@ fn fs_mercury(v: Full) -> @location(0) vec4<f32> {
     let away = select(vec2<f32>(0.62, 0.235), vec2<f32>(-0.62, 0.235), k == 1);
     let c = mix(away + vec2<f32>(0.03 * sin(t * 0.23), 0.02 * sin(t * 0.31)), vec2<f32>(0.0, 0.012 * sin(t * 0.8)), calm);
     let size = mix(0.185, 0.335 + 0.012 * l.beat, calm);
-    let there = 1.0 - hook * (1.0 - calm);
+    let there = (1.0 - hook * (1.0 - calm)) * select(1.0, 0.0, l.knobs.w > 0.5);
+    let metal = mercury_metal(l);
 
     let texel = 1.0 / vec2<f32>(textureDimensions(t_sim4));
     let f0 = textureSampleLevel(t_sim4, s_linear, v.uv, 0.0);
@@ -452,7 +469,9 @@ fn fs_mercury(v: Full) -> @location(0) vec4<f32> {
         let n = mercury_normal(vec2<f32>(fx.z, fy.z) / step_, sd, f0.w);
         var m = mercury_room(reflect(eye, n), p, l);
         // held back, and gone at the razor tips, where it would only flicker
-        m = min(m * 0.8, vec3<f32>(2.2)) * smoothstep(0.0012, 0.006, f0.w);
+        m = min(m * 0.8, vec3<f32>(2.2)) * smoothstep(0.0012, 0.006, f0.w) * metal;
+        // thorns that stand behind a verse keep quiet
+        m *= mix(1.0, 0.22, step(0.5, l.knobs.y) * (1.0 - hook) * l.extra.y);
         // a thin, soft contact shadow hugging the words: the metal stays bright, only its edge dips
         m *= 1.0 - 0.9 * smoothstep(0.16, 0.55, words_lod(v.uv, 2.0).a);
         // and a wider, softer shade around the words, so the letters stay the brightest thing in the frame
@@ -510,6 +529,8 @@ fn fs_mercury(v: Full) -> @location(0) vec4<f32> {
         let lit = (chrome * (0.60 + 0.40 * ink) + ink * (0.42 + 0.22 * face) + vec3<f32>(1.3) * gleam * face) * bevel;
         m = mix(m, lit, max(letter, solid));
         m = mix(m, min(m, vec3<f32>(2.5)) * 0.8 + vec3<f32>(0.34, 0.35, 0.37) * (0.35 + 0.65 * sat(0.55 + n.y)), molten);
+        // Coloured metal burns out to a pale highlight, so letters stay as bright as chrome.
+        m = mix(pow(max(m, vec3<f32>(0.0)), vec3<f32>(select(1.35, 1.0, l.knobs.x < 0.5))) * metal, m, smoothstep(2.4, 5.0, luma(m)) * 0.5);
         col = mix(col, m, max(smoothstep(px, -px, d), solid));
     }
     return vec4<f32>(col, 1.0);

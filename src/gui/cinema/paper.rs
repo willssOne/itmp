@@ -32,6 +32,7 @@ pub struct Scene<'a> {
     /// How long the title card has been up.
     pub title: Option<f64>,
     pub shot: i64,
+    pub knobs: [f32; 4],
 }
 
 /// One pose of the page.
@@ -183,6 +184,7 @@ impl Desk {
             backing: voices.map(|(i, _)| i).collect(),
             title: scene.title,
             shot: scene.shot,
+            knobs: scene.knobs,
         };
         let paste = match scene.cast {
             Cast::Posters => poster::paint(&moment, &mut self.press),

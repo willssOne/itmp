@@ -7,6 +7,7 @@ use gpui::{point, px, App, Bounds, Hsla, Pixels, Window};
 
 use super::director::Style;
 use super::kinetic::{self, Beat, Block, Case, Face, Lettering, Room, Row, Setting};
+use super::tune::Letters;
 use super::words::{Lead, Script};
 
 /// Where the backing vocals' band starts on a stage, as a share of the picture's height.
@@ -41,11 +42,13 @@ impl Title {
             largest: 150. * room.scale,
             leading: 1.1,
             space: 0.25,
-            face: Face::Bold,
+            face: lettering.face,
             case: if lettering.upper { Case::Upper } else { Case::Lower },
-            accent: false,
+            grow: 1.,
+            accent: None,
             left: false,
             stretch: false,
+            alone: false,
         }
     }
 }
@@ -121,6 +124,8 @@ pub struct Show {
     pub room: Room,
     /// The film the words are for; `None` puts them on top of a stage.
     pub lettering: Option<&'static Lettering>,
+    /// What the listener changed about them.
+    pub letters: Letters,
     /// A song that never shouts.
     pub cold: bool,
     pub line: Option<Line>,
@@ -168,6 +173,7 @@ impl Show {
                 ([0.5, y], ends)
             }
         };
+        let at = if self.is_fixed() { at } else { self.letters.place(at) };
         let y = y_of(at[1]);
         (w * at[0], if self.is_fixed() { y } else { y.min(ends - line.block.h / 2.) })
     }

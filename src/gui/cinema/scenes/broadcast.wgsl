@@ -260,14 +260,15 @@ fn bc_channel(w: vec2<f32>, g: BcG) -> vec2<f32> {
 fn bc_picture(s: BcSet, sc: vec2<f32>, w: vec2<f32>, g: BcG) -> vec3<f32> {
     let ch = bc_channel(w, g);
     let st = i32(ch.x);
-    let r = rand23(s.id + vec2<i32>(st * 31, st * 7));
+    let r = bc_dice(s.id, st);
     let fix = rand23(s.id * 3 + vec2<i32>(5, 9));
     let flip = vec2<f32>(sc.x, -sc.y) * 0.5;
     let whole = vec2<f32>(0.5) + flip * vec2<f32>(1.0, 0.98);
     var c: vec3<f32>;
     // video walls: a block of 3 by 2 sets shows one picture between them
     let bk = vec2<i32>(i32(floor(f32(s.id.x + 30) / 3.0)), (s.id.y + 1) / 2);
-    let br = rand23(bk * 5 + vec2<i32>(st * 13, 2));
+    var br = rand23(bk * 5 + vec2<i32>(st * 13, 2));
+    br.x = select(br.x, 1.0, b_layer[0].knobs.x > 1.5);
     if s.kind == 1 && br.x < 0.46 {
         let cell = vec2<f32>(f32(s.id.x + 30 - bk.x * 3), f32(s.id.y - (bk.y * 2 - 1)));
         let u = (cell.x + 0.5 + flip.x) / 3.0;
@@ -326,10 +327,20 @@ fn bc_wave(beats: f32) -> f32 {
     return exp(-3.0 * f) * bc_ss(0.0, 0.22, f) * 1.5;
 }
 
+// What is on a set: all kinds of channels, the cover on every one, static, or test cards and scopes.
+fn bc_dice(id: vec2<i32>, st: i32) -> vec3<f32> {
+    var r = rand23(id + vec2<i32>(st * 31, st * 7));
+    let k = i32(b_layer[0].knobs.x);
+    if k == 1 { r.x *= 0.33; }
+    if k == 2 { r.x = mix(0.795, 0.95, r.x); }
+    if k == 3 { r.x = mix(0.67, 0.785, r.x); }
+    return r;
+}
+
 // A set's light in one colour, for its neighbours, the floor and the air.
 fn bc_tone(id: vec2<i32>, w: vec2<f32>, g: BcG) -> vec3<f32> {
     let st = i32(bc_channel(w, g).x);
-    let r = rand23(id + vec2<i32>(st * 31, st * 7));
+    let r = bc_dice(id, st);
     var c = soft_at(r.yz);
     if r.x > 0.93 { c = vec3<f32>(0.01); } else if r.x > 0.47 && r.x < 0.57 { c = select(vec3<f32>(0.5, 0.25, 0.07), vec3<f32>(0.1, 0.22, 0.5), r.y > 0.55); } else if r.x > 0.57 { c = mix(c, lamp(i32(r.y * 5.0) % 5) * 0.3, 0.6); } else { c = mix(c, vec3<f32>(0.22), 0.3); }
     let wave = bc_wave(g.beats - length(w - BC_TC) * mix(0.16, 0.26, g.hook));
@@ -406,7 +417,9 @@ fn bc_giant_screen(sc: vec2<f32>, foot: f32, g: BcG) -> vec3<f32> {
     c *= 1.0 - 0.7 * bc_ss(0.0, 0.25, near_);
     let ar = words_lod(uv + vec2<f32>(0.0016, 0.0), lod).a;
     let ab = words_lod(uv - vec2<f32>(0.0016, 0.0), lod).a;
-    let ink = wl.rgb;
+    // white, green or amber phosphor
+    let glow_k = i32(b_layer[0].knobs.z);
+    let ink = mix(wl.rgb, luma(wl.rgb) * select(vec3<f32>(1.35, 0.78, 0.2), vec3<f32>(0.3, 1.25, 0.42), glow_k == 1), select(0.0, 0.92, glow_k > 0));
     let scan = 0.9 + 0.1 * cos(sc.y * 150.0 * PI);
     c = mix(c, ink * 2.5 * scan, wl.a);
     c += vec3<f32>(1.2 * max(ar - wl.a, 0.0), 0.0, 0.0) + vec3<f32>(0.0, 0.15, 1.4) * max(ab - wl.a, 0.0);
@@ -416,7 +429,11 @@ fn bc_giant_screen(sc: vec2<f32>, foot: f32, g: BcG) -> vec3<f32> {
 
 // --- shading --- //
 
-fn bc_body(m: i32, r: f32) -> vec3<f32> {
+fn bc_body(m0: i32, r: f32) -> vec3<f32> {
+    let pick = i32(b_layer[0].knobs.y);
+    // all kinds, wood, black plastic, or the orange ones
+    let m = select(m0, array<i32, 4>(0, 0, 2, 4)[clamp(pick, 0, 3)], pick > 0);
+    if pick == 3 { return vec3<f32>(0.42, 0.07, 0.012) * (0.8 + 0.4 * r); }
     if m == 0 { return vec3<f32>(0.11, 0.045, 0.016); }        // walnut
     if m == 1 { return vec3<f32>(0.15, 0.155, 0.165); }        // grey monitor
     if m == 2 { return vec3<f32>(0.022, 0.022, 0.026); }       // black portable
@@ -630,7 +647,9 @@ fn bc_pose(k: i32) -> BcCam {
 }
 
 fn bc_camera(g: BcG) -> BcCam {
-    let z = max(b_layer[0].pace.z, 0.0);
+    // Moving from place to place, or staying in front, or close.
+    let stay = i32(b_layer[0].knobs.w);
+    let z = select(max(b_layer[0].pace.z, 0.0), select(1.0, 3.0, stay == 2), stay > 0);
     let k = i32(floor(z));
     let f = bc_ss(0.0, 1.0, fract(z));
     let a = bc_pose(k + 3);

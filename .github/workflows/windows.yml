@@ -121,7 +121,7 @@ jobs:
             }
           }
           Get-Content "$t\stderr.txt" | Where-Object { $_ -notlike 'PEAR_RENDER*' } | Select-Object -Last 60
-          Remove-Item target\release\vulkan-1.dll
+          Remove-Item target\release\vulkan-1.dll -Force -ErrorAction SilentlyContinue
           if (-not (Select-String -Path "$t\stderr.txt" -Pattern "PEAR_TEST quit" -Quiet)) { throw "Cinema did not run through" }
 
       - uses: actions/upload-artifact@v4

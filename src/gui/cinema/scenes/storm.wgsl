@@ -23,6 +23,17 @@ fn storm_mem(i: i32) -> vec4<f32> {
     return textureLoad(t_flow, vec2<i32>(i, 0), 0);
 }
 
+// How far apart the walls stand, how fast the flight is and how much it strikes: the listener's to pick.
+fn storm_width() -> f32 {
+    let k = b_layer[0].knobs.z;
+    return select(select(storm_gap, 7.0, k == 1.0), 1.5, k == 2.0);
+}
+
+fn storm_pace() -> f32 {
+    let k = b_layer[0].knobs.y;
+    return select(select(1.0, 3.2, k == 1.0), 0.3, k == 2.0);
+}
+
 // The shape of the clouds: towers left and right of the flight, a rolling deck below. >0 is inside.
 fn storm_shape(p: vec3<f32>, gap: f32) -> f32 {
     let bend = sin(p.z * 0.11) * 1.1;
@@ -92,7 +103,7 @@ fn storm_picture(o: vec3<f32>, d: vec3<f32>, seen: f32) -> vec4<f32> {
 
 // Forward only: the clock, the music's travel and the distance flown while hooked. Memory keeps `dist` exact.
 fn storm_flight(t: f32, travel: f32, dist: f32) -> f32 {
-    return 4.0 + t * 0.95 + travel * 0.12 + dist;
+    return 4.0 + (t * 0.95 + travel * 0.12 + dist) * storm_pace();
 }
 
 struct StormSet {
@@ -155,7 +166,7 @@ fn storm_view(uv: vec2<f32>) -> StormView {
     let box = l.text_box;
     let words = l.extra.y * (1.0 - smoothstep(-0.02, 0.20, max(max(box.x - uv.x, uv.x - box.z), max(box.y - uv.y, uv.y - box.w))));
     let dir = normalize(vec3<f32>(p.x + ox, p.y + tilt, lens));
-    return StormView(vec3<f32>(bend + aim, up + 0.10 * sin(t * 0.5), z), dir, storm_gap, words, bend, lens, tilt, roll, ox, m4.x, m4.y);
+    return StormView(vec3<f32>(bend + aim, up + 0.10 * sin(t * 0.5), z), dir, storm_width(), words, bend, lens, tilt, roll, ox, m4.x, m4.y);
 }
 
 // Where world point `at` lands on screen (centred) for the camera `c`: the inverse of the ray in storm_view.
@@ -381,6 +392,8 @@ fn fs_storm_mind(v: Full) -> @location(0) vec4<f32> {
     let m4 = storm_mem(4);
     let m5 = storm_mem(5);
     let hk = l.cut.w;
+    // 0 as the song asks, 1 all the time, 2 only the big ones, 3 none.
+    let often = l.knobs.x;
     let quiet = select(0.0, 1.0, l.focus > 0.85 && l.extra.y < 0.2);
 
     // The hook eases over seconds, never a step; the flight is a little faster while it lasts.
@@ -408,7 +421,7 @@ fn fs_storm_mind(v: Full) -> @location(0) vec4<f32> {
     }
     var kind = 0.0;
     var pw = 0.0;
-    if fresh && m0.x > 0.40 {
+    if fresh && m0.x > 0.40 && often < 2.5 {
         let r = rand23(vec2<i32>(i32(hit), 911));
         let strong = smoothstep(0.30, 0.65, l.bass);
         if hk > 0.5 {
@@ -416,12 +429,12 @@ fn fs_storm_mind(v: Full) -> @location(0) vec4<f32> {
                 kind = 3.0;
                 pw = 1.0;
                 pend = 0.0;
-            } else if r.x < 0.80 {
+            } else if r.x < select(0.80, 0.0, often > 1.5) || often == 1.0 {
                 kind = select(2.0, 1.0, r.y < 0.22);
                 pw = mix(0.70, 1.00, r.z);
             }
-        } else if quiet < 0.5 && (r.x < 0.34 + 0.40 * strong || m0.x > 1.6) {
-            kind = select(2.0, 1.0, r.y < 0.30);
+        } else if often == 1.0 || (often < 0.5 && quiet < 0.5 && (r.x < 0.34 + 0.40 * strong || m0.x > 1.6)) {
+            kind = select(select(2.0, 1.0, r.y < 0.30), 3.0, often == 1.0 && r.x > 0.8);
             pw = mix(0.60, 0.95, r.z);
         }
     }
@@ -452,7 +465,7 @@ fn fs_storm_mind(v: Full) -> @location(0) vec4<f32> {
     if slot != lastSlot {
         let q = rand23(vec2<i32>(i32(slot), 133));
         let chance = select(select(0.40, 0.55, hk > 0.5), 0.15, quiet > 0.5);
-        if q.x < chance {
+        if q.x < chance * select(1.0, select(1.5, 0.0, often > 1.5), often > 0.5) {
             sA = 0.0;
             sSeed = slot;
             sPow = mix(0.6, 1.3, q.y);

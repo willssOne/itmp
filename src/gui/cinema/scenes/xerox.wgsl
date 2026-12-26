@@ -54,11 +54,18 @@ fn xr_torn(p: vec2<f32>, b: vec2<f32>, seed: f32) -> f32 {
     return xr_box(p, b) + r;
 }
 
-fn xr_paper(m: f32) -> vec3<f32> {
-    return mix(vec3<f32>(1.95, 1.95, 1.92), vec3<f32>(0.004, 0.004, 0.005), m);
+// The paper in the tray: white, black (and white in the hook), kraft, or the cover's colour.
+fn xr_paper(m0: f32) -> vec3<f32> {
+    let k = i32(b_layer[0].knobs.x);
+    let m = select(m0, 1.0 - m0, k == 1);
+    var sheet = vec3<f32>(1.95, 1.95, 1.92);
+    if k == 2 { sheet = vec3<f32>(0.80, 0.50, 0.27); }
+    if k == 3 { sheet = mix(vec3<f32>(0.75), lamp(0) * 1.2, 0.8) + 0.12; }
+    return mix(sheet, vec3<f32>(0.004, 0.004, 0.005), m);
 }
 
-fn xr_ink(m: f32) -> vec3<f32> {
+fn xr_ink(m0: f32) -> vec3<f32> {
+    let m = select(m0, 1.0 - m0, b_layer[0].knobs.x == 1.0);
     return mix(vec3<f32>(0.004, 0.004, 0.005), vec3<f32>(1.45, 1.42, 1.34), m);
 }
 
@@ -89,7 +96,10 @@ fn xr_src(uv: vec2<f32>) -> vec3<f32> {
 }
 
 // The cover photocopied at uv: x = black toner 0..1, y = spot-colour plate 0..1.
-fn xr_copy(uv: vec2<f32>, p: vec2<f32>, cell: f32, seed: f32) -> vec2<f32> {
+fn xr_copy(uv: vec2<f32>, p: vec2<f32>, cell0: f32, seed: f32) -> vec2<f32> {
+    // the copier's screen: as it is, coarse or fine
+    let screen = b_layer[0].knobs.y;
+    let cell = cell0 * select(1.0, select(1.9, 0.62, screen > 1.5), screen > 0.5);
     let l = luma(encoded(xr_src(uv)));
     // The cover is night-dark (median luma about 0.24): centre the toner cut there so the picture holds.
     let dark = 1.0 - xr_ss(0.12, 0.36, l);
@@ -736,7 +746,8 @@ fn fs_xerox(v: Full) -> @location(0) vec4<f32> {
     col *= 1.0 + 0.03 * (2.0 * rand1(pose * 1.7 + 7.0) - 1.0);
     // The copier's light bar, moving in poses, now and then.
     let bar_y = mix(-0.66, 0.66, fract(pose / 12.0 * 0.11));
-    let bar_on = step(0.7, rand1(floor(pose / 108.0) * 3.0 + 1.0));
+    // now and then, all the time, or never
+    let bar_on = select(step(0.7, rand1(floor(pose / 108.0) * 3.0 + 1.0)), 2.0 - l.knobs.z, l.knobs.z > 0.5);
     let bar = exp(-pow((p.y - bar_y) / 0.035, 2.0)) * bar_on;
     col *= 1.0 + 0.8 * bar;
     return vec4<f32>(col, alpha);

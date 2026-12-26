@@ -4,7 +4,8 @@
 use gpui::film::{FilmCamera, FilmMemory, FilmPoints, FilmScene, MemorySize};
 
 use super::director::Style;
-use super::kinetic::Lettering;
+use super::tune::Knob;
+use super::kinetic::{Face, Lettering};
 
 /// Who sets the words of a [`Reel`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,12 +28,16 @@ pub struct Reel {
     pub letters: Lettering,
     /// How much of the camera's jolts it takes.
     pub shake: f32,
+    /// How much of the flash on hard cuts it shows.
+    pub flash: f32,
     /// How long its shots last, against the usual.
     pub hold: f32,
     /// Whether shots dissolve into each other; by the song's heat if `None`.
     pub soft: Option<bool>,
     /// Drawings a second, for stop motion.
     pub fps: Option<f32>,
+    /// What the listener can change about it, at most four.
+    pub options: &'static [Knob],
 }
 
 impl Reel {
@@ -82,6 +87,34 @@ pub const DREAM: FilmCamera = FilmCamera {
 };
 pub const VHS: FilmCamera = FilmCamera { bloom: 1.2, vhs: 1., grain: 0.5, vignette: 0.45, contrast: 0.96, saturation: 1.22, ..PLAIN };
 pub const NOIR: FilmCamera = FilmCamera { grain: 0.75, vignette: 0.7, saturation: 0., contrast: 1.16, ..PLAIN };
+const ANAMORPHIC: FilmCamera =
+    FilmCamera { bloom: 1.2, halation: 0.8, streak: 0.5, grain: 0.3, vignette: 0.4, warmth: 0.2, aberration: 0.0014, contrast: 1.06, saturation: 1.1, ..PLAIN };
+const NEON: FilmCamera = FilmCamera { bloom: 1.9, halation: 0.6, grain: 0.12, vignette: 0.35, aberration: 0.0014, contrast: 1.1, saturation: 1.5, ..PLAIN };
+const GOLDEN: FilmCamera = FilmCamera { bloom: 1.5, halation: 1.5, grain: 0.28, vignette: 0.38, warmth: 1.1, contrast: 1.02, saturation: 1.05, ..PLAIN };
+const COLD: FilmCamera = FilmCamera { grain: 0.3, vignette: 0.45, warmth: -0.9, contrast: 1.08, saturation: 0.85, ..PLAIN };
+const FADED: FilmCamera = FilmCamera { bloom: 1.1, grain: 0.5, vignette: 0.25, warmth: 0.6, contrast: 0.8, saturation: 0.75, ..PLAIN };
+const BLEACH: FilmCamera = FilmCamera { grain: 0.6, vignette: 0.5, warmth: 0.1, contrast: 1.3, saturation: 0.45, ..PLAIN };
+const HOME: FilmCamera =
+    FilmCamera { bloom: 1.2, halation: 1.6, grain: 0.95, vignette: 0.6, warmth: 0.85, aberration: 0.0018, vhs: 0.25, contrast: 0.94, saturation: 1.15, ..PLAIN };
+
+/// The film stock of a look picked by hand; none for the scene's own.
+pub fn stock(look: &str) -> Option<FilmCamera> {
+    Some(match look {
+        "film" => FILM,
+        "clean" => CLEAN,
+        "dream" => DREAM,
+        "vhs" => VHS,
+        "noir" => NOIR,
+        "anamorphic" => ANAMORPHIC,
+        "neon" => NEON,
+        "golden" => GOLDEN,
+        "cold" => COLD,
+        "faded" => FADED,
+        "bleach" => BLEACH,
+        "home" => HOME,
+        _ => return None,
+    })
+}
 
 const fn memory(entry: &'static str, size: MemorySize) -> FilmMemory {
     FilmMemory { entry, size, steps: 1 }
@@ -89,22 +122,24 @@ const fn memory(entry: &'static str, size: MemorySize) -> FilmMemory {
 
 /// What most reels share.
 const BASE: Reel = Reel {
-    scene: FilmScene { name: "", source: "", entry: "", memory: &[], points: None, quality: 1., detail: 3.7 },
+    scene: FilmScene { name: "", source: "", entry: "", memory: &[], points: None, model: None, quality: 1., detail: 3.7 },
     camera: FILM,
     words: None,
     cast: Cast::Type,
     letters: Lettering::PLAIN,
     shake: 0.5,
+    flash: 1.,
     hold: 1.,
     soft: None,
     fps: None,
+    options: &[],
 };
 
 macro_rules! scene {
     ($name:literal, $file:literal, $entry:literal, $($field:ident: $value:expr),* $(,)?) => {
         FilmScene { $($field: $value,)* ..FilmScene {
             name: $name, source: include_str!(concat!("scenes/", $file, ".wgsl")), entry: $entry,
-            memory: &[], points: None, quality: 1., detail: 3.7,
+            memory: &[], points: None, model: None, quality: 1., detail: 3.7,
         } }
     };
 }
@@ -118,48 +153,38 @@ pub static STORM: Reel = Reel {
     shake: 0.45,
     hold: 2.2,
     soft: Some(false),
+    options: &[
+        Knob { key: "strikes", name: "Lightning", choices: &["With the drums", "Constant", "Rare", "None"] },
+        Knob { key: "speed", name: "Flight", choices: &["Steady", "Fast", "Drifting"] },
+        Knob { key: "clouds", name: "Clouds", choices: &["Canyon", "Open sky", "Narrow"] },
+    ],
     ..BASE
 };
 
-/// One long shot of a boat on a moonlit sea, which now and then goes under water.
-pub static TIDE: Reel = Reel {
-    scene: scene!("tide", "tide", "fs_tide", memory: &[memory("fs_tide_mind", MemorySize::Fixed(2, 1))], quality: 0.75),
-    camera: FilmCamera { grain: 0.2, bloom: 1.5, ..DREAM },
-    words: Some(2.6),
-    letters: Lettering {
-        verse: Style::Float,
-        at: [0.065, 0.37],
-        room: [0.46, 0.42],
-        hook_at: [0.065, 0.37],
-        hook_room: [0.48, 0.46],
-        title: [0.425, 0.42],
-        left: true,
-        ..Lettering::PLAIN
-    },
-    shake: 0.35,
-    soft: Some(false),
-    ..BASE
-};
-
-/// Behind the wheel at night in the rain, with the words glowing over the road.
+/// Chasing a black coupe down the night expressway: headlights on the asphalt, lamps and billboards flying past, and the hook takes you into the tunnel.
 pub static NIGHT_DRIVE: Reel = Reel {
     scene: scene!("nightdrive", "nightdrive", "fs_nightdrive",
-        memory: &[memory("fs_nightdrive_world", MemorySize::Share(0.46)), memory("fs_nightdrive_blur", MemorySize::Share(0.2))]),
-    camera: FilmCamera { grain: 0.1, bloom: 0.9, vignette: 0.4, warmth: 0.15, aberration: 0.0006, ..FILM },
+        memory: &[memory("fs_nightdrive_state", MemorySize::Fixed(4, 1))], model: Some(include_bytes!("scenes/coupe.png"))),
+    camera: FilmCamera { grain: 0.11, bloom: 0.85, halation: 0.5, vignette: 0.34, warmth: 0.1, aberration: 0.0006, contrast: 1.05, ..FILM },
     letters: Lettering {
-        white: 0xfff3e4,
-        at: [0.5, 0.31],
-        room: [0.74, 0.36],
-        hook_at: [0.5, 0.33],
-        hook_room: [0.76, 0.44],
+        at: [0.5, 0.25],
+        room: [0.76, 0.33],
+        hook_at: [0.5, 0.265],
+        hook_room: [0.74, 0.4],
+        backing: 0.5,
         title: [0.5, 0.27],
-        backing: 0.55,
+        white: 0xfff4e8,
         fixed: true,
         ..Lettering::PLAIN
     },
-    shake: 0.35,
-    hold: 1.2,
-    soft: Some(false),
+    shake: 0.3,
+    hold: 1.15,
+    options: &[
+        Knob { key: "route", name: "Route", choices: &["Expressway", "Tunnel", "Mountain"] },
+        Knob { key: "weather", name: "Weather", choices: &["Clear", "Rain", "Fog", "Snow"] },
+        Knob { key: "view", name: "View", choices: &["Changing", "Behind", "Hood"] },
+        Knob { key: "lights", name: "Lights", choices: &["Cover", "Sodium", "White"] },
+    ],
     ..BASE
 };
 
@@ -175,6 +200,12 @@ pub static MERCURY: Reel = Reel {
     camera: FilmCamera { grain: 0.08, bloom: 0.9, vignette: 0.3, ..CLEAN },
     letters: Lettering { scale: 1.16, room: [0.84, 0.56], hook_room: [0.84, 0.68], ..Lettering::PLAIN },
     shake: 0.6,
+    options: &[
+        Knob { key: "metal", name: "Metal", choices: &["Chrome", "Gold", "Rose gold", "Blue steel", "Cover"] },
+        Knob { key: "thorns", name: "Thorns", choices: &["In hooks", "Always", "Never"] },
+        Knob { key: "drops", name: "Drops", choices: &["Some", "Heavy", "None"] },
+        Knob { key: "balloon", name: "Balloon", choices: &["On", "Off"] },
+    ],
     ..BASE
 };
 
@@ -196,6 +227,12 @@ pub static BROADCAST: Reel = Reel {
         ..Lettering::PLAIN
     },
     shake: 0.4,
+    options: &[
+        Knob { key: "channel", name: "Channels", choices: &["Mixed", "Cover", "Static", "Test cards"] },
+        Knob { key: "sets", name: "Sets", choices: &["Mixed", "Wood", "Black", "Orange"] },
+        Knob { key: "glow", name: "Words", choices: &["White", "Green", "Amber"] },
+        Knob { key: "camera", name: "Camera", choices: &["Moving", "Front", "Close"] },
+    ],
     ..BASE
 };
 
@@ -211,6 +248,12 @@ pub static SWARM: Reel = Reel {
     words: Some(2.2),
     letters: Lettering { verse: Style::Still, hook: Style::Still, ..Lettering::PLAIN },
     shake: 0.6,
+    options: &[
+        Knob { key: "burn", name: "Sparks", choices: &["Cover", "Embers", "Ice", "Stars"] },
+        Knob { key: "hook", name: "Hooks", choices: &["Tunnel", "Stay outside"] },
+        Knob { key: "dust", name: "Dust", choices: &["Some", "Thick", "None"] },
+        Knob { key: "size", name: "Size", choices: &["Fine", "Coarse"] },
+    ],
     ..BASE
 };
 
@@ -222,6 +265,11 @@ pub static XEROX: Reel = Reel {
     cast: Cast::Zine,
     shake: 0.,
     fps: Some(24.),
+    options: &[
+        Knob { key: "paper", name: "Paper", choices: &["White", "Black", "Kraft", "Cover"] },
+        Knob { key: "screen", name: "Screen", choices: &["Normal", "Coarse", "Fine"] },
+        Knob { key: "lamp", name: "Copier light", choices: &["Now and then", "Always", "Never"] },
+    ],
     ..BASE
 };
 
@@ -234,6 +282,11 @@ pub static WET_PAINT: Reel = Reel {
     ]),
     camera: FilmCamera { grain: 0.2, bloom: 0.9, ..FILM },
     words: Some(2.5),
+    options: &[
+        Knob { key: "stir", name: "Stirring", choices: &["Normal", "Wild", "Gentle"] },
+        Knob { key: "paint", name: "Paint", choices: &["Oil", "Thick", "Thin"] },
+        Knob { key: "shine", name: "Shine", choices: &["Glossy", "Matte", "Wet"] },
+    ],
     ..BASE
 };
 
@@ -244,6 +297,574 @@ pub static FLY_POSTER: Reel = Reel {
     cast: Cast::Posters,
     shake: 0.,
     fps: Some(24.),
+    options: &[
+        Knob { key: "inks", name: "Inks", choices: &["Cover", "Red and black", "Acid", "Blue and orange", "Grey"] },
+        Knob { key: "light", name: "Light", choices: &["Flash", "Street lamp", "Dusk"] },
+        Knob { key: "paper", name: "Paper", choices: &["Creased", "Worn out", "Smooth"] },
+    ],
+    ..BASE
+};
+
+/// The cover and the words are dragged over a scanner's glass while the lamp runs: stretched, waved, torn, and burnt in row by row.
+pub static SCANNER: Reel = Reel {
+    scene: scene!("scanner", "scanner", "fs_scanner", memory: &[
+        memory("fs_scanner_state", MemorySize::Fixed(4, 1)),
+        memory("fs_scanner_page", MemorySize::Share(1.)),
+        memory("fs_scanner_type", MemorySize::Share(1.)),
+    ]),
+    camera: FilmCamera { bloom: 0.55, halation: 0.1, grain: 0.08, vignette: 0.12, aberration: 0., contrast: 1.06, saturation: 1.05, exposure: 1.0, ..CLEAN },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.34, 0.5],
+        room: [0.58, 0.5],
+        hook_at: [0.5, 0.5],
+        hook_room: [0.84, 0.44],
+        hook_leading: 1.08,
+        scale: 1.1,
+        backing: 0.9,
+        hook_face: Some(Face::Anton),
+        accent: None,
+        title: [0.5, 0.5],
+        ..Lettering::PLAIN
+    },
+    shake: 0.15,
+    hold: 1.2,
+    soft: Some(false),
+    options: &[
+        Knob { key: "lid", name: "Lid", choices: &["Black", "White", "Cover"] },
+        Knob { key: "drag", name: "Drag", choices: &["Normal", "Gentle", "Wild"] },
+        Knob { key: "ink", name: "Ink", choices: &["Colour", "Grey", "One ink"] },
+    ],
+    flash: 0.,
+    ..BASE
+};
+
+/// The song as a black and white manga page: your cover inked into slamming panels, the lyrics in speech bubbles, the hook as a full-page splash.
+pub static MANGA: Reel = Reel {
+    scene: scene!("manga", "manga", "fs_manga", memory: &[
+        memory("fs_manga_state", MemorySize::Fixed(10, 1)),
+        memory("fs_manga_near_x", MemorySize::Share(0.5)),
+        memory("fs_manga_near", MemorySize::Share(0.5)),
+        memory("fs_manga_flat", MemorySize::Fixed(1000, 1000)),
+        memory("fs_manga_ink", MemorySize::Fixed(1000, 1000)),
+    ]),
+    camera: FilmCamera { bloom: 0.0, halation: 0., grain: 0.0, vignette: 0.0, aberration: 0.0, contrast: 1.0, saturation: 1.0, warmth: 0.0, exposure: 1.0, ..CLEAN },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.5, 0.47],
+        room: [0.42, 0.52],
+        hook_at: [0.5, 0.47],
+        hook_room: [0.82, 0.66],
+        hook_leading: 1.1,
+        leading: 1.34,
+        scale: 0.95,
+        backing: 0.91,
+        upper: true,
+        face: Face::Marker,
+        hook_face: Some(Face::Anton),
+        accent: Some(Face::Anton),
+        title: [0.5, 0.74],
+        tint: Some(0xff0000),
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.,
+    soft: Some(false),
+    fps: Some(24.),
+    options: &[
+        Knob { key: "ink", name: "Ink", choices: &["Cover", "Black", "Red", "Night"] },
+        Knob { key: "tone", name: "Tone", choices: &["Dots", "Lines", "Hatching"] },
+        Knob { key: "layout", name: "Layout", choices: &["Pages", "Splash", "Strips"] },
+    ],
+    flash: 0.,
+    ..BASE
+};
+
+/// A photographer's contact sheet on a light table: your cover as rows of film frames, ringed in grease pencil, with the lyrics written on the film.
+pub static CONTACT_SHEET: Reel = Reel {
+    scene: scene!("contact", "contact", "fs_contact", memory: &[
+        memory("fs_contact_state", MemorySize::Fixed(8, 1)),
+        memory("fs_contact_sharp", MemorySize::Share(1.)),
+    ]),
+    camera: FilmCamera { bloom: 0.22, halation: 0.12, grain: 0.1, vignette: 0.22, aberration: 0.0002, contrast: 1.0, saturation: 1.05, exposure: 1.0, warmth: 0.0, ..CLEAN },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.5, 0.47],
+        room: [0.43, 0.44],
+        hook_at: [0.5, 0.47],
+        hook_room: [0.8, 0.6],
+        hook_leading: 1.02,
+        leading: 1.22,
+        scale: 1.0,
+        backing: 0.91,
+        upper: true,
+        face: Face::Marker,
+        hook_face: Some(Face::Anton),
+        accent: Some(Face::Marker),
+        title: [0.5, 0.5],
+        tint: Some(0xff0000),
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.15,
+    soft: Some(false),
+    fps: Some(24.),
+    options: &[
+        Knob { key: "film", name: "Film", choices: &["B&W", "Colour", "Negative", "Redscale"] },
+        Knob { key: "pencil", name: "Pencil", choices: &["Red", "Yellow", "White", "None"] },
+        Knob { key: "table", name: "Table", choices: &["Lit", "Dark"] },
+    ],
+    flash: 0.,
+    ..BASE
+};
+
+/// The cover rebuilt as a stained glass window in a black cathedral, its pieces lighting with the music, with the lyrics in leaded glass.
+pub static CATHEDRAL: Reel = Reel {
+    scene: scene!("glass", "glass", "fs_glass", memory: &[
+        memory("fs_glass_seed", MemorySize::Fixed(24, 80)),
+        memory("fs_glass_label", MemorySize::Fixed(512, 512)),
+        memory("fs_glass_h", MemorySize::Fixed(512, 512)),
+        memory("fs_glass_d", MemorySize::Fixed(512, 512)),
+        memory("fs_glass_air", MemorySize::Share(0.34)),
+    ]),
+    camera: FilmCamera { bloom: 0.85, halation: 0.5, grain: 0.16, vignette: 0.3, warmth: 0.05, aberration: 0.0004, contrast: 1.06, saturation: 1.08, exposure: 1.0, ..FILM },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.29, 0.47],
+        room: [0.45, 0.62],
+        hook_at: [0.5, 0.79],
+        hook_room: [0.9, 0.285],
+        hook_leading: 1.06,
+        backing: 0.972,
+        hook_face: Some(Face::Anton),
+        accent: Some(Face::Black),
+        title: [0.5, 0.8],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.25,
+    options: &[
+        Knob { key: "window", name: "Window", choices: &["Lancet", "Triple", "Rose"] },
+        Knob { key: "light", name: "Light", choices: &["Night", "Dawn", "Candles"] },
+        Knob { key: "pieces", name: "Pieces", choices: &["Fine", "Bold"] },
+        Knob { key: "lead", name: "Lead", choices: &["Black", "Gilded"] },
+    ],
+    ..BASE
+};
+
+/// The lyrics as custom rap jewellery: letters packed with real cut diamonds in polished metal, and the cover as a swinging pendant on a Cuban link chain.
+pub static ICED: Reel = Reel {
+    scene: scene!("iced", "iced", "fs_iced", memory: &[
+        memory("fs_iced_swing", MemorySize::Fixed(4, 1)),
+        memory("fs_iced_h", MemorySize::Share(0.5)),
+        memory("fs_iced_d", MemorySize::Share(0.5)),
+        FilmMemory { entry: "fs_iced_pack", size: MemorySize::Fixed(240, 112), steps: 2 },
+        memory("fs_iced_cut", MemorySize::Fixed(256, 128)),
+    ]),
+    camera: FilmCamera { bloom: 0.62, halation: 0.15, grain: 0.1, vignette: 0.3, aberration: 0.0004, contrast: 1.06, saturation: 1.05, exposure: 1.0, ..CLEAN },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.33, 0.48],
+        room: [0.56, 0.74],
+        hook_at: [0.5, 0.455],
+        hook_room: [0.88, 0.76],
+        scale: 1.25,
+        backing: 0.945,
+        hook_face: Some(Face::Bold),
+        accent: None,
+        title: [0.5, 0.75],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.3,
+    options: &[
+        Knob { key: "metal", name: "Metal", choices: &["White gold", "Yellow gold", "Rose gold", "Black"] },
+        Knob { key: "stones", name: "Stones", choices: &["Diamond", "Ruby", "Emerald", "Cover"] },
+        Knob { key: "chain", name: "Chain", choices: &["On", "Off"] },
+        Knob { key: "bed", name: "Bed", choices: &["Velvet", "Black glass"] },
+    ],
+    ..BASE
+};
+
+/// Machine embroidery on a black jacket: the words are sewn in thread by a racing needle, the cover is a big stitched patch.
+pub static STITCH: Reel = Reel {
+    scene: scene!("stitch", "stitch", "fs_stitch", memory: &[
+        memory("fs_stitch_mem", MemorySize::Share(0.5)),
+        memory("fs_stitch_blurx", MemorySize::Share(0.5)),
+        memory("fs_stitch_blury", MemorySize::Share(0.5)),
+        memory("fs_stitch_grain", MemorySize::Share(0.3)),
+        memory("fs_stitch_head", MemorySize::Fixed(4, 1)),
+    ]),
+    camera: FilmCamera { bloom: 0.3, halation: 0., grain: 0.09, vignette: 0.26, aberration: 0.0003, contrast: 1.04, saturation: 1.05, exposure: 1.0, ..CLEAN },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.37, 0.5],
+        room: [0.62, 0.64],
+        hook_at: [0.5, 0.5],
+        hook_room: [0.84, 0.68],
+        hook_leading: 0.98,
+        scale: 1.1,
+        backing: 0.88,
+        title: [0.5, 0.77],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.25,
+    hold: 1.2,
+    soft: Some(false),
+    fps: Some(24.),
+    options: &[
+        Knob { key: "cloth", name: "Cloth", choices: &["Denim", "Fleece", "Satin", "Varsity"] },
+        Knob { key: "thread", name: "Thread", choices: &["White", "Gold", "Cover"] },
+        Knob { key: "stitch", name: "Stitch", choices: &["Satin", "Chenille", "Cross"] },
+    ],
+    ..BASE
+};
+
+/// The cover is printed on heavy old paper and set on fire: the words are branded in white-hot, and the flames take the old ones with them.
+pub static BURN: Reel = Reel {
+    scene: scene!("burn", "burn", "fs_burn", memory: &[
+        memory("fs_burn_front", MemorySize::Share(0.5)),
+        memory("fs_burn_brand", MemorySize::Share(0.5)),
+        memory("fs_burn_flame", MemorySize::Share(0.5)),
+        memory("fs_burn_light", MemorySize::Fixed(160, 90)),
+        memory("fs_burn_relief", MemorySize::Share(0.5)),
+    ]),
+    camera: FilmCamera { bloom: 0.6, halation: 0.5, grain: 0.16, vignette: 0.3, warmth: 0.05, aberration: 0.0004, contrast: 1.05, saturation: 1.05, exposure: 1.0, ..FILM },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.5, 0.47],
+        room: [0.72, 0.6],
+        hook_at: [0.5, 0.46],
+        hook_room: [0.78, 0.66],
+        hook_leading: 0.95,
+        scale: 1.16,
+        backing: 0.9,
+        title: [0.5, 0.5],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.3,
+    hold: 1.4,
+    options: &[
+        Knob { key: "fire", name: "Fire", choices: &["Orange", "Blue", "Green", "Cover"] },
+        Knob { key: "paper", name: "Paper", choices: &["Cover", "Black", "Letter"] },
+        Knob { key: "sparks", name: "Sparks", choices: &["Some", "Many", "None"] },
+    ],
+    ..BASE
+};
+
+/// A huge old station board: every word rattles in on black split flaps, and between the lines the whole board flips into your cover.
+pub static DEPARTURES: Reel = Reel {
+    scene: scene!("flap", "flap", "fs_flap", memory: &[
+        memory("fs_flap_tiles", MemorySize::Fixed(80, 48)),
+        memory("fs_flap_print", MemorySize::Share(1.)),
+    ]),
+    camera: FilmCamera { bloom: 0.45, halation: 0.3, grain: 0.16, vignette: 0.3, warmth: 0.05, aberration: 0.0004, contrast: 1.05, saturation: 1.05, exposure: 1.0, ..FILM },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.34, 0.48],
+        room: [0.56, 0.7],
+        hook_at: [0.5, 0.49],
+        hook_room: [0.84, 0.74],
+        hook_leading: 0.95,
+        scale: 1.12,
+        backing: 0.914,
+        upper: true,
+        accent: None,
+        title: [0.5, 0.5],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.3,
+    hold: 1.3,
+    options: &[
+        Knob { key: "letters", name: "Letters", choices: &["White", "Yellow", "Cover"] },
+        Knob { key: "board", name: "Board", choices: &["Black", "Blue", "Green"] },
+        Knob { key: "size", name: "Flaps", choices: &["Normal", "Large", "Small"] },
+    ],
+    ..BASE
+};
+
+/// A subway train thunders through a wet night station with the lyrics painted across its side in fresh graffiti, and your cover flickering in its windows.
+pub static LAST_TRAIN: Reel = Reel {
+    scene: scene!("train", "train", "fs_train", memory: &[
+        memory("fs_train_state", MemorySize::Fixed(4, 1)),
+        memory("fs_train_h", MemorySize::Share(0.5)),
+        memory("fs_train_d", MemorySize::Share(0.5)),
+        memory("fs_train_gone", MemorySize::Share(0.25)),
+    ]),
+    camera: FilmCamera { bloom: 0.7, halation: 0.35, grain: 0.16, vignette: 0.35, warmth: 0.0, aberration: 0.0004, contrast: 1.06, saturation: 1.08, exposure: 1.0, ..FILM },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.5, 0.48],
+        room: [0.72, 0.56],
+        hook_at: [0.5, 0.47],
+        hook_room: [0.74, 0.58],
+        hook_leading: 1.12,
+        leading: 1.24,
+        scale: 1.3,
+        backing: 0.81,
+        upper: true,
+        hook_face: Some(Face::Anton),
+        accent: None,
+        title: [0.5, 0.5],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.35,
+    hold: 1.3,
+    soft: Some(false),
+    options: &[
+        Knob { key: "train", name: "Train", choices: &["Steel", "Black", "Red", "Cover"] },
+        Knob { key: "paint", name: "Paint", choices: &["Cover", "Chrome", "White"] },
+        Knob { key: "speed", name: "Speed", choices: &["With the music", "Slow", "Fast"] },
+    ],
+    ..BASE
+};
+
+/// A military heat camera is filming your cover: the lyrics are white-hot metal, hot air boils off them, and they leave glowing marks that slowly cool.
+pub static HEAT_VISION: Reel = Reel {
+    scene: scene!("thermal", "thermal", "fs_thermal", memory: &[
+        memory("fs_thermal_body", MemorySize::Fixed(400, 400)),
+        FilmMemory { entry: "fs_thermal_wind", size: MemorySize::Fixed(256, 144), steps: 3 },
+        memory("fs_thermal_air", MemorySize::Share(0.4)),
+        memory("fs_thermal_skin", MemorySize::Share(0.4)),
+    ]),
+    camera: FilmCamera { bloom: 0.55, halation: 0.1, grain: 0.0, vignette: 0.3, warmth: 0.0, aberration: 0.0002, contrast: 1.04, saturation: 1.08, exposure: 1.0, ..CLEAN },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.36, 0.47],
+        room: [0.58, 0.62],
+        hook_at: [0.5, 0.47],
+        hook_room: [0.84, 0.7],
+        hook_leading: 1.06,
+        leading: 1.12,
+        scale: 1.2,
+        backing: 0.87,
+        upper: true,
+        hook_face: Some(Face::Anton),
+        accent: None,
+        title: [0.5, 0.52],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.25,
+    hold: 1.3,
+    soft: Some(false),
+    options: &[
+        Knob { key: "palette", name: "Palette", choices: &["Iron", "White hot", "Black hot", "Rainbow", "Cover"] },
+        Knob { key: "display", name: "Display", choices: &["On", "Off"] },
+        Knob { key: "heat", name: "Heat", choices: &["Normal", "Extreme"] },
+    ],
+    ..BASE
+};
+
+/// A black hole tears the cover apart: its colours stream in as a ribbon and burn up in the blazing disk, and every finished line gets pulled in after it.
+pub static EVENT_HORIZON: Reel = Reel {
+    scene: scene!("horizon", "horizon", "fs_horizon", memory: &[memory("fs_horizon_pull", MemorySize::Share(0.5))]),
+    camera: FilmCamera { bloom: 1.0, halation: 0.35, grain: 0.16, vignette: 0.3, warmth: 0.0, aberration: 0.0005, contrast: 1.05, saturation: 1.06, exposure: 1.0, ..FILM },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.5, 0.755],
+        room: [0.86, 0.36],
+        hook_at: [0.5, 0.43],
+        hook_room: [0.6, 0.5],
+        hook_leading: 0.95,
+        scale: 1.15,
+        backing: 0.94,
+        accent: None,
+        title: [0.5, 0.76],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.35,
+    hold: 1.4,
+    options: &[
+        Knob { key: "disk", name: "Disk", choices: &["Cover", "Gold", "Blue", "White"] },
+        Knob { key: "view", name: "View", choices: &["Changing", "Edge on", "From above"] },
+        Knob { key: "stars", name: "Stars", choices: &["Some", "Many", "None"] },
+    ],
+    ..BASE
+};
+
+/// The cover is printed on a sheet of glass. Every drum hit cracks it further, the hook blows it apart in super slow motion, and then it flies back together.
+pub static SHATTER: Reel = Reel {
+    scene: scene!("shatter", "shatter", "fs_shatter", memory: &[
+        memory("fs_shatter_clock", MemorySize::Fixed(4, 1)),
+        memory("fs_shatter_near", MemorySize::Share(0.0625)),
+        memory("fs_shatter_next", MemorySize::Share(0.0625)),
+        memory("fs_shatter_last", MemorySize::Share(0.0625)),
+    ]),
+    camera: FilmCamera { bloom: 0.75, halation: 0.2, grain: 0.14, vignette: 0.35, warmth: 0.0, aberration: 0.0006, contrast: 1.06, saturation: 1.05, exposure: 1.0, ..FILM },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.7, 0.49],
+        room: [0.52, 0.74],
+        hook_at: [0.5, 0.48],
+        hook_room: [0.68, 0.6],
+        hook_leading: 0.95,
+        scale: 1.1,
+        backing: 0.93,
+        accent: None,
+        title: [0.5, 0.8],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.4,
+    hold: 1.3,
+    options: &[
+        Knob { key: "glass", name: "Glass", choices: &["Cover", "Clear", "Mirror", "Black"] },
+        Knob { key: "speed", name: "Speed", choices: &["Changing", "Frozen", "Fast"] },
+        Knob { key: "hit", name: "Hit", choices: &["Drums", "Hooks only"] },
+    ],
+    ..BASE
+};
+
+/// A black and white detective's office at night: light rakes through the blinds, smoke curls over the desk, and the words are thrown onto the wall as light, with one colour from the cover.
+pub static NOIR_ROOM: Reel = Reel {
+    scene: scene!("noir", "noir", "fs_noir", memory: &[
+        memory("fs_noir_state", MemorySize::Fixed(4, 1)),
+        memory("fs_noir_wind", MemorySize::Fixed(200, 110)),
+        memory("fs_noir_smoke", MemorySize::Fixed(960, 528)),
+        memory("fs_noir_plaster", MemorySize::Fixed(1440, 800)),
+    ]),
+    camera: FilmCamera { bloom: 0.55, halation: 0.35, grain: 0.42, vignette: 0.45, aberration: 0.0002, contrast: 1.12, saturation: 1.0, exposure: 1.0, warmth: 0.0, ..CLEAN },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.35, 0.4],
+        room: [0.56, 0.54],
+        hook_at: [0.475, 0.395],
+        hook_room: [0.8, 0.64],
+        hook_leading: 1.03,
+        scale: 1.12,
+        backing: 0.785,
+        hook_face: Some(Face::Anton),
+        title: [0.5, 0.4],
+        tint: Some(0xff0000),
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.3,
+    hold: 1.3,
+    options: &[
+        Knob { key: "colour", name: "Colour", choices: &["Cover", "Red", "None"] },
+        Knob { key: "light", name: "Light", choices: &["Blinds", "Fan", "Headlights"] },
+        Knob { key: "weather", name: "Weather", choices: &["Rain", "Dry"] },
+    ],
+    ..BASE
+};
+
+/// A museum at night: your cover carved into a marble slab, the words cast in gold, and every drum cracks the stone and lets molten gold run into it.
+pub static MARBLE: Reel = Reel {
+    scene: scene!("marble", "marble", "fs_marble", memory: &[
+        memory("fs_marble_state", MemorySize::Fixed(8, 1)),
+        memory("fs_marble_heat", MemorySize::Fixed(320, 180)),
+        memory("fs_marble_h", MemorySize::Share(0.5)),
+        memory("fs_marble_d", MemorySize::Share(0.5)),
+        memory("fs_marble_carve", MemorySize::Fixed(3500, 700)),
+    ]),
+    camera: FilmCamera { bloom: 0.75, halation: 0.35, grain: 0.14, vignette: 0.42, aberration: 0.0003, contrast: 1.08, saturation: 1.05, exposure: 1.0, warmth: 0.05, ..CLEAN },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.32, 0.46],
+        room: [0.53, 0.66],
+        hook_at: [0.5, 0.45],
+        hook_room: [0.84, 0.7],
+        hook_leading: 0.96,
+        scale: 1.2,
+        backing: 0.905,
+        hook_face: Some(Face::Bold),
+        accent: None,
+        title: [0.5, 0.52],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.35,
+    hold: 1.4,
+    options: &[
+        Knob { key: "stone", name: "Stone", choices: &["White", "Black", "Green", "Cover"] },
+        Knob { key: "metal", name: "Metal", choices: &["Gold", "Silver", "Glowing"] },
+        Knob { key: "cracks", name: "Cracks", choices: &["Drums", "Many", "None"] },
+    ],
+    ..BASE
+};
+
+/// A colossal desert at the last light: the lyrics stand in the sand like monuments a mile high, with a tiny caravan walking at their feet.
+pub static DUNES: Reel = Reel {
+    scene: scene!("dunes", "dunes", "fs_dunes", memory: &[
+        memory("fs_dunes_noise", MemorySize::Fixed(512, 512)),
+        memory("fs_dunes_land", MemorySize::Share(0.4)),
+        memory("fs_dunes_air", MemorySize::Share(0.35)),
+    ]),
+    camera: FilmCamera { bloom: 0.55, halation: 0.35, grain: 0.16, vignette: 0.3, warmth: 0.05, aberration: 0.0004, contrast: 1.06, saturation: 1.05, exposure: 1.0, ..FILM },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.335, 0.42],
+        room: [0.56, 0.6],
+        hook_at: [0.5, 0.42],
+        hook_room: [0.8, 0.66],
+        hook_leading: 1.04,
+        scale: 1.2,
+        backing: 0.945,
+        hook_face: Some(Face::Anton),
+        accent: None,
+        title: [0.43, 0.42],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.35,
+    hold: 1.4,
+    options: &[
+        Knob { key: "time", name: "Time", choices: &["Sunset", "Noon", "Moonlight", "Eclipse"] },
+        Knob { key: "sand", name: "Sand", choices: &["Cover", "Gold", "Red", "White"] },
+        Knob { key: "wind", name: "Wind", choices: &["Some", "Storm", "Still"] },
+    ],
+    ..BASE
+};
+
+/// A rain-soaked city of the future: the lyrics hang over the avenues as giant light signs, and the cover plays on a screen as tall as a skyscraper.
+pub static MEGACITY: Reel = Reel {
+    scene: scene!("megacity", "megacity", "fs_megacity",),
+    camera: FilmCamera { bloom: 0.6, halation: 0.4, streak: 0.06, grain: 0.2, vignette: 0.35, warmth: 0.0, aberration: 0.0005, contrast: 1.06, saturation: 1.06, exposure: 1.0, ..ANAMORPHIC },
+    letters: Lettering {
+        verse: Style::Still,
+        hook: Style::Still,
+        at: [0.335, 0.4],
+        room: [0.56, 0.6],
+        hook_at: [0.5, 0.42],
+        hook_room: [0.82, 0.62],
+        hook_leading: 1.05,
+        scale: 1.15,
+        backing: 0.945,
+        hook_face: Some(Face::Anton),
+        accent: None,
+        title: [0.44, 0.42],
+        fixed: true,
+        ..Lettering::PLAIN
+    },
+    shake: 0.4,
+    hold: 1.4,
+    options: &[
+        Knob { key: "weather", name: "Weather", choices: &["Rain", "Clear", "Snow"] },
+        Knob { key: "city", name: "City", choices: &["Cover", "Orange", "Teal", "Red"] },
+        Knob { key: "camera", name: "Camera", choices: &["Changing", "High", "Street"] },
+    ],
     ..BASE
 };
 
@@ -262,7 +883,7 @@ pub fn regrade(own: FilmCamera, look: FilmCamera) -> FilmCamera {
         bloom: own.bloom * look.bloom,
         halation: own.halation.max(own.bloom * look.halation * 0.5),
         exposure: own.exposure,
-        streak: own.streak,
+        streak: own.streak.max(own.bloom * look.streak),
         ..look
     }
 }

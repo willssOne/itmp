@@ -51,6 +51,8 @@ impl Player {
             } else {
                 self.notify_pane(super::panes::PaneKind::Bar, cx);
             }
+        } else if self.cine_dial_to(ev.position.x) {
+            self.notify_root(cx);
         } else if let Some(band) = self.eq_drag {
             let b = self.eq_bounds.borrow().get(band).copied();
             if let Some(b) = b {
@@ -86,6 +88,7 @@ impl Player {
             self.eng.set_volume_saved(v);
             cx.notify();
         }
+        self.cine_dial_done(cx);
         if self.eq_drag.take().is_some() {
             cx.notify();
         }
