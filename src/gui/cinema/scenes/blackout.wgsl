@@ -96,10 +96,10 @@ fn blackout_video(p: vec2<f32>, age: f32, n: f32, close: bool) -> vec3<f32> {
     at = clamp(at, half, 1.0 - half);
     let c0 = image_at(at + vec2<f32>(q.x / ia, -q.y) / tall);
     let y = luma(c0);
-    let white = clamp(l.notes[0].z, 0.2, 1.0);
+    let white = clamp(l.notes[0].z, 0.34, 1.0);
     let grey = min(l.notes[0].y / white, 0.8);
     let level = sat((pow(y, 0.4545) / white - 0.45 * grey - 0.04) / (0.96 - 0.45 * grey));
-    let light = pow(level, 1.9) * 0.62 + smoothstep(0.72, 1.05, level) * (0.85 + 1.1 * l.beat);
+    let light = pow(level, 1.55) * 0.66 + smoothstep(0.82, 1.08, level) * (0.75 + 0.9 * l.beat);
     return mix(vec3<f32>(0.88, 1.0, 0.95), min(c0 / max(y, 0.004), vec3<f32>(2.6)), 0.3) * light;
 }
 
