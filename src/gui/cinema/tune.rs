@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(camera, before);
         assert_eq!((Dials::of(&tune).hold(), Dials::of(&tune).dim(), dye(&tune)), (1., 0., ""));
         let room = Room { w: 1600., h: 900., scale: 1. };
-        let set = Setting { w: 1200., h: 500., largest: 100., leading: 1.1, space: 0.25, face: Face::Bold, case: Case::Lower, grow: 1., accent: Some(Face::Serif), left: false, stretch: false, alone: false };
+        let set = Setting { w: 1200., h: 500., largest: 100., leading: 1.1, space: 0.25, face: Face::Bold, case: Case::Lower, grow: 1., accent: Some(Face::Serif), left: false, stretch: false, alone: false, mixed: false };
         assert_eq!(Letters::of(&tune).set(set, room), set);
     }
 

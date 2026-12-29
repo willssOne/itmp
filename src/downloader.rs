@@ -1438,7 +1438,7 @@ fn track_ytdlp_line(job: &jobs::Guard, line: &str) -> bool {
 
 /// Runs yt-dlp, reporting its progress to `job`. Returns stdout; on failure, the stderr
 /// text (without the progress lines) as the error, same as the old `.output()` call did.
-fn run_yt_dlp(args: &[&str], job: &jobs::Guard) -> Result<String, String> {
+pub(crate) fn run_yt_dlp(args: &[&str], job: &jobs::Guard) -> Result<String, String> {
     let mut child = crate::proc::cmd("yt-dlp")
         .args(args)
         .stdin(Stdio::null())

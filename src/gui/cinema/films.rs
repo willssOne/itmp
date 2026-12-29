@@ -38,11 +38,18 @@ pub struct Reel {
     pub fps: Option<f32>,
     /// What the listener can change about it, at most four.
     pub options: &'static [Knob],
+    /// Its first choice of shots is real footage: the song's music video.
+    pub footage: bool,
 }
 
 impl Reel {
     pub fn key(&self) -> &'static str {
         self.scene.name
+    }
+
+    /// Whether it cuts to the song's music video, with these options.
+    pub fn is_filmed(&self, knobs: &[f32; 4]) -> bool {
+        self.footage && knobs[0] == 0.
     }
 
     /// Painted on paper instead of set in type.
@@ -97,6 +104,10 @@ const BLEACH: FilmCamera = FilmCamera { grain: 0.6, vignette: 0.5, warmth: 0.1, 
 const HOME: FilmCamera =
     FilmCamera { bloom: 1.2, halation: 1.6, grain: 0.95, vignette: 0.6, warmth: 0.85, aberration: 0.0018, vhs: 0.25, contrast: 0.94, saturation: 1.15, ..PLAIN };
 
+/// Crushed blacks, cold metal and next to no colour.
+const SILVER: FilmCamera =
+    FilmCamera { bloom: 1.25, halation: 0.1, grain: 0.42, vignette: 0.6, warmth: -0.55, aberration: 0.0006, contrast: 1.36, saturation: 0.16, ..PLAIN };
+
 /// The film stock of a look picked by hand; none for the scene's own.
 pub fn stock(look: &str) -> Option<FilmCamera> {
     Some(match look {
@@ -112,6 +123,7 @@ pub fn stock(look: &str) -> Option<FilmCamera> {
         "faded" => FADED,
         "bleach" => BLEACH,
         "home" => HOME,
+        "silver" => SILVER,
         _ => return None,
     })
 }
@@ -133,6 +145,7 @@ const BASE: Reel = Reel {
     soft: None,
     fps: None,
     options: &[],
+    footage: false,
 };
 
 macro_rules! scene {
@@ -864,6 +877,40 @@ pub static MEGACITY: Reel = Reel {
         Knob { key: "weather", name: "Weather", choices: &["Rain", "Clear", "Snow"] },
         Knob { key: "city", name: "City", choices: &["Cover", "Orange", "Teal", "Red"] },
         Knob { key: "camera", name: "Camera", choices: &["Changing", "High", "Street"] },
+    ],
+    ..BASE
+};
+
+/// A fan edit cut to the song: its music video in pieces, or your cover photocopied and cut out, a record and a car in a garage; all crushed to cold silver, with light running off the lamps and rows torn out on the cuts.
+pub static BLACKOUT: Reel = Reel {
+    scene: scene!("blackout", "blackout", "fs_blackout", memory: &[
+        memory("fs_blackout_take", MemorySize::Share(1.)),
+        memory("fs_blackout_pour", MemorySize::Share(0.4)),
+        memory("fs_blackout_fall", MemorySize::Share(0.4)),
+    ]),
+    camera: FilmCamera { bloom: 0.8, halation: 0., grain: 0.34, vignette: 0.42, warmth: -0.12, aberration: 0.0004, contrast: 1.12, saturation: 1.0, exposure: 1.0, ..CLEAN },
+    letters: Lettering {
+        verse: Style::Cluster,
+        hook: Style::Cluster,
+        at: [0.3, 0.45],
+        room: [0.42, 0.6],
+        hook_at: [0.5, 0.48],
+        hook_room: [0.66, 0.66],
+        title: [0.5, 0.5],
+        white: 0xf1f5f2,
+        tint: Some(0x8c0d12),
+        ..Lettering::PLAIN
+    },
+    shake: 0.7,
+    flash: 0.6,
+    hold: 0.55,
+    soft: Some(false),
+    footage: true,
+    options: &[
+        Knob { key: "shots", name: "Shots", choices: &["Music video", "Cover", "Garage", "Record"] },
+        Knob { key: "tint", name: "Tint", choices: &["Silver", "Ice", "Cover", "Blood"] },
+        Knob { key: "tears", name: "Tears", choices: &["Some", "Heavy", "None"] },
+        Knob { key: "scratches", name: "Scratches", choices: &["On cuts", "Always", "None"] },
     ],
     ..BASE
 };

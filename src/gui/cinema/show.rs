@@ -49,6 +49,7 @@ impl Title {
             left: false,
             stretch: false,
             alone: false,
+            mixed: false,
         }
     }
 }

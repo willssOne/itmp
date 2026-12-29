@@ -139,11 +139,13 @@ pub struct Pose {
     pub dy: f32,
     pub scale: f32,
     pub roll: f32,
+    /// How much wider than it was drawn, from its left end.
+    pub wide: f32,
 }
 
 impl Pose {
     pub fn at(x: f32, y: f32, size: f32) -> Self {
-        Self { x, y, size, dx: 0., dy: 0., scale: 1., roll: 0. }
+        Self { x, y, size, dx: 0., dy: 0., scale: 1., roll: 0., wide: 1. }
     }
 }
 
@@ -163,10 +165,10 @@ impl Word {
     pub fn paint(&self, pose: Pose, window: &mut Window, _: &mut App, mut letter: impl FnMut(usize, f32) -> Option<Letter>) {
         let device = window.scale_factor();
         let k = pose.size / self.raster;
-        let middle = (pose.x + self.em * pose.size / 2., pose.y - pose.size * 0.34);
+        let middle = (pose.x + self.em * pose.size * pose.wide / 2., pose.y - pose.size * 0.34);
         let whole = matrix(middle, pose.scale, pose.roll, (pose.dx, pose.dy), device);
         // From the shaped size at the origin to this size at the baseline.
-        let place = TransformationMatrix { rotation_scale: [[k, 0.], [0., k]], translation: [pose.x * device, pose.y * device] };
+        let place = TransformationMatrix { rotation_scale: [[k * pose.wide, 0.], [0., k]], translation: [pose.x * device, pose.y * device] };
         let whole = whole.compose(place);
         let mut i = 0;
         for run in &self.line.runs {
@@ -210,6 +212,8 @@ pub struct Placed {
     /// Baseline.
     pub y: f32,
     pub size: f32,
+    /// How much wider it is set than the typeface draws it.
+    pub wide: f32,
     pub row: usize,
     pub accent: bool,
 }
@@ -308,6 +312,8 @@ pub struct Setting {
     pub stretch: bool,
     /// Every word in the middle, on its own.
     pub alone: bool,
+    /// Large words with small ones packed around them.
+    pub mixed: bool,
 }
 
 /// The largest type for a line of this many letters, for a frame 900 px high.
@@ -332,12 +338,14 @@ impl Setting {
             left: false,
             stretch: false,
             alone: false,
+            mixed: false,
         };
         match style {
             Style::Slam => Self { stretch: true, ..set(0.84, 0.68, 320., 0.86, 0.22, Face::Bold, Case::Upper) },
             Style::Flow => Self { left: true, ..set(0.74, 0.36, 74., 1.16, 0.26, Face::Bold, Case::Own) },
             Style::Type => set(0.7, 0.3, 40., 1.5, 0.6, Face::Mono, Case::Upper),
             Style::Solo => Self { accent: Some(Face::Serif), alone: true, ..set(0.86, 0.5, 400., 1., 0., Face::Bold, Case::Upper) },
+            Style::Cluster => Self { accent: Some(Face::Serif), mixed: true, ..set(0.6, 0.6, 210., 1., 0.3, Face::Bold, Case::Upper) },
             Style::Pop | Style::Float | Style::Still | Style::Karaoke | Style::Echo => {
                 let size = largest(lead, [(15, 176.), (27, 138.), (43, 106.)], 84.);
                 Self { accent: Some(Face::Serif).filter(|_| style != Style::Karaoke), ..set(0.8, 0.56, size, 1.1, 0.25, Face::Bold, Case::Lower) }
@@ -437,6 +445,12 @@ impl Lettering {
         match style {
             Style::Flow => own,
             Style::Solo => Setting { largest: own.largest * self.scale, face: self.face, ..box_of(big, own) },
+            Style::Cluster => Setting {
+                largest: own.largest * self.scale,
+                face: self.face,
+                accent: own.accent.and(self.accent),
+                ..box_of(if lead.hook && !calm { big } else { self.room }, own)
+            },
             Style::Type => Setting { left: self.left, w: own.w.min(frame.w * self.room[0]), h: own.h.min(frame.h * self.room[1]), ..own },
             _ => Setting {
                 largest: own.largest * self.scale * if calm { 1.12 } else { 1. },
@@ -452,7 +466,8 @@ impl Lettering {
     /// Where a line's middle (or left edge) is, in shares of the frame.
     pub fn place(&self, style: Style, hook: bool, calm: bool) -> [f32; 2] {
         match style {
-            Style::Slam => self.stage(hook && !calm).0,
+            Style::Slam | Style::Cluster if hook && !calm => self.stage(true).0,
+            Style::Slam => self.stage(false).0,
             Style::Still if hook && !calm => self.hook_at,
             _ => self.at,
         }
@@ -464,6 +479,7 @@ impl Block {
         match set {
             Setting { stretch: true, .. } => Self::slam(window, lead, set),
             Setting { alone: true, .. } => Self::alone(window, lead, set),
+            Setting { mixed: true, .. } => Self::cluster(window, lead, set),
             _ => Self::rows(window, lead, set),
         }
     }
@@ -509,7 +525,7 @@ impl Block {
                 let s = size * grow(accent);
                 let word = Rc::new(shape(window, &text, face, s));
                 let w = word.em * s;
-                words.push(Placed { word, x, y: row as f32 * size * leading, size: s, row, accent });
+                words.push(Placed { word, x, y: row as f32 * size * leading, size: s, wide: 1., row, accent });
                 x += w;
             }
         }
@@ -545,10 +561,58 @@ impl Block {
             let size = how.largest.min(how.w / em.max(0.01)).min(how.h) * grow;
             let word = Rc::new(shape(window, &text, face, size));
             let w = word.em * size;
-            words.push(Placed { word, x: -w / 2., y: size / grow * 0.35, size, row: 0, accent });
+            words.push(Placed { word, x: -w / 2., y: size / grow * 0.35, size, wide: 1., row: 0, accent });
             (wide, high) = (wide.max(w), high.max(size));
         }
         Self { words, w: wide, h: high, rows: 1, left: false }
+    }
+
+    /// Lockups like a fan edit's: in every few words one is large, and the others are packed small above and below it,
+    /// pulled wide or squeezed until they line up with it.
+    fn cluster(window: &Window, lead: &Lead, how: &Setting) -> Self {
+        let n = lead.words.len();
+        if n == 0 {
+            return Self { words: Vec::new(), w: 0., h: 0., rows: 1, left: how.left };
+        }
+        let texts: Vec<String> = lead
+            .words
+            .iter()
+            .map(|t| {
+                let text = t.text.trim_matches([',', '.', ';', ':']);
+                let text = if text.is_empty() { &t.text } else { text };
+                match how.case {
+                    Case::Upper => text.to_uppercase(),
+                    Case::Lower => text.to_lowercase(),
+                    Case::Own => text.to_string(),
+                }
+            })
+            .collect();
+        let seed = hash(&texts.join(" ")) as usize;
+        let ems: Vec<f32> = texts.iter().map(|t| shape(window, t, how.face, 108.).em * how.grow).collect();
+        let glued: Vec<bool> = lead.words.iter().map(|t| t.glued).collect();
+        let serif = how.accent.filter(|_| seed % 3 != 0);
+        // Colour is for a few lines only.
+        let coloured = seed % 5 < 2;
+        let plan = lockup(&ems, &glued, lead.accent, how.space, seed, |i| serif.map(|f| shape(window, &texts[i], f, 108.).em * SERIF));
+        let size = how.largest.min(how.w / plan.w.max(0.01)).min(how.h / plan.h.max(0.01));
+        let (left, top) = (if how.left { 0. } else { -plan.w * size / 2. }, -plan.h * size / 2.);
+        let words = plan
+            .spots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let (face, grow) = match serif.filter(|_| s.serif) {
+                    Some(face) => (face, SERIF),
+                    None => (how.face, how.grow),
+                };
+                let em = size * s.size * grow;
+                // Wide words are drawn from larger letters, so their edges stay sharp.
+                let word = Rc::new(shape(window, &texts[i], face, em * s.wide.max(1.)));
+                let x = if lead.rtl { plan.w - s.x - s.w } else { s.x };
+                Placed { word, x: left + x * size, y: top + s.y * size, size: em, wide: s.wide, row: s.group, accent: coloured && lead.accent == Some(i) }
+            })
+            .collect();
+        Self { words, w: plan.w * size, h: plan.h * size, rows: plan.groups, left: how.left }
     }
 
     /// Rows of capitals, each stretched to the same width: short rows shout.
@@ -610,13 +674,104 @@ impl Block {
                     true => -x - step,
                     false => x,
                 };
-                words.push(Placed { word, x: x0, y: top + size * 0.79, size: size * grow, row, accent: false });
+                words.push(Placed { word, x: x0, y: top + size * 0.79, size: size * grow, wide: 1., row, accent: false });
                 x += step;
             }
             top += size * tight;
         }
         Self { words, w, h, rows: starts.len(), left: how.left }
     }
+}
+
+/// How much larger the serif is set than the sans in a lockup.
+const SERIF: f32 = 1.12;
+/// Height of capitals, in ems.
+const CAPS: f32 = 0.7;
+
+/// A word of a [`Lockup`], in ems of its largest words: its left end and baseline from the top left corner, its size, its
+/// width and how far it is stretched.
+struct Spot {
+    x: f32,
+    y: f32,
+    size: f32,
+    w: f32,
+    wide: f32,
+    group: usize,
+    serif: bool,
+}
+
+struct Lockup {
+    spots: Vec<Spot>,
+    w: f32,
+    h: f32,
+    groups: usize,
+}
+
+/// Packs words of these widths (in ems) into groups of up to four around one large word each, read from top to bottom.
+/// `serif` is the width of a word in the other typeface, if there is one.
+fn lockup(ems: &[f32], glued: &[bool], accent: Option<usize>, space: f32, seed: usize, serif: impl Fn(usize) -> Option<f32>) -> Lockup {
+    let n = ems.len();
+    let groups = n.div_ceil(4).clamp(1, 3);
+    // Long lines get less of a difference, or their small words couldn't be read.
+    let small = [0.27, 0.33, 0.4][groups - 1];
+    // Heavy capitals need more air between words than a line of text does.
+    let space = space * 1.5;
+    let mut spots: Vec<Spot> = Vec::with_capacity(n);
+    let (mut top, mut wide_all) = (0f32, 0f32);
+    let main = accent.map_or(seed % groups, |a| (0..groups).find(|g| a < n * (g + 1) / groups).unwrap_or(0));
+    for g in 0..groups {
+        let (from, to) = (n * g / groups, n * (g + 1) / groups);
+        let mut hero = accent.filter(|a| (from..to).contains(a)).unwrap_or_else(|| {
+            // The longest word says the most; the first is rather the start of the row above it.
+            let first = if to - from > 2 { from + 1 } else { from };
+            (first..to).max_by(|a, b| ems[*a].total_cmp(&ems[*b])).unwrap_or(from)
+        });
+        // A tiny word such as "I" is lost on a row of its own.
+        if accent != Some(hero) && hero > from && hero + 2 == to && ems[to - 1] < 0.7 {
+            hero -= 1;
+        }
+        let scale = if groups == 1 || g == main { 1. } else { 0.68 };
+        let other = serif(hero).filter(|_| (seed >> 3) % groups == g);
+        // Squeezed, as drawn, or the serif; short words are never squeezed.
+        let pull = if other.is_none() && ems[hero] > 2.2 && (seed >> (g + 5)) % 2 == 0 { 0.74 } else { 1. };
+        let hero_w = other.unwrap_or(ems[hero]) * pull * scale;
+        let indent = if g % 2 == 1 { 0.55 * scale } else { 0. };
+        let row = small * scale;
+        // The width a row of small words takes, and its stretch.
+        let set = |a: usize, b: usize| {
+            let own = (a..b).map(|i| ems[i] + if i > a && !glued[i] { space } else { 0. }).sum::<f32>() * row;
+            let wide = (hero_w / own.max(0.01)).clamp(0.82, 2.1);
+            (own * wide, wide)
+        };
+        let lay = |spots: &mut Vec<Spot>, a: usize, b: usize, mut x: f32, y: f32, wide: f32| {
+            for i in a..b {
+                x += if i > a && !glued[i] { space * row * wide } else { 0. };
+                let w = ems[i] * row * wide;
+                spots.push(Spot { x, y, size: row, w, wide, group: g, serif: false });
+                x += w;
+            }
+        };
+        let (gap, mut y) = (0.11 * scale, top);
+        let mut right = indent + hero_w;
+        if hero > from {
+            let (w, wide) = set(from, hero);
+            y += CAPS * row;
+            lay(&mut spots, from, hero, indent, y, wide);
+            y += gap;
+            right = right.max(indent + w);
+        }
+        y += CAPS * scale;
+        spots.push(Spot { x: indent, y, size: scale, w: hero_w, wide: pull, group: g, serif: other.is_some() });
+        if to > hero + 1 {
+            let (w, wide) = set(hero + 1, to);
+            y += gap + CAPS * row;
+            lay(&mut spots, hero + 1, to, indent + (hero_w - w).max(0.), y, wide);
+            right = right.max(indent + w.max(hero_w));
+        }
+        wide_all = wide_all.max(right);
+        top = y + 0.2;
+    }
+    Lockup { spots, w: wide_all, h: top - 0.2, groups }
 }
 
 // --- motion --- //
@@ -679,6 +834,7 @@ pub fn paint_line(block: &Block, tokens: &[Token], id: usize, style: Style, at: 
         Style::Still => still(block, tokens, at, b, gone, window, cx),
         Style::Solo => solo(block, tokens, id, at, b, gone, window, cx),
         Style::Karaoke => karaoke(block, tokens, at, b, gone, window, cx),
+        Style::Cluster => cluster(block, tokens, at, b, gone, window, cx),
         Style::Echo => {
             echo(block, tokens, at, b, gone, window, cx);
             pop(block, tokens, id, at, b, gone, window, cx);
@@ -828,6 +984,30 @@ fn solo(block: &Block, tokens: &[Token], id: usize, at: (f32, f32), b: Beat, gon
     }
     let color = if p.accent { b.tint } else { b.white };
     p.word.paint_flat(pose, color.opacity(smooth(shown as f64 * 1.6) * (1. - smooth(gone as f64))), window, cx);
+}
+
+/// Words snap shut from far too wide, and a line that is done is pulled apart again.
+#[allow(clippy::too_many_arguments)]
+fn cluster(block: &Block, tokens: &[Token], at: (f32, f32), b: Beat, gone: f32, window: &mut Window, cx: &mut App) {
+    let largest = block.words.iter().map(|p| p.size).fold(0., f32::max);
+    for (p, t) in block.words.iter().zip(tokens) {
+        let shown = ((b.pos - t.start + 0.05) / 0.16).clamp(0., 1.) as f32;
+        if shown <= 0. {
+            continue;
+        }
+        let hero = p.size > largest * 0.6;
+        let mut pose = Pose::at(at.0 + p.x, at.1 + p.y, p.size);
+        pose.wide = p.wide;
+        if !b.still {
+            let open = (1. - out(shown)) * if hero { 1.7 } else { 0.8 } + 0.6 * gone * gone;
+            pose.wide *= 1. + open;
+            // Around its middle, so it closes from both sides.
+            pose.x -= p.word.em * p.size * p.wide * open / 2.;
+            pose.scale = 1. + if hero { 0.022 * b.beat } else { 0. };
+        }
+        let color = if p.accent { b.tint } else { b.white };
+        p.word.paint_flat(pose, color.opacity(smooth(shown as f64 * 2.5) * (1. - smooth(gone as f64))), window, cx);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1034,6 +1214,31 @@ mod tests {
             }
         }
         assert_eq!(fit(&[2., 3.], &gap, 1.1, 800., 400., 80.), (80., vec![0]));
+    }
+
+    #[test]
+    fn lockups_keep_every_word_in_order_and_apart() {
+        for n in 1..=16 {
+            for seed in 0..64 {
+                for accent in [None, Some(n / 2)] {
+                    let ems: Vec<f32> = (0..n).map(|i| 0.7 + ((i * 7 + seed) % 9) as f32 * 0.6).collect();
+                    let l = lockup(&ems, &vec![false; n], accent, 0.3, seed, |i| Some(ems[i] * 0.9));
+                    assert_eq!(l.spots.len(), n);
+                    assert!(l.w > 0. && l.h > 0. && (1..=3).contains(&l.groups));
+                    for s in &l.spots {
+                        assert!(s.x >= -0.001 && s.x + s.w <= l.w + 0.001 && s.y <= l.h + 0.001 && s.y - CAPS * s.size >= -0.001, "{n} {seed}");
+                    }
+                    // Read left to right, then down.
+                    for (a, b) in l.spots.iter().zip(&l.spots[1..]) {
+                        let right = b.y == a.y && b.x >= a.x + a.w;
+                        assert!(right || b.y - CAPS * b.size > a.y, "{n} {seed}");
+                    }
+                    if let Some(a) = accent {
+                        assert!(l.spots.iter().all(|s| s.size <= l.spots[a].size));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

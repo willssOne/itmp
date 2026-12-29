@@ -10,6 +10,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, ScrollWheelEvent, SharedString, Stateful, Window,
 };
 
+use super::clip::State;
 use super::director::{Choice, LOOKS, OLDER, SCENES, STYLES};
 use super::films::Reel;
 use super::tune::{self, CASES, COLORS, DIALS, FACES, MOVES, PICTURE, PLACES, SIZE};
@@ -168,6 +169,7 @@ fn swatch(key: &str) -> (u32, u32) {
         "marble" => (0xeee8dc, 0x9a7a2c),
         "dunes" => (0xf2a24c, 0x4a1f0e),
         "megacity" => (0x39d0c0, 0x1a1030),
+        "blackout" => (0xaebbb6, 0x050606),
         "footage" => (0x5c4a3a, 0x1b1714),
         "liquid" => (0xe0457b, 0x3b2a8c),
         "aurora" => (0x2fd6a0, 0x0d1b3f),
@@ -482,6 +484,7 @@ impl Player {
                     cx,
                 );
             }
+            "clip" => self.test_cine_clip(v, cx),
             "info" => eprintln!("  cinema: {:.1} ms a frame, drawn at {:.2} of full size; {}", self.cine.frame * 1000., self.cine.speed, self.cine.film_info()),
             _ => {}
         }
@@ -871,6 +874,20 @@ impl Player {
                         .into_any_element()
                 });
                 out.push(row(knob.name, chips.collect()));
+            }
+            if reel.is_filmed(&tune::knobs(t, reel)) {
+                let state = &self.cine.clips.state;
+                let mut chips = vec![chip("cine-clip-file", "Choose file…", false).on_click(cx.listener(|this, _, _, cx| this.pick_cine_clip(cx))).into_any_element()];
+                if *state == State::Ready {
+                    chips.push(chip("cine-clip-skip", "Try another", false).on_click(cx.listener(|this, _, _, cx| this.skip_cine_clip(cx))).into_any_element());
+                }
+                let said = match state {
+                    State::Unasked | State::Ready => None,
+                    State::Looking => Some("Getting the music video…".to_string()),
+                    State::Missing(why) => Some(why.lines().last().unwrap_or_default().chars().take(90).collect()),
+                };
+                chips.extend(said.map(|s| div().pl(px(4.)).text_size(px(12.)).text_color(dim(0.55)).child(s).into_any_element()));
+                out.push(row("Video", chips));
             }
         }
         out

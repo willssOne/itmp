@@ -58,7 +58,7 @@ const fn stage(key: &'static str, scene: StageScene, name: &'static str, icon: &
 }
 
 /// "auto" first, then the films, then the scenes from before them.
-pub static SCENES: [Choice; 33] = [
+pub static SCENES: [Choice; 34] = [
     choice("auto", "Auto", "sparkles"),
     film(&films::STORM, "Storm", "zap"),
     film(&films::NIGHT_DRIVE, "Night Drive", "gauge"),
@@ -84,6 +84,7 @@ pub static SCENES: [Choice; 33] = [
     film(&films::MEGACITY, "Megacity", "theme-city"),
     film(&films::WET_PAINT, "Wet Paint", "palette"),
     film(&films::FLY_POSTER, "Fly Poster", "album"),
+    film(&films::BLACKOUT, "Blackout", "eye-off"),
     stage("footage", StageScene::Footage, "Footage", "film"),
     stage("liquid", StageScene::Liquid, "Liquid", "theme-rose"),
     stage("aurora", StageScene::Aurora, "Aurora", "moon"),
@@ -95,9 +96,9 @@ pub static SCENES: [Choice; 33] = [
 ];
 
 /// Where the older scenes start in [`SCENES`].
-pub const OLDER: usize = 25;
+pub const OLDER: usize = 26;
 
-pub const STYLES: [Choice; 10] = [
+pub const STYLES: [Choice; 11] = [
     choice("auto", "Auto", "sparkles"),
     choice("pop", "Pop", "mic"),
     choice("slam", "Slam", "zap"),
@@ -107,6 +108,7 @@ pub const STYLES: [Choice; 10] = [
     choice("solo", "One word", "mic"),
     choice("karaoke", "Karaoke", "mic-artist"),
     choice("echo", "Echo", "copy"),
+    choice("cluster", "Cluster", "grid"),
     choice("none", "Off", "eye-off"),
 ];
 
@@ -128,13 +130,15 @@ pub enum Style {
     Karaoke,
     /// Pop with copies of itself trailing behind.
     Echo,
+    /// Lockups of large and small words, pulled wide and squeezed.
+    Cluster,
     /// Just there, for scenes that move the words themselves. Not in the picker.
     Still,
 }
 
-const STYLE_ORDER: [Style; 8] = [Style::Pop, Style::Slam, Style::Flow, Style::Float, Style::Type, Style::Solo, Style::Karaoke, Style::Echo];
+const STYLE_ORDER: [Style; 9] = [Style::Pop, Style::Slam, Style::Flow, Style::Float, Style::Type, Style::Solo, Style::Karaoke, Style::Echo, Style::Cluster];
 
-pub const LOOKS: [Choice; 13] = [
+pub const LOOKS: [Choice; 14] = [
     choice("auto", "Auto", "sparkles"),
     choice("film", "Film", "film"),
     choice("clean", "Clean", "eye"),
@@ -148,6 +152,7 @@ pub const LOOKS: [Choice; 13] = [
     choice("faded", "Faded", "clock"),
     choice("bleach", "Bleach", "theme-gem"),
     choice("home", "Home video", "film"),
+    choice("silver", "Silver", "theme-mono"),
 ];
 
 /// Position of a saved choice; the first one if it isn't known (any more).
@@ -190,7 +195,7 @@ pub const LEAST: f32 = 10.;
 pub fn cast(seed: u64, heat: f32, skip: &[String]) -> [&'static Reel; 3] {
     use films::*;
     static CALMER: [&Reel; 9] = [&EVENT_HORIZON, &NOIR_ROOM, &STORM, &NIGHT_DRIVE, &WET_PAINT, &CATHEDRAL, &BURN, &STITCH, &CONTACT_SHEET];
-    static CASTS: [[&Reel; 3]; 24] = [
+    static CASTS: [[&Reel; 3]; 26] = [
         [&STORM, &BROADCAST, &NIGHT_DRIVE],
         [&NIGHT_DRIVE, &SWARM, &ICED],
         [&XEROX, &MANGA, &STORM],
@@ -215,6 +220,8 @@ pub fn cast(seed: u64, heat: f32, skip: &[String]) -> [&'static Reel; 3] {
         [&NOIR_ROOM, &BURN, &SHATTER],
         [&DUNES, &MEGACITY, &EVENT_HORIZON],
         [&MEGACITY, &LAST_TRAIN, &DUNES],
+        [&BLACKOUT, &SHATTER, &NIGHT_DRIVE],
+        [&NOIR_ROOM, &BLACKOUT, &MERCURY],
     ];
     let pick = |n: usize| ((seed >> 5) % n as u64) as usize;
     let wanted = |r: &&'static Reel| !skip.iter().any(|s| s == r.key());
@@ -415,6 +422,7 @@ pub fn lens(look: &str, pulse: &Pulse, hook: bool, calm: bool) -> Lens {
         "faded" => Lens { bloom: 0.5, vignette: 0.3, grain: 0.5, warmth: 0.6, contrast: 0.8, saturation: 0.75, ..Default::default() },
         "bleach" => Lens { bloom: 0.4, vignette: 0.55, grain: 0.6, warmth: 0.1, contrast: 1.3, saturation: 0.45, ..Default::default() },
         "home" => Lens { bloom: 0.6, vignette: 0.6, grain: 0.95, warmth: 0.85, aberration: 0.0018, vhs: 0.25, contrast: 0.94, saturation: 1.15, ..Default::default() },
+        "silver" => Lens { bloom: 0.65, vignette: 0.7, grain: 0.42, warmth: -0.55, aberration: 0.0006, contrast: 1.36, saturation: 0.16, ..Default::default() },
         _ => Lens { bloom: 0.45, vignette: 0.5, grain: 0.36, warmth: 0.5, aberration: 0.0009, contrast: 1.07, saturation: 1.1, ..Default::default() },
     };
     if calm {
@@ -444,7 +452,10 @@ mod tests {
         assert!(fixed_scene("kaleido") == Some(Picture::Stage(StageScene::Kaleido)));
         assert!(fixed_scene("poster") == Some(Picture::Reel(&films::FLY_POSTER)));
         assert_eq!(fixed_style("type"), Some(Style::Type));
+        assert_eq!(fixed_style("cluster"), Some(Style::Cluster));
+        assert!(fixed_style("none").is_none() && is_wordless("none"));
         assert_eq!(index(&LOOKS, ""), 0);
+        assert!(LOOKS[1..].iter().all(|l| films::stock(l.key).is_some()));
     }
 
     #[test]

@@ -361,6 +361,17 @@ impl Cine {
         desk.is_busy()
     }
 
+    /// Whether this song may be shown with footage that hasn't been looked for.
+    pub(super) fn wants_clip(&self, asked: &Asked) -> bool {
+        let cuts = |reel: &Reel| reel.is_filmed(&tune::knobs(&asked.tune, reel));
+        let soon = match asked.scene {
+            Some(Picture::Reel(reel)) => cuts(reel),
+            Some(Picture::Stage(_)) => false,
+            None => self.films.cast.is_some_and(|c| c.iter().any(|r| cuts(r))),
+        };
+        soon && !self.clips.knows(&self.song)
+    }
+
     /// This frame of the film that is on, and its words.
     pub(super) fn film(&mut self, tick: &Tick, asked: &Asked, card: Option<&Card>, next: Option<&'static FilmScene>, song: (&str, &str), window: &mut Window) -> Option<(Film, Words)> {
         let mut run = self.films.on.take()?;
@@ -476,6 +487,19 @@ impl Cine {
             (cards, run.text_box, run.cut.show.notes) = (posed.cards, posed.text_box, posed.notes);
         }
 
+        // Real pictures instead of the cover. They run faster on the beats, as in a fan edit.
+        let footage = reel.is_filmed(&run.cut.show.knobs).then(|| {
+            let rate = if tick.calm { 1. } else { 0.7 + 1.1 * self.pulse.motion.beat };
+            self.clips.play(&self.song, run.cut.show.cut[0] as i64, self.seed, run.cut.show.cut[3] > 0.5, dt * rate)
+        });
+        let footage = footage.flatten();
+        if !reel.is_paper() {
+            run.cut.show.notes = [0.; 16];
+            if let Some(f) = &footage {
+                run.cut.show.notes[..3].copy_from_slice(&[1., f.levels[0], f.levels[1]]);
+            }
+        }
+
         let mut camera = run.cut.camera(reel, &asked.look, &self.pulse, tick.calm, &asked.dials);
         camera.saturation *= 1. - 0.45 * asleep;
         camera.vignette = (camera.vignette + 0.2 * asleep).min(1.);
@@ -497,7 +521,7 @@ impl Cine {
             },
             show: run.cut.show,
             palette: run.art.palette,
-            image: run.art.image.clone(),
+            image: footage.map(|f| f.image).or_else(|| run.art.image.clone()),
             soft: run.art.soft.clone(),
             camera,
             words: reel.words,
@@ -546,7 +570,7 @@ impl Cine {
         let on = self.films.on.as_ref();
         let name = on.map_or("none", |r| r.reel.key());
         let cut = on.map_or(0., |r| r.cut.show.cut[0]);
-        format!("{name}, shot {cut}, heat {:.2}, printing {}", self.films.grid.heat, self.films.desks.iter().any(|d| d.1.is_busy()))
+        format!("{name}, shot {cut}, heat {:.2}, printing {}, {}", self.films.grid.heat, self.films.desks.iter().any(|d| d.1.is_busy()), self.clips.info())
     }
 }
 

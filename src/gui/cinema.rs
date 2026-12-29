@@ -16,6 +16,7 @@ use crate::View;
 
 pub(super) mod art;
 mod canvas;
+mod clip;
 mod director;
 mod dock;
 mod films;
@@ -97,6 +98,7 @@ pub(super) struct Cine {
     plate: Plate,
     dock: dock::Dock,
     films: Projector,
+    clips: clip::Deck,
     script: Rc<Script>,
     script_key: u64,
     song: String,
@@ -200,6 +202,7 @@ impl Cine {
             plate: Default::default(),
             dock: Default::default(),
             films: Default::default(),
+            clips: Default::default(),
             script: Default::default(),
             script_key: 0,
             song: String::new(),
@@ -237,9 +240,11 @@ impl Cine {
     /// Forgets what was on screen, so the next show starts fresh.
     fn wrap(&mut self, window: &mut Window) {
         self.films.close(window);
+        self.clips.close(window);
         let arts = std::mem::take(&mut self.arts);
         let films = Projector::knowing(std::mem::take(&mut self.films.songs));
-        *self = Self { arts, films, speed: self.speed, dock: std::mem::take(&mut self.dock).kept(), ..Self::new() };
+        let clips = std::mem::take(&mut self.clips);
+        *self = Self { arts, films, clips, speed: self.speed, dock: std::mem::take(&mut self.dock).kept(), ..Self::new() };
     }
 
     /// Height of the controls on screen, from the bottom of the window.
@@ -609,6 +614,10 @@ impl Player {
             }
             self.load_cine_dna(&next, cx);
         }
+        // Skipping through songs doesn't download a video for each.
+        if self.cine.song_age > 2. && self.cine.wants_clip(&asked) {
+            self.load_cine_clip(cx);
+        }
 
         let (bass, levels) = (self.eng.viz.bass, self.eng.viz.levels);
         let (title, artist) = self.eng.current_track_entry().map(|e| (e.title.clone(), e.artist.clone())).unwrap_or_default();
@@ -791,6 +800,7 @@ impl Player {
         let napped = cine.nap.take().is_some();
         cine.keep_up(dt, playing && cine.age > 2. && !napped);
         cine.arts.sweep(window);
+        cine.clips.sweep(dt, window);
         let dock = self.render_dock(dt, window, cx);
         if !window.is_occluded() {
             let pose = self.cine.next_pose(pos).filter(|_| playing && self.cine.films.is_full());
